@@ -138,7 +138,7 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
     }
     try {
       const fileList = await filesApi.list({ q: task.fileName });
-      const match = fileList.find((file) => file.taskId === task.id) ?? fileList[0];
+      const match = fileList.find((file) => file.taskId === task.id);
       if (match === undefined) {
         toast.warning('未找到对应文件', task.fileName);
         return;

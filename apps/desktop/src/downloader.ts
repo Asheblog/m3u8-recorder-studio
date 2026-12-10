@@ -24,7 +24,8 @@ import {
   rmSync,
   statfsSync,
   statSync,
-} from 'node:fs';import http from 'node:http';
+} from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -98,6 +99,8 @@ const MAX_FILE_NAME_LENGTH_FOR_HEADER = 512;
  */
 export class DownloadManager {
   private readonly active = new Map<string, ActiveDownload>();
+  /** Final paths picked but not yet on disk, so parallel downloads never collide. */
+  private readonly reservedPaths = new Set<string>();
 
   public constructor(private readonly options: DownloadManagerOptions) {}
 
@@ -128,7 +131,12 @@ export class DownloadManager {
     mkdirSync(targetDir, { recursive: true });
 
     const suggestedName = suggestFileName(request.fileName, parsedUrl);
-    const finalPath = uniqueTargetPath(targetDir, suggestedName, (candidate) => existsSync(candidate));
+    const finalPath = uniqueTargetPath(
+      targetDir,
+      suggestedName,
+      (candidate) => existsSync(candidate) || this.reservedPaths.has(pathKey(candidate)),
+    );
+    this.reservedPaths.add(pathKey(finalPath));
     const partPath = `${finalPath}.part`;
 
     const download: ActiveDownload = {
@@ -180,12 +188,19 @@ export class DownloadManager {
         },
       });
 
-      await pipeline(
-        response,
-        counter,
-        createWriteStream(partPath, { mode: 0o600, flags: 'w' }),
-        { signal: download.abortController.signal },
-      );
+      try {
+        await pipeline(
+          response,
+          counter,
+          createWriteStream(partPath, { mode: 0o600, flags: 'w' }),
+          { signal: download.abortController.signal },
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNRESET' && !response.complete) {
+          throw new Error('Download incomplete: the server closed the connection.', { cause: error });
+        }
+        throw error;
+      }
 
       if (download.cancelled) {
         throw new Error('Download cancelled.');
@@ -204,8 +219,6 @@ export class DownloadManager {
       };
 
       this.emit(download, true, null);
-      this.active.delete(download.id);
-
       if (request.openWhenDone && this.options.onCompleted) {
         void this.options.onCompleted(result);
       }
@@ -224,28 +237,22 @@ export class DownloadManager {
           ? error.message
           : String(error);
       this.emit(download, true, message);
+      throw new Error(message, { cause: error });
+    } finally {
       this.active.delete(download.id);
-      throw new Error(message);
+      this.reservedPaths.delete(pathKey(finalPath));
     }
   }
 
   /** Abort a running download. Returns `false` when the id is unknown. */
   public cancel(id: string): boolean {
     const download = this.active.get(id);
-    if (!download) return false;
+    if (!download || download.cancelled) return false;
 
     download.cancelled = true;
     download.request?.destroy(new Error('Download cancelled.'));
     download.abortController.abort();
 
-    try {
-      if (existsSync(download.partPath)) rmSync(download.partPath, { force: true });
-    } catch {
-      /* ignore */
-    }
-
-    this.emit(download, true, 'Download cancelled.');
-    this.active.delete(id);
     return true;
   }
 
@@ -402,6 +409,10 @@ export function suggestFileName(fileName: string, url?: URL): string {
 function renameSyncPortable(from: string, to: string): void {
   // `renameSync` is atomic on the same volume on both NTFS and ext4.
   renameSync(from, to);
+}
+
+function pathKey(candidate: string): string {
+  return process.platform === 'win32' ? candidate.toLowerCase() : candidate;
 }
 
 function safeFileSize(filePath: string): number | null {

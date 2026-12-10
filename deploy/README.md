@@ -3,6 +3,10 @@
 Two supported paths. Both end up serving the web UI, the REST API and the
 WebSocket on **one port**.
 
+The Compose files do not restrict the recorder's outbound connections. Use
+them only with trusted recording users and sources until the deployment
+enforces an outbound network policy for the recorder.
+
 | File | Use it when |
 | --- | --- |
 | [`1panel.docker-compose.yml`](./1panel.docker-compose.yml) | You run 1Panel (or just want the published image). **Recommended.** |

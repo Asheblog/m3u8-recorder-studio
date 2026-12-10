@@ -41,7 +41,7 @@ import { ConfirmDialog } from '@/components/ui/Overlay';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { filesApi } from '@/lib/api';
 import { useCleanTemp, useDeleteFile, useFiles, useStorageUsage } from '@/hooks/queries';
-import { desktopFiles, desktopSettings, isDesktop } from '@/lib/desktopBridge';
+import { desktopFiles, isDesktop } from '@/lib/desktopBridge';
 import { toast } from '@/stores/uiStore';
 
 const EXTENSION_OPTIONS = [
@@ -106,7 +106,7 @@ export function FilesPage(): React.JSX.Element {
   };
 
   /** Desktop-only: stream the file into the local archive folder. */
-  const syncToLocal = async (file: MediaFile): Promise<void> => {
+  const syncToLocal = async (file: MediaFile, play = false): Promise<void> => {
     setBusyFileId(file.id);
     try {
       const ticket = await filesApi.ticket(file.id);
@@ -115,33 +115,13 @@ export function FilesPage(): React.JSX.Element {
         fileName: ticket.fileName ?? file.name,
         ticket: ticket.ticket,
       });
-      if (result !== null) toast.success('已同步到本地', result.savedPath);
+      if (result === null) return;
+      toast.success('已同步到本地', result.savedPath);
+      if (play) await desktopFiles.openWithPlayer({ path: result.savedPath });
     } catch (error) {
-      toast.error('同步失败', error instanceof Error ? error.message : undefined);
+      toast.error(play ? '下载或播放失败' : '同步失败', error instanceof Error ? error.message : undefined);
     } finally {
       setBusyFileId(null);
-    }
-  };
-
-  /** Desktop-only: open the already-synced copy with PotPlayer / MPV / VLC. */
-  const playLocally = async (file: MediaFile): Promise<void> => {
-    const settings = await desktopSettings.get();
-    const directory = settings?.downloadDir;
-    if (directory === null || directory === undefined) {
-      toast.warning('尚未设置本地归档目录', '请先在「服务器与本地设置」中选择目录');
-      return;
-    }
-    // Windows path join without pulling in Node's `path`.
-    const separator = directory.includes('\\') ? '\\' : '/';
-    const target = `${directory.replace(/[\\/]+$/, '')}${separator}${file.name}`;
-    try {
-      await desktopFiles.openWithPlayer({
-        path: target,
-        playerKind: settings?.playerKind ?? null,
-        playerPath: settings?.playerPath ?? null,
-      });
-    } catch (error) {
-      toast.error('调用本地播放器失败', error instanceof Error ? error.message : undefined);
     }
   };
 
@@ -385,7 +365,12 @@ export function FilesPage(): React.JSX.Element {
                             >
                               <UploadCloud size={13} />
                             </IconButton>
-                            <IconButton label="用本地播放器打开" size="sm" onClick={() => void playLocally(file)}>
+                            <IconButton
+                              label="下载并用本地播放器打开"
+                              size="sm"
+                              disabled={busyFileId === file.id}
+                              onClick={() => void syncToLocal(file, true)}
+                            >
                               <MonitorPlay size={13} />
                             </IconButton>
                           </>

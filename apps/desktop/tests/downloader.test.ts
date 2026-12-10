@@ -83,6 +83,13 @@ beforeAll(async () => {
       return;
     }
 
+    if (url.pathname === '/file/truncated') {
+      response.writeHead(200, { 'content-length': String(PAYLOAD.length) });
+      response.write(PAYLOAD.subarray(0, 1024));
+      setTimeout(() => response.destroy(), 10);
+      return;
+    }
+
     response.writeHead(400);
     response.end();
   });
@@ -170,6 +177,19 @@ describe('DownloadManager.download', () => {
     expect(second.fileName).toBe('dup (1).mp4');
   });
 
+  it('keeps concurrent downloads of the same name apart', async () => {
+    const manager = makeManager();
+    const [first, second] = await Promise.all([
+      manager.download({ url: `${baseUrl}/file/ok`, fileName: 'same.mp4' }),
+      manager.download({ url: `${baseUrl}/file/ok`, fileName: 'same.mp4' }),
+    ]);
+
+    expect(first.savedPath).not.toBe(second.savedPath);
+    expect(readFileSync(first.savedPath).length).toBe(PAYLOAD.length);
+    expect(readFileSync(second.savedPath).length).toBe(PAYLOAD.length);
+    expect(readdirSync(archiveDir).filter((name) => name.endsWith('.part'))).toEqual([]);
+  });
+
   it('fails cleanly on a 404 and leaves no partial file', async () => {
     const manager = makeManager();
     await expect(
@@ -181,6 +201,16 @@ describe('DownloadManager.download', () => {
 
     const last = events[events.length - 1];
     expect(last?.error).toBeTruthy();
+  });
+
+  it('rejects a transfer that ends before Content-Length', async () => {
+    const manager = makeManager();
+    await expect(
+      manager.download({ url: `${baseUrl}/file/truncated`, fileName: 'short.mp4' }),
+    ).rejects.toThrow(/incomplete|truncated/i);
+
+    expect(readdirSync(archiveDir).filter((name) => name.startsWith('short.mp4'))).toEqual([]);
+    expect(manager.listActive()).toHaveLength(0);
   });
 
   it('rejects a non-http protocol', async () => {

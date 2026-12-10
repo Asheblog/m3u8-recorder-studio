@@ -41,6 +41,7 @@ import { probeServer } from './probe.js';
 import { DownloadManager, type DownloadProgressEvent } from './downloader.js';
 import { detectLocalPlayers, openWithLocalPlayer } from './player.js';
 import { assertPathInsideAnyDir } from './paths.js';
+import { isAllowedNavigation } from './navigation.js';
 import type {
   DesktopPlatformInfo,
   DesktopServerProfile,
@@ -189,6 +190,13 @@ function emitWindowState(): void {
 
 function createMainWindow(): BrowserWindow {
   const windowState = config.window;
+  const indexFile = webDistIndex();
+  const useDevServer =
+    IS_DEV && (!existsSync(indexFile) || Boolean(process.env.STREAMFORGE_DEV_SERVER_URL));
+  const navigationPolicy = {
+    appIndexPath: indexFile,
+    ...(useDevServer ? { devServerUrl: DEV_SERVER_URL } : {}),
+  };
 
   const created = new BrowserWindow({
     width: windowState.width,
@@ -237,8 +245,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   created.webContents.on('will-navigate', (event, url) => {
-    const allowedPrefix = IS_DEV ? DEV_SERVER_URL : 'file://';
-    if (!url.startsWith(allowedPrefix)) {
+    if (!isAllowedNavigation(url, navigationPolicy)) {
       event.preventDefault();
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     }
@@ -292,8 +299,7 @@ function createMainWindow(): BrowserWindow {
     mainWindow = null;
   });
 
-  const indexFile = webDistIndex();
-  if (IS_DEV && (!existsSync(indexFile) || process.env.STREAMFORGE_DEV_SERVER_URL)) {
+  if (useDevServer) {
     void created.loadURL(DEV_SERVER_URL);
   } else {
     void created.loadFile(indexFile);
@@ -638,10 +644,11 @@ function registerIpcHandlers(): void {
       }
     }
 
-    const merged = DesktopSettingsSchema.parse({ ...config.settings, ...rawPatch });
+    const previous = config.settings;
+    const merged = DesktopSettingsSchema.parse({ ...previous, ...rawPatch });
     persistConfig({ ...config, settings: merged });
 
-    if (merged.launchAtLogin !== config.settings.launchAtLogin) {
+    if (merged.launchAtLogin !== previous.launchAtLogin) {
       app.setLoginItemSettings({ openAtLogin: merged.launchAtLogin, openAsHidden: true });
     }
 

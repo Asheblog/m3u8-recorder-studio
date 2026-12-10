@@ -189,7 +189,7 @@ cd apps/desktop && npx electron-builder --win nsis portable --x64
 2. **登录令牌不落明文。** 服务端只存 refresh token 的哈希；桌面端用 DPAPI 加密。
    Linux 上若无 keyring（`safeStorage.isEncryptionAvailable()` 为 false），客户端降级为**仅内存保存**，并在 UI 上明确警告 —— 而不是偷偷写明文。
 3. **下载链接里没有 JWT。** 文件只能通过 `GET /api/files/:id/ticket` 换来的**单次性、短时效票据**获取；没有静态 `/downloads` 路由。
-4. **SSRF 防护先解析再校验。** 代理/IPTV 地址必须先 DNS 解析，确认不是私有网段后才会发请求；允许私有代理需要管理员显式开启开关。
+4. **代理和 IPTV 请求经过 SSRF 校验。** 服务端会先解析并校验目标地址；允许私有代理需要管理员显式开启开关。外部录制引擎的网络请求不经过这层校验。在部署侧完成录制进程的出站隔离前，只应允许受信任的用户创建录制任务。
 5. **CLI 参数走白名单。** `RecordingOptionsSchema` 是 `.strict()` 的，任何未注册字段（尤其 `ffmpeg-binary-path`、`save-dir`）直接 422。请求头做了 RFC 7230 token 校验 + CRLF 拦截，无法注入第二个头。
 6. **不存在的 `process_input`。** WebSocket 只能 `ping` / `subscribe` / `unsubscribe`，客户端没有办法往运行中的子进程 stdin 写字节。
 7. **桌面端零 Node 暴露。** `contextIsolation: true`、`nodeIntegration: false`，preload 只暴露一个封闭的、逐个参数校验的方法集合，没有 `invoke(channel, …)` 这样的通用逃生通道。
@@ -397,7 +397,7 @@ This release defaults to "if it can be left out, leave it out":
 1. **No weak `JWT_SECRET` default.** Missing in production means fail-fast, not a generated throwaway key that makes everything look fine.
 2. **Tokens never hit disk in plaintext.** The server stores only hashes of refresh tokens; the desktop client seals them with DPAPI. On Linux without a keyring (`safeStorage.isEncryptionAvailable()` false) the client degrades to **memory-only** and warns in the UI instead of quietly writing plaintext.
 3. **No JWT in download URLs.** Files are reachable only through a **single-use, short-lived ticket** from `GET /api/files/:id/ticket`; there is no static `/downloads` route.
-4. **SSRF protection resolves before it fetches.** Proxy and IPTV addresses are DNS-resolved and checked against private ranges first; allowing a private-range proxy requires an explicit admin switch.
+4. **SSRF checks cover proxy and IPTV fetches.** The server resolves and checks their destinations; allowing private-range proxy targets requires an explicit admin switch. Requests made by the external recorder do not pass through these checks. Until the deployment restricts the recorder's outbound access, grant recording access only to trusted users.
 5. **CLI arguments are allow-listed.** `RecordingOptionsSchema` is `.strict()`, so any unregistered key (notably `ffmpeg-binary-path`, `save-dir`) 422s. Header names are RFC 7230 tokens and CRLF is rejected, so a header can never smuggle a second one.
 6. **`process_input` does not exist.** The WebSocket accepts only `ping` / `subscribe` / `unsubscribe`; there is no way for a client to write bytes to a running child process' stdin.
 7. **The desktop renderer gets zero Node.** `contextIsolation: true`, `nodeIntegration: false`, and the preload exposes a closed set of per-argument-validated methods — there is no generic `invoke(channel, …)` escape hatch.

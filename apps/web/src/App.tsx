@@ -8,7 +8,7 @@
 
 import { useEffect, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 
 import { createQueryClient } from '@/lib/queryClient';
 import { startWsBridge } from '@/lib/wsBridge';
@@ -28,6 +28,12 @@ export function App(): React.JSX.Element {
   // One client per document, created lazily so HMR does not throw it away.
   const [queryClient] = useState(createQueryClient);
 
+  // Electron loads the built bundle over `file://`. A BrowserRouter there sees a
+  // pathname like `/C:/…/index.html`, so the first `<Navigate to="/">` rewrites
+  // the URL and the renderer ends up blank. Hash routing keeps every route inside
+  // the fragment, which works identically on file:// and on a normal web origin.
+  const Router = window.location.protocol === 'file:' ? HashRouter : BrowserRouter;
+
   useEffect(() => {
     initTheme();
     return watchSystemTheme();
@@ -44,7 +50,7 @@ export function App(): React.JSX.Element {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
+      <Router>
         <Routes>
           <Route
             path="/login"
@@ -114,7 +120,7 @@ export function App(): React.JSX.Element {
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
-      </BrowserRouter>
+      </Router>
 
       {/* Rendered outside the router so a toast survives a navigation. */}
       <Toaster />
