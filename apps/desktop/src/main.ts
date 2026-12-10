@@ -1,0 +1,835 @@
+/**
+ * Electron main process — StreamForge Windows desktop client.
+ *
+ * Responsibilities
+ * - Frameless window (`frame: false`, `titleBarStyle: 'hidden'`) loading the
+ *   packaged `web-dist/index.html` (or the Vite dev server in development).
+ * - System tray: minimise/close to tray, restore, quit.
+ * - IPC surface: server profiles, DPAPI token vault, health probe, settings,
+ *   native dialogs, signed-download-to-local, local player launch.
+ *
+ * Hardening
+ * - `contextIsolation: true`, `nodeIntegration: false`, `webSecurity: true`,
+ *   `sandbox: false` (only so the CommonJS preload bundle can require
+ *   `electron`; the renderer itself gets zero Node access).
+ * - `setWindowOpenHandler` denies every popup; `will-navigate` is restricted to
+ *   the app's own origin. External links go through `shell.openExternal` after
+ *   an `http(s)` check.
+ * - Every IPC argument is validated; a renderer compromise cannot reach an
+ *   arbitrary path, executable or IPC channel.
+ */
+
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import { existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type { DesktopConfig, DesktopSettings, PlayerKind, ServerProfileRecord } from './serverConfig.js';
+import {
+  createEmptyConfig,
+  createServerProfileRecord,
+  defaultDownloadDir,
+  DesktopConfigSchema,
+  DesktopSettingsSchema,
+  loadConfig,
+  normalizeServerUrl,
+  resolveDownloadDir,
+  saveConfig,
+  tryNormalizeServerUrl,
+} from './serverConfig.js';
+import { TokenVault } from './vault.js';
+import { probeServer } from './probe.js';
+import { DownloadManager, type DownloadProgressEvent } from './downloader.js';
+import { detectLocalPlayers, openWithLocalPlayer } from './player.js';
+import { assertPathInsideAnyDir } from './paths.js';
+import type {
+  DesktopPlatformInfo,
+  DesktopServerProfile,
+  DownloadRequest,
+  DownloadResult,
+  HealthProbeResult,
+  LocalPlayerAvailability,
+  ServerUrlValidation,
+  WindowStateEvent,
+} from './bridge.js';
+import { IPC } from './ipc.js';
+
+/* -------------------------------------------------------------------------- */
+/* Constants                                                                  */
+/* -------------------------------------------------------------------------- */
+
+const APP_NAME = 'StreamForge';
+const APP_USER_MODEL_ID = 'com.asheblog.m3u8recorderstudio';
+const IS_DEV = !app.isPackaged;
+const DEV_SERVER_URL = process.env.STREAMFORGE_DEV_SERVER_URL ?? 'http://localhost:5173';
+
+/** 16x16 tray icon (blue "S" badge), embedded so the build needs no extra asset. */
+const TRAY_ICON_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAcElEQVQ4y2P8//8/AzbAxMDAwPCfEksYS' +
+  'bGEgYGB4T8lljAwMDD8p8QSBgYGhv+UWMLAwMDwnxJLGBgYGP5TYgkDAwPDf0osYWBgYPhPiSUMDAwM/ymxhIGBgeE/JZYwMDAw/KfEEgYGBob/lFgCAE' +
+  '3eGQ0iT9jSAAAAAElFTkSuQmCC';
+
+const PLAYER_KINDS: ReadonlySet<string> = new Set(['potplayer', 'mpv', 'vlc', 'custom']);
+
+/* -------------------------------------------------------------------------- */
+/* State                                                                      */
+/* -------------------------------------------------------------------------- */
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+
+let configPath = '';
+let config: DesktopConfig = createEmptyConfig();
+let vault: TokenVault | null = null;
+let downloads: DownloadManager | null = null;
+
+/* -------------------------------------------------------------------------- */
+/* Config helpers                                                             */
+/* -------------------------------------------------------------------------- */
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function persistConfig(next: DesktopConfig): DesktopConfig {
+  config = saveConfig(configPath, DesktopConfigSchema.parse(next));
+  return config;
+}
+
+function requireVault(): TokenVault {
+  if (!vault) throw new Error('The token vault is not ready yet.');
+  return vault;
+}
+
+function requireDownloads(): DownloadManager {
+  if (!downloads) throw new Error('The download manager is not ready yet.');
+  return downloads;
+}
+
+function findServer(id: string): ServerProfileRecord {
+  const server = config.servers.find((candidate) => candidate.id === id);
+  if (!server) throw new Error(`Unknown server profile "${id}".`);
+  return server;
+}
+
+/**
+ * Expand a stored profile into the renderer-facing shape, decrypting the token
+ * pair from the OS vault on demand (never cached in `config.json`).
+ */
+function toPublicProfile(server: ServerProfileRecord): DesktopServerProfile {
+  const tokens = requireVault().readTokens(server.id);
+  return {
+    id: server.id,
+    name: server.name,
+    baseUrl: server.baseUrl,
+    wsUrl: server.wsUrl,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    isDefault: server.isDefault,
+    lastLatencyMs: server.lastLatencyMs,
+    lastCheckedAt: server.lastCheckedAt,
+    serverVersion: server.serverVersion,
+  };
+}
+
+function activeServerRecord(): ServerProfileRecord | null {
+  if (config.activeServerId) {
+    const found = config.servers.find((server) => server.id === config.activeServerId);
+    if (found) return found;
+  }
+  return config.servers[0] ?? null;
+}
+
+/** Resolve the archive directory, refusing a `downloadDir` that is not absolute. */
+function currentDownloadDir(create = false): string {
+  const configured = config.settings.downloadDir;
+  if (configured) {
+    if (!path.isAbsolute(configured)) {
+      throw new Error('The configured archive folder must be an absolute path.');
+    }
+    if (create && !existsSync(configured)) {
+      mkdirSync(configured, { recursive: true });
+    }
+    return configured;
+  }
+  return resolveDownloadDir(config.settings, create);
+}
+
+/** Roots a renderer may touch through `shell:reveal` / `download:start`. */
+function allowedPathRoots(): string[] {
+  const roots = [defaultDownloadDir(), app.getPath('userData')];
+  const configured = config.settings.downloadDir;
+  if (configured && path.isAbsolute(configured)) roots.unshift(configured);
+  return roots;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Window                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function webDistIndex(): string {
+  // Packaged: `resources/web-dist/index.html`; unpacked: `apps/desktop/web-dist`.
+  const packaged = path.join(process.resourcesPath, 'web-dist', 'index.html');
+  if (existsSync(packaged)) return packaged;
+
+  const local = path.resolve(__dirname, '..', 'web-dist', 'index.html');
+  if (existsSync(local)) return local;
+
+  return path.resolve(__dirname, '..', '..', 'web', 'dist', 'index.html');
+}
+
+function emitWindowState(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const state: WindowStateEvent = {
+    isMaximized: mainWindow.isMaximized(),
+    isFullScreen: mainWindow.isFullScreen(),
+  };
+  mainWindow.webContents.send(IPC.windowStateChanged, state);
+}
+
+function createMainWindow(): BrowserWindow {
+  const windowState = config.window;
+
+  const created = new BrowserWindow({
+    width: windowState.width,
+    height: windowState.height,
+    ...(windowState.x !== null && windowState.y !== null
+      ? { x: windowState.x, y: windowState.y }
+      : {}),
+    minWidth: 880,
+    minHeight: 560,
+    show: false,
+    backgroundColor: '#0b0f14',
+    // Frameless, with the native resize border kept on Windows.
+    frame: false,
+    titleBarStyle: 'hidden',
+    ...(process.platform === 'win32' ? { thickFrame: true } : {}),
+    autoHideMenuBar: true,
+    icon: nativeImage.createFromDataURL(TRAY_ICON_DATA_URL),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      /* --- hardening -------------------------------------------------- */
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      experimentalFeatures: false,
+      spellcheck: false,
+      // Required for a CommonJS preload that requires `electron`; the renderer
+      // still has no Node access thanks to `contextIsolation` + `nodeIntegration: false`.
+      sandbox: false,
+      webviewTag: false,
+    },
+  });
+
+  created.once('ready-to-show', () => {
+    if (windowState.maximized) created.maximize();
+    created.show();
+    emitWindowState();
+  });
+
+  // No popups, no in-app navigation away from the bundle.
+  created.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  created.webContents.on('will-navigate', (event, url) => {
+    const allowedPrefix = IS_DEV ? DEV_SERVER_URL : 'file://';
+    if (!url.startsWith(allowedPrefix)) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    }
+  });
+
+  created.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  // Keep the renderer's custom titlebar in sync with the native window state.
+  created.on('maximize', emitWindowState);
+  created.on('unmaximize', emitWindowState);
+  created.on('restore', emitWindowState);
+  created.on('enter-full-screen', emitWindowState);
+  created.on('leave-full-screen', emitWindowState);
+
+  const saveGeometry = (): void => {
+    if (!created || created.isDestroyed() || created.isMinimized()) return;
+    const bounds = created.getBounds();
+    try {
+      persistConfig({
+        ...config,
+        window: {
+          width: Math.max(880, bounds.width),
+          height: Math.max(560, bounds.height),
+          x: bounds.x,
+          y: bounds.y,
+          maximized: created.isMaximized(),
+        },
+      });
+    } catch {
+      /* geometry persistence must never break window interaction */
+    }
+  };
+
+  created.on('resized', saveGeometry);
+  created.on('moved', saveGeometry);
+  created.on('maximize', saveGeometry);
+  created.on('unmaximize', saveGeometry);
+
+  created.on('close', (event) => {
+    if (!isQuitting && config.settings.minimizeToTray) {
+      event.preventDefault();
+      created.hide();
+      return;
+    }
+    saveGeometry();
+  });
+
+  created.on('closed', () => {
+    mainWindow = null;
+  });
+
+  const indexFile = webDistIndex();
+  if (IS_DEV && (!existsSync(indexFile) || process.env.STREAMFORGE_DEV_SERVER_URL)) {
+    void created.loadURL(DEV_SERVER_URL);
+  } else {
+    void created.loadFile(indexFile);
+  }
+
+  return created;
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createMainWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tray                                                                       */
+/* -------------------------------------------------------------------------- */
+
+function createTray(): Tray {
+  const image = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
+  const created = new Tray(image);
+
+
+  created.setToolTip(`${APP_NAME} — m3u8 recording studio`);
+  created.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: `Open ${APP_NAME}`, click: showMainWindow },
+      {
+        label: 'Check active server',
+        click: () => {
+          const active = activeServerRecord();
+          if (!active) return;
+          void probeServer(active.baseUrl).then((result) => {
+            const text = result.ok
+              ? `${active.name}: online, ${result.latencyMs ?? '?'} ms, v${result.version ?? '?'}`
+              : `${active.name}: ${result.error ?? 'unreachable'}`;
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC.serverProbe, { serverId: active.id, result });
+            }
+            created.setToolTip(`${APP_NAME} — ${text}`);
+          });
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]),
+  );
+
+  created.on('click', showMainWindow);
+  created.on('double-click', showMainWindow);
+
+  return created;
+}
+
+/* -------------------------------------------------------------------------- */
+/* IPC helpers                                                                */
+/* -------------------------------------------------------------------------- */
+
+/** Wrap a handler so renderer rejections always carry a readable one-line message. */
+function handle<Args extends unknown[], Result>(
+  channel: string,
+  handler: (...args: Args) => Result | Promise<Result>,
+): void {
+  ipcMain.handle(channel, async (_event, ...args: unknown[]) => {
+    try {
+      return await handler(...(args as Args));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[ipc] ${channel} failed: ${message}`);
+      throw new Error(message);
+    }
+  });
+}
+
+function requireString(value: unknown, field: string, maxLength = 2048): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`"${field}" must be a non-empty string.`);
+  }
+  if (value.length > maxLength) {
+    throw new Error(`"${field}" is too long (max ${maxLength} characters).`);
+  }
+  return value.trim();
+}
+
+function asRecord(value: unknown, field: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`"${field}" must be an object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function optionalToken(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new Error(`"${field}" must be a string or null.`);
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length > 8192) throw new Error(`"${field}" is implausibly long.`);
+  return trimmed;
+}
+
+/* -------------------------------------------------------------------------- */
+/* IPC registration                                                           */
+/* -------------------------------------------------------------------------- */
+
+function registerIpcHandlers(): void {
+  /* -- environment ------------------------------------------------------- */
+
+  handle<[], DesktopPlatformInfo>(IPC.appPlatformInfo, () => {
+    const status = requireVault().getStatus();
+    return {
+      platform: process.platform as DesktopPlatformInfo['platform'],
+      appVersion: app.getVersion(),
+      electronVersion: process.versions.electron,
+      isMaximized: mainWindow?.isMaximized() ?? false,
+      isFullScreen: mainWindow?.isFullScreen() ?? false,
+      secureStorageAvailable: status.secureStorageAvailable,
+      userDataPath: app.getPath('userData'),
+      defaultDownloadDir: defaultDownloadDir(),
+      isPackaged: app.isPackaged,
+    };
+  });
+
+  /* -- window controls (fire-and-forget) --------------------------------- */
+
+  ipcMain.on(IPC.windowMinimize, () => {
+    mainWindow?.minimize();
+  });
+
+  ipcMain.on(IPC.windowToggleMaximize, () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+    emitWindowState();
+  });
+
+  ipcMain.on(IPC.windowClose, () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (config.settings.minimizeToTray) {
+      mainWindow.hide();
+      return;
+    }
+    isQuitting = true;
+    mainWindow.close();
+  });
+
+  /* -- server profiles --------------------------------------------------- */
+
+  handle<[], DesktopServerProfile[]>(IPC.serversList, () =>
+    config.servers.map((server) => toPublicProfile(server)),
+  );
+
+  handle<[], DesktopServerProfile | null>(IPC.serversActive, () => {
+    const active = activeServerRecord();
+    return active ? toPublicProfile(active) : null;
+  });
+
+  handle<[unknown], DesktopServerProfile>(IPC.serversAdd, (input) => {
+    const record = asRecord(input, 'input');
+    const name = requireString(record.name, 'name', 64);
+    const { baseUrl } = normalizeServerUrl(requireString(record.baseUrl, 'baseUrl', 2048));
+
+    if (config.servers.some((server) => server.baseUrl === baseUrl)) {
+      throw new Error('A profile for this server address already exists.');
+    }
+
+    const created = createServerProfileRecord(
+      { name, baseUrl, isDefault: config.servers.length === 0 },
+      { id: randomUUID(), now: nowIso() },
+    );
+
+    persistConfig({
+      ...config,
+      servers: [...config.servers, created],
+      activeServerId: config.activeServerId ?? created.id,
+    });
+
+    return toPublicProfile(findServer(created.id));
+  });
+
+  handle<[unknown, unknown], DesktopServerProfile>(IPC.serversUpdate, (id, patch) => {
+    const target = findServer(requireString(id, 'id', 64));
+    const rawPatch = asRecord(patch, 'patch');
+
+    let nextName = target.name;
+    let nextBaseUrl = target.baseUrl;
+    let nextWsUrl = target.wsUrl;
+
+    if (rawPatch.name !== undefined) {
+      nextName = requireString(rawPatch.name, 'name', 64);
+    }
+
+    if (rawPatch.baseUrl !== undefined) {
+      const normalized = normalizeServerUrl(requireString(rawPatch.baseUrl, 'baseUrl', 2048));
+      nextBaseUrl = normalized.baseUrl;
+      nextWsUrl = normalized.wsUrl;
+      const clash = config.servers.some(
+        (server) => server.id !== target.id && server.baseUrl === nextBaseUrl,
+      );
+      if (clash) throw new Error('Another profile already uses this server address.');
+    }
+
+    if (rawPatch.isDefault !== undefined && typeof rawPatch.isDefault !== 'boolean') {
+      throw new Error('"isDefault" must be a boolean.');
+    }
+
+    const makeDefault = rawPatch.isDefault === true;
+
+    const servers = config.servers.map((server) => {
+      if (server.id === target.id) {
+        const next: ServerProfileRecord = {
+          ...server,
+          name: nextName,
+          baseUrl: nextBaseUrl,
+          wsUrl: nextWsUrl,
+          isDefault: makeDefault ? true : server.isDefault,
+          updatedAt: nowIso(),
+        };
+        return next;
+      }
+      return makeDefault ? { ...server, isDefault: false } : server;
+    });
+
+    persistConfig({ ...config, servers });
+    return toPublicProfile(findServer(target.id));
+  });
+
+  handle<[unknown], void>(IPC.serversRemove, (id) => {
+    const target = findServer(requireString(id, 'id', 64));
+    const remaining = config.servers.filter((server) => server.id !== target.id);
+
+    requireVault().clear(target.id);
+    persistConfig({
+      ...config,
+      servers: remaining,
+      activeServerId:
+        config.activeServerId === target.id ? (remaining[0]?.id ?? null) : config.activeServerId,
+    });
+  });
+
+  handle<[unknown], void>(IPC.serversSetActive, (id) => {
+    const target = findServer(requireString(id, 'id', 64));
+    persistConfig({
+      ...config,
+      activeServerId: target.id,
+      servers: config.servers.map((server) => ({
+        ...server,
+        isDefault: server.id === target.id,
+      })),
+    });
+  });
+
+  /* -- token vault ------------------------------------------------------- */
+
+  handle<[unknown, unknown], void>(IPC.vaultSaveTokens, (id, tokens) => {
+    const target = findServer(requireString(id, 'id', 64));
+    const rawTokens = asRecord(tokens, 'tokens');
+
+    const status = requireVault().writeTokens(target.id, {
+      accessToken: optionalToken(rawTokens.accessToken, 'accessToken'),
+      refreshToken: optionalToken(rawTokens.refreshToken, 'refreshToken'),
+    });
+
+    if (!status.secureStorageAvailable) {
+      console.warn(
+        `[vault] OS secure storage unavailable — tokens for "${target.name}" kept in memory only.`,
+      );
+    }
+  });
+
+  /* -- probe / URL validation -------------------------------------------- */
+
+  handle<[unknown], HealthProbeResult>(IPC.serverProbe, async (baseUrl) => {
+    const raw = requireString(baseUrl, 'baseUrl', 2048);
+    const normalized = tryNormalizeServerUrl(raw);
+
+    if (!normalized.ok) {
+      return {
+        ok: false,
+        latencyMs: null,
+        version: null,
+        engineAvailable: null,
+        error: normalized.error,
+        statusCode: null,
+        probedUrl: raw,
+      };
+    }
+
+    const result = await probeServer(normalized.baseUrl);
+
+    if (config.servers.some((server) => server.baseUrl === normalized.baseUrl)) {
+      persistConfig({
+        ...config,
+        servers: config.servers.map((server) =>
+          server.baseUrl === normalized.baseUrl
+            ? {
+                ...server,
+                lastLatencyMs: result.latencyMs,
+                lastCheckedAt: result.ok ? nowIso() : server.lastCheckedAt,
+                serverVersion: result.version ?? server.serverVersion,
+              }
+            : server,
+        ),
+      });
+    }
+
+    return result;
+  });
+
+  handle<[unknown], ServerUrlValidation>(IPC.serverValidateUrl, (baseUrl) => {
+    if (typeof baseUrl !== 'string') return { ok: false, error: 'Server address is required.' };
+    return tryNormalizeServerUrl(baseUrl);
+  });
+
+  /* -- settings --------------------------------------------------------- */
+
+  handle<[], DesktopSettings>(IPC.settingsGet, () => config.settings);
+
+  handle<[unknown], DesktopSettings>(IPC.settingsUpdate, (patch) => {
+    const rawPatch = asRecord(patch, 'patch');
+
+    if (rawPatch.downloadDir !== undefined && rawPatch.downloadDir !== null) {
+      const candidate = requireString(rawPatch.downloadDir, 'downloadDir', 1024);
+      if (!path.isAbsolute(candidate)) {
+        throw new Error('The archive folder must be an absolute path.');
+      }
+      if (!existsSync(candidate)) mkdirSync(candidate, { recursive: true });
+    }
+
+    if (rawPatch.playerKind !== undefined && rawPatch.playerKind !== null) {
+      if (typeof rawPatch.playerKind !== 'string' || !PLAYER_KINDS.has(rawPatch.playerKind)) {
+        throw new Error('"playerKind" must be one of potplayer, mpv, vlc or custom.');
+      }
+    }
+
+    const merged = DesktopSettingsSchema.parse({ ...config.settings, ...rawPatch });
+    persistConfig({ ...config, settings: merged });
+
+    if (merged.launchAtLogin !== config.settings.launchAtLogin) {
+      app.setLoginItemSettings({ openAtLogin: merged.launchAtLogin, openAsHidden: true });
+    }
+
+    return merged;
+  });
+
+  handle<[], string | null>(IPC.dialogChooseDirectory, async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Choose the local archive folder',
+      defaultPath: currentDownloadDir(true),
+      properties: ['openDirectory', 'createDirectory'],
+      buttonLabel: 'Use this folder',
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  handle<[], string | null>(IPC.dialogChoosePlayer, async () => {
+    const filters =
+      process.platform === 'win32'
+        ? [{ name: 'Player executable', extensions: ['exe'] }]
+        : [{ name: 'All files', extensions: ['*'] }];
+
+    const result = await dialog.showOpenDialog({
+      title: 'Choose a media player executable',
+      properties: ['openFile'],
+      filters,
+    });
+    return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  handle<[], LocalPlayerAvailability>(IPC.playersDetect, () => detectLocalPlayers());
+
+  /* -- signed download -> local archive ---------------------------------- */
+
+  handle<[unknown], DownloadResult>(IPC.downloadStart, (request) => {
+    const raw = asRecord(request, 'request');
+    const url = requireString(raw.url, 'url', 4096);
+    const fileName = requireString(raw.fileName, 'fileName', 512);
+
+    const ticket = typeof raw.ticket === 'string' ? raw.ticket : null;
+    const requestedDir =
+      typeof raw.saveDir === 'string' && raw.saveDir.trim().length > 0
+        ? raw.saveDir.trim()
+        : currentDownloadDir(true);
+
+    if (!path.isAbsolute(requestedDir)) {
+      throw new Error('The download folder must be an absolute path.');
+    }
+
+    // The renderer may only write inside the folders this app manages.
+    assertPathInsideAnyDir(allowedPathRoots(), requestedDir, { allowEqual: true });
+    if (!existsSync(requestedDir)) mkdirSync(requestedDir, { recursive: true });
+
+    const payload: DownloadRequest = {
+      url,
+      fileName,
+      ticket,
+      saveDir: requestedDir,
+      openWhenDone: raw.openWhenDone === true,
+    };
+
+    return requireDownloads().download(payload);
+  });
+
+  handle<[unknown], boolean>(IPC.downloadCancel, (id) =>
+    requireDownloads().cancel(requireString(id, 'id', 128)),
+  );
+
+  /* -- player / shell --------------------------------------------------- */
+
+  handle<[unknown], void>(IPC.playerOpen, async (input) => {
+    const raw = asRecord(input, 'input');
+    const mediaPath = requireString(raw.path, 'path', 4096);
+
+    const playerKind: PlayerKind | null =
+      typeof raw.playerKind === 'string' && PLAYER_KINDS.has(raw.playerKind)
+        ? (raw.playerKind as PlayerKind)
+        : config.settings.playerKind;
+
+    const playerPath =
+      typeof raw.playerPath === 'string' && raw.playerPath.trim().length > 0
+        ? raw.playerPath.trim()
+        : config.settings.playerPath;
+
+    await openWithLocalPlayer({ path: mediaPath, playerKind, playerPath });
+  });
+
+  handle<[unknown], void>(IPC.shellReveal, (targetPath) => {
+    const value = requireString(targetPath, 'path', 4096);
+    assertPathInsideAnyDir(allowedPathRoots(), value, { allowEqual: false });
+    if (!existsSync(value)) throw new Error(`Path not found: ${value}`);
+    shell.showItemInFolder(path.resolve(value));
+  });
+
+  handle<[unknown], void>(IPC.shellOpenExternal, async (url) => {
+    const value = requireString(url, 'url', 4096);
+
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      throw new Error('Not a valid URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Only http(s) links can be opened externally.');
+    }
+    await shell.openExternal(parsed.toString());
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Bootstrap                                                                  */
+/* -------------------------------------------------------------------------- */
+
+function bootstrap(): void {
+  app.setAppUserModelId(APP_USER_MODEL_ID);
+
+  mkdirSync(app.getPath('userData'), { recursive: true });
+  configPath = path.join(app.getPath('userData'), 'config.json');
+  config = loadConfig(configPath);
+
+  // Apply the persisted "launch at login" preference once per launch.
+  app.setLoginItemSettings({ openAtLogin: config.settings.launchAtLogin, openAsHidden: true });
+
+  vault = new TokenVault(app.getPath('userData'));
+  vault.prune(config.servers.map((server) => server.id));
+
+  const vaultStatus = vault.getStatus();
+  if (vaultStatus.warning) console.warn(`[vault] ${vaultStatus.warning}`);
+
+  downloads = new DownloadManager({
+    getSettings: () => config.settings,
+    emitProgress: (event: DownloadProgressEvent) => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send(IPC.downloadProgress, event);
+      }
+    },
+    onCompleted: async (result) => {
+      // "Recording finished" → pull it into the local player automatically.
+      try {
+        await openWithLocalPlayer({
+          path: result.savedPath,
+          playerKind: config.settings.playerKind,
+          playerPath: config.settings.playerPath,
+        });
+      } catch (error) {
+        console.warn(
+          `[download] could not auto-open ${result.savedPath}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    },
+  });
+
+  registerIpcHandlers();
+
+  mainWindow = createMainWindow();
+  tray = createTray();
+
+  app.on('activate', showMainWindow);
+}
+
+// Single instance: focus the existing window instead of starting a second tray.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showMainWindow);
+
+  app.on('window-all-closed', () => {
+    // Windows: keep running in the tray unless the user really quit.
+    if (!isQuitting && config.settings.minimizeToTray) return;
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    downloads?.cancelAll();
+    tray?.destroy();
+    tray = null;
+  });
+
+  app.whenReady().then(bootstrap).catch((error: unknown) => {
+    console.error('[main] failed to start:', error);
+    dialog.showErrorBox(
+      'StreamForge could not start',
+      error instanceof Error ? error.message : String(error),
+    );
+    app.quit();
+  });
+}

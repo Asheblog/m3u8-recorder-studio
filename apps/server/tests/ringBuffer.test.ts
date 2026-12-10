@@ -1,0 +1,126 @@
+import { describe, expect, it } from 'vitest';
+
+import { LogRingBuffer, RingBuffer } from '../src/engine/ringBuffer.js';
+
+/**
+ * The ring buffer is what keeps a multi-hour recording from exhausting memory.
+ * The critical properties are: bounded size, oldest-first ordering, and correct
+ * partial-line handling across chunk boundaries.
+ */
+
+describe('RingBuffer', () => {
+  it('keeps insertion order below capacity', () => {
+    const buffer = new RingBuffer<number>(5);
+    buffer.pushAll([1, 2, 3]);
+    expect(buffer.toArray()).toEqual([1, 2, 3]);
+    expect(buffer.size).toBe(3);
+    expect(buffer.dropped).toBe(0);
+  });
+
+  it('evicts the oldest items beyond capacity', () => {
+    const buffer = new RingBuffer<number>(3);
+    buffer.pushAll([1, 2, 3, 4, 5]);
+    expect(buffer.toArray()).toEqual([3, 4, 5]);
+    expect(buffer.size).toBe(3);
+    expect(buffer.dropped).toBe(2);
+  });
+
+  it('wraps many times without leaking or reordering', () => {
+    const buffer = new RingBuffer<number>(4);
+    for (let i = 0; i < 1000; i += 1) buffer.push(i);
+    expect(buffer.toArray()).toEqual([996, 997, 998, 999]);
+    expect(buffer.size).toBe(4);
+    expect(buffer.dropped).toBe(996);
+  });
+
+  it('returns the newest n items in oldest-first order', () => {
+    const buffer = new RingBuffer<number>(10);
+    buffer.pushAll([1, 2, 3, 4, 5]);
+    expect(buffer.last(2)).toEqual([4, 5]);
+    expect(buffer.last(99)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('clears cleanly', () => {
+    const buffer = new RingBuffer<number>(3);
+    buffer.pushAll([1, 2, 3]);
+    buffer.clear();
+    expect(buffer.toArray()).toEqual([]);
+    expect(buffer.isEmpty).toBe(true);
+  });
+
+  it('rejects a nonsensical capacity', () => {
+    expect(() => new RingBuffer<number>(0)).toThrow(RangeError);
+    expect(() => new RingBuffer<number>(-1)).toThrow(RangeError);
+  });
+
+  it('does not expose internal storage (mutating the snapshot is safe)', () => {
+    const buffer = new RingBuffer<number>(3);
+    buffer.pushAll([1, 2, 3]);
+    const snapshot = buffer.toArray();
+    snapshot.push(99);
+    expect(buffer.toArray()).toEqual([1, 2, 3]);
+  });
+});
+
+describe('LogRingBuffer', () => {
+  it('caps retention at 1000 lines by default', () => {
+    const logs = new LogRingBuffer();
+    expect(logs.capacity).toBe(1000);
+
+    for (let i = 0; i < 1500; i += 1) logs.appendChunk(`line ${i}\n`);
+    const all = logs.toArray();
+    expect(all).toHaveLength(1000);
+    expect(all[0]).toBe('line 500');
+    expect(all[999]).toBe('line 1499');
+    expect(logs.dropped).toBe(500);
+  });
+
+  it('splits chunks on newlines and holds a partial line', () => {
+    const logs = new LogRingBuffer({ capacity: 10 });
+    expect(logs.appendChunk('hello')).toEqual([]);
+    expect(logs.appendChunk(' world\nsecond')).toEqual(['hello world']);
+    expect(logs.appendChunk(' line\n')).toEqual(['second line']);
+    expect(logs.toArray()).toEqual(['hello world', 'second line']);
+  });
+
+  it('flushes a trailing line without a newline', () => {
+    const logs = new LogRingBuffer();
+    logs.appendChunk('tail line');
+    expect(logs.flush()).toEqual(['tail line']);
+    expect(logs.toArray()).toEqual(['tail line']);
+  });
+
+  it('strips ANSI escapes and control characters', () => {
+    const logs = new LogRingBuffer();
+    logs.appendChunk('\u001b[32mOK\u001b[0m done\u0007\n');
+    expect(logs.toArray()).toEqual(['OK done']);
+  });
+
+  it('drops blank lines instead of storing them', () => {
+    const logs = new LogRingBuffer();
+    logs.appendChunk('\n\n   \nreal\n');
+    expect(logs.toArray()).toEqual(['real']);
+  });
+
+  it('truncates pathologically long lines', () => {
+    const logs = new LogRingBuffer({ capacity: 5, maxLineLength: 50 });
+    logs.appendChunk(`${'x'.repeat(500)}\n`);
+    const [line] = logs.toArray();
+    expect(line).toBeDefined();
+    expect(line?.length).toBe(50);
+    expect(line?.endsWith('…')).toBe(true);
+  });
+
+  it('flushes a never-terminated pending line once it exceeds the limit', () => {
+    const logs = new LogRingBuffer({ capacity: 5, maxLineLength: 32 });
+    logs.appendChunk('y'.repeat(100));
+    // The over-long pending buffer is emitted rather than growing forever.
+    expect(logs.size).toBe(1);
+  });
+
+  it('handles CRLF line endings', () => {
+    const logs = new LogRingBuffer();
+    logs.appendChunk('a\r\nb\r\n');
+    expect(logs.toArray()).toEqual(['a', 'b']);
+  });
+});

@@ -1,0 +1,89 @@
+name: Docker Publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/asheblog/m3u8-recorder-studio
+
+jobs:
+  build-and-push:
+    name: Build ${{ matrix.platform }} image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---- multi-arch prerequisites -------------------------------------
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64,amd64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ---- image metadata -------------------------------------------------
+      - name: Derive image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            # moving tag on main
+            type=raw,value=latest,enable={{is_default_branch}}
+            # immutable tag per commit
+            type=sha,prefix=sha-,format=short,enable=true
+            # v1.2.3 and v1.2 releases
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+          labels: |
+            org.opencontainers.image.title=StreamForge (M3U8 Recorder Studio)
+            org.opencontainers.image.description=Self-hosted M3U8/IPTV recording studio — Fastify API + Web UI + N_m3u8DL-RE engine
+            org.opencontainers.image.licenses=MIT
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          # Single manifest list covering both arches.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=multiarch
+          cache-to: type=gha,mode=max,scope=multiarch
+          provenance: true
+          sbom: true
+
+      - name: Summarise published tags
+        run: |
+          echo '### Published image' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ env.IMAGE }}" >> "$GITHUB_STEP_SUMMARY"
+          echo 'platforms: linux/amd64, linux/arm64' >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

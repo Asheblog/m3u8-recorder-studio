@@ -1,0 +1,101 @@
+# ===========================================================================
+#  StreamForge — 1Panel 极简部署 / Minimal 1Panel deployment
+#
+#  1. 打开 1Panel →「容器」→「编排」→「创建编排」
+#     Open 1Panel → Containers → Orchestration → Create
+#  2. 把本文件整段粘贴进编辑器，只改下面标了 【必改】 的那一行
+#     Paste this whole file, then edit ONLY the line marked 【必改】 / REQUIRED
+#  3. 点击「确认」，等 30 秒，浏览器打开  http://<服务器IP>:3000
+#     Confirm, wait ~30 seconds, open http://<your-server-ip>:3000
+#
+#  Only 1 required setting. Everything else has a safe default.
+#  只有 1 项必填，其余全部有安全默认值。
+# ===========================================================================
+
+services:
+  streamforge:
+    # 预构建的多架构镜像（linux/amd64 + linux/arm64），无需在服务器上编译。
+    # Prebuilt multi-arch image (amd64 + arm64) — nothing is compiled on your server.
+    image: ghcr.io/asheblog/m3u8-recorder-studio:latest
+    container_name: streamforge
+    restart: unless-stopped
+
+    ports:
+      # 单个端口同时承载 Web 界面、REST API 与 WebSocket（wss/ws）。
+      # ONE port serves the web UI, the REST API and the WebSocket.
+      # 如果 3000 已被占用，把 APP_PORT 改成别的（例如 8080）。
+      # If 3000 is taken, change APP_PORT (e.g. 8080) — the container side stays 3000.
+      - "${APP_PORT:-3000}:3000"
+
+    environment:
+      # ---------------------------------------------------------------
+      # 【必改 / REQUIRED】 JWT 签名密钥 —— 用下面的命令生成，粘贴进来即可。
+      # JWT signing secret — generate with the command below and paste it in.
+      #
+      #     openssl rand -hex 32
+      #
+      # The service refuses to start if this is left empty (no insecure
+      # default is ever shipped).
+      # ---------------------------------------------------------------
+      JWT_SECRET: "${JWT_SECRET:?请先生成 JWT_SECRET：openssl rand -hex 32  /  Please set JWT_SECRET: openssl rand -hex 32}"
+
+      # ---------------------------------------------------------------
+      # 【可选 / OPTIONAL】 初始管理员密码。
+      # 不填 = 首次启动时自动生成一个随机密码并打印在容器日志里：
+      #   docker logs streamforge 2>&1 | grep -i "admin"
+      # Leave empty = a random password is generated on first boot and printed
+      # to the container log (see the command above).
+      # ---------------------------------------------------------------
+      # INITIAL_ADMIN_PASSWORD: "change-me-please"
+      INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:-}"
+
+      # 时区：影响日志时间、录制任务的时间显示与定时任务。
+      # Timezone: affects log timestamps, task times and any scheduling.
+      TZ: "${TZ:-Asia/Shanghai}"
+
+      # 以下由镜像内置，一般不需要改动。
+      # Set by the image itself — normally no need to touch these.
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      DATA_DIR: /app/data
+      DOWNLOADS_DIR: /app/downloads
+      TEMP_DIR: /app/temp
+      STATIC_DIR: /app/web-dist
+
+    volumes:
+      # 三个目录，`docker compose down && up` 之后数据依然在。
+      # Three folders — your data survives `docker compose down && up`.
+      #
+      # 提示 / HINT: 如果日志出现 EACCES / Permission denied，说明 1Panel 的
+      # 应用目录属主与容器内的 node 用户（uid 1000）不一致。二选一：
+      #   a) 在 1Panel「文件」里把 data / downloads / temp 的属主改成 1000:1000；
+      #   b) 或者把下面三行换成命名卷（注释掉的写法），避开宿主目录权限：
+      #       - streamforge-data:/app/data
+      # 然后在文件末尾取消注释 volumes: 段的命名卷定义。
+      - ./data:/app/data:rw
+      - ./downloads:/app/downloads:rw
+      - ./temp:/app/temp:rw
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'curl --fail --silent --show-error --max-time 4 "http://127.0.0.1:3000/api/health" >/dev/null || exit 1'
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# 需要命名卷时取消下面的注释（并把上面的 ./data 等改成命名卷写法）。
+# Uncomment when you prefer named volumes over host bind mounts.
+#
+# volumes:
+#   streamforge-data:
+#   streamforge-downloads:
+#   streamforge-temp:

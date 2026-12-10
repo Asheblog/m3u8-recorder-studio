@@ -1,0 +1,34 @@
+import type { Env } from './config/env.js';
+import type { DbHandle } from './db/client.js';
+import type { RecorderManager } from './engine/recorderManager.js';
+import type { AuditService } from './services/audit.js';
+import type { SettingsService } from './services/settings.js';
+import type { StorageService } from './services/storage.js';
+import type { TicketService } from './services/tickets.js';
+import type { AuthenticatedUser } from './security/rbac.js';
+import type { TokenService } from './security/jwt.js';
+import type { WsHub } from './ws/hub.js';
+
+/**
+ * Dependency container handed to every route plugin.
+ *
+ * An explicit object (rather than module-level singletons) keeps the server
+ * testable: integration tests build a full context against a temp SQLite file and
+ * a fake recorder binary.
+ */
+export interface AppContext {
+  readonly env: Env;
+  readonly dbh: DbHandle;
+  readonly tokens: TokenService;
+  readonly settings: SettingsService;
+  readonly storage: StorageService;
+  readonly audit: AuditService;
+  readonly tickets: TicketService;
+  readonly recorder: RecorderManager;
+  readonly hub: WsHub;
+  readonly log: (message: string) => void;
+  /** `HH:MM:SS`-style helpers shared by routes. */
+  readonly version: string;
+  /** Re-read an account row (used by the WS/image-proxy token fallback path). */
+  readonly rbacLoadUser: (userId: string) => AuthenticatedUser | null;
+}

@@ -1,0 +1,220 @@
+/**
+ * StreamForge Studio — design tokens.
+ *
+ * Two complete themes, strictly aligned with the Figma "StreamForge" file:
+ *
+ *   • Dark Studio   — deep near-black canvas, violet→cyan accent, "studio at night"
+ *   • Light Studio  — soft paper canvas, same accent, "studio at day"
+ *
+ * Every colour the application renders is expressed here as a CSS custom
+ * property so a single `data-theme` attribute on <html> re-skins the whole app
+ * without a re-render. Nothing in the component tree hard-codes a hex value.
+ *
+ * Naming contract (imported by `tailwind.css` and consumed via Tailwind
+ * utilities such as `bg-surface`, `text-muted`, `border-subtle`):
+ *   --bg-*        surfaces, from furthest back to most elevated
+ *   --border-*    hairlines
+ *   --text-*      foreground ramp
+ *   --accent-*    primary action colour
+ *   --status-*    semantic state colours (+ a `-soft` tinted background)
+ */
+
+/* -------------------------------------------------------------------------- */
+/* Dark Studio (default)                                                      */
+/* -------------------------------------------------------------------------- */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Surfaces ------------------------------------------------------------- */
+  --bg-canvas: #080b10;
+  --bg-surface: #0d1219;
+  --bg-elevated: #121a24;
+  --bg-terminal: #05070b;
+  /* The video stage is ALWAYS deep, in both themes — a cinema-black viewport */
+  --bg-video-stage: #0f172a;
+  --bg-scrim: rgb(3 5 9 / 0.72);
+
+  /* Borders -------------------------------------------------------------- */
+  --border-subtle: #1b2430;
+  --border-strong: #2a3746;
+
+  /* Foreground ramp ------------------------------------------------------ */
+  --text-primary: #e8eef7;
+  --text-secondary: #a8b6c8;
+  --text-muted: #6b7c91;
+  --text-on-accent: #ffffff;
+
+  /* Brand accent (violet → cyan) ---------------------------------------- */
+  --accent-primary: #6d8bff;
+  --accent-primary-hover: #849cff;
+  --accent-primary-soft: rgb(109 139 255 / 0.14);
+  --accent-gradient: linear-gradient(135deg, #6d8bff 0%, #9d6bff 52%, #4fd1c5 100%);
+
+  /* Semantic status ----------------------------------------------------- */
+  --status-recording: #ff4d6d;
+  --status-recording-soft: rgb(255 77 109 / 0.14);
+  --status-success: #35d6a4;
+  --status-success-soft: rgb(53 214 164 / 0.14);
+  --status-warning: #ffb340;
+  --status-warning-soft: rgb(255 179 64 / 0.14);
+  --status-info: #4fb0ff;
+  --status-info-soft: rgb(79 176 255 / 0.14);
+  --status-neutral-soft: rgb(168 182 200 / 0.12);
+
+  /* Elevation + syntax --------------------------------------------------- */
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.45);
+  --shadow-md: 0 8px 24px -12px rgb(0 0 0 / 0.7);
+  --shadow-lg: 0 24px 60px -24px rgb(0 0 0 / 0.85);
+  --shadow-glow: 0 0 0 1px rgb(109 139 255 / 0.35), 0 12px 40px -18px rgb(109 139 255 / 0.6);
+
+  --term-fg: #c7d3e2;
+  --term-fg-dim: #55637a;
+  --term-bg: #05070b;
+  --term-selection: rgb(109 139 255 / 0.28);
+
+  /* ANSI 16-colour palette (indices 0-15) used by `ansiParser` → <span>. */
+  --term-ansi-0: #2a3746;
+  --term-ansi-1: #ff6b81;
+  --term-ansi-2: #35d6a4;
+  --term-ansi-3: #ffd166;
+  --term-ansi-4: #6d8bff;
+  --term-ansi-5: #c792ea;
+  --term-ansi-6: #4fd1c5;
+  --term-ansi-7: #c7d3e2;
+  --term-ansi-8: #55637a;
+  --term-ansi-9: #ff8fa3;
+  --term-ansi-10: #6ee7c0;
+  --term-ansi-11: #ffe08a;
+  --term-ansi-12: #93aaff;
+  --term-ansi-13: #dbb2ff;
+  --term-ansi-14: #86e8e0;
+  --term-ansi-15: #eef4fb;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Light Studio                                                               */
+/* -------------------------------------------------------------------------- */
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f6fb;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-terminal: #f8fafc;
+  /* Intentionally identical to Dark Studio: the stage stays cinematic */
+  --bg-video-stage: #0f172a;
+  --bg-scrim: rgb(15 23 42 / 0.42);
+
+  --border-subtle: #e3e8f0;
+  --border-strong: #c9d3e2;
+
+  --text-primary: #0d1522;
+  --text-secondary: #4a5a71;
+  --text-muted: #7a8aa1;
+  --text-on-accent: #ffffff;
+
+  --accent-primary: #4f6cf6;
+  --accent-primary-hover: #3f5bea;
+  --accent-primary-soft: rgb(79 108 246 / 0.1);
+  --accent-gradient: linear-gradient(135deg, #4f6cf6 0%, #8b5cf6 52%, #14b8a6 100%);
+
+  --status-recording: #e11d48;
+  --status-recording-soft: rgb(225 29 72 / 0.1);
+  --status-success: #0f9d76;
+  --status-success-soft: rgb(15 157 118 / 0.1);
+  --status-warning: #b45309;
+  --status-warning-soft: rgb(180 83 9 / 0.1);
+  --status-info: #0b74d1;
+  --status-info-soft: rgb(11 116 209 / 0.1);
+  --status-neutral-soft: rgb(74 90 113 / 0.08);
+
+  --shadow-sm: 0 1px 2px rgb(13 21 34 / 0.06);
+  --shadow-md: 0 10px 24px -14px rgb(13 21 34 / 0.22);
+  --shadow-lg: 0 26px 60px -28px rgb(13 21 34 / 0.25);
+  --shadow-glow: 0 0 0 1px rgb(79 108 246 / 0.25), 0 12px 36px -20px rgb(79 108 246 / 0.5);
+
+  --term-fg: #16202e;
+  --term-fg-dim: #93a1b3;
+  --term-bg: #f8fafc;
+  --term-selection: rgb(79 108 246 / 0.18);
+
+  --term-ansi-0: #1f2937;
+  --term-ansi-1: #c81e4b;
+  --term-ansi-2: #0f7a5a;
+  --term-ansi-3: #8a5a00;
+  --term-ansi-4: #2f4bd8;
+  --term-ansi-5: #7a3ec9;
+  --term-ansi-6: #0d7d75;
+  --term-ansi-7: #4a5a71;
+  --term-ansi-8: #93a1b3;
+  --term-ansi-9: #e11d48;
+  --term-ansi-10: #0f9d76;
+  --term-ansi-11: #b45309;
+  --term-ansi-12: #4f6cf6;
+  --term-ansi-13: #8b5cf6;
+  --term-ansi-14: #14b8a6;
+  --term-ansi-15: #0d1522;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Theme-independent geometry / motion tokens                                 */
+/* -------------------------------------------------------------------------- */
+
+:root {
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --radius-pill: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --font-sans:
+    'Inter var', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+  --font-mono:
+    'JetBrains Mono', 'SFMono-Regular', 'Cascadia Code', 'Cascadia Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-slow: 320ms;
+
+  --sidebar-width: 228px;
+  --titlebar-height: 36px;
+  --mobile-topbar-height: 56px;
+  --mobile-tabbar-height: 60px;
+
+  /* z-index scale: one authority, no ad-hoc 9999s */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-titlebar: 30;
+  --z-drawer: 40;
+  --z-dropdown: 50;
+  --z-modal: 60;
+  --z-toast: 70;
+}
+
+/* Honour the OS "reduce motion" setting everywhere. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

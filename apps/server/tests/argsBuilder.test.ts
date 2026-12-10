@@ -1,0 +1,196 @@
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+import { buildRecorderArgs, formatCommandForLog, redactArgs } from '../src/engine/argsBuilder.js';
+
+/**
+ * `argsBuilder` is the firewall between a user payload and the recorder CLI.
+ * These tests pin the sandbox invariants: the server-chosen directories always
+ * win, and nothing from the request body can become an extra flag.
+ */
+
+const SAVE_DIR = path.resolve('/srv/downloads/user-1/task-1');
+const TMP_DIR = path.resolve('/srv/temp/user-1/task-1');
+
+const baseInput = {
+  url: 'https://example.com/live/index.m3u8',
+  saveDir: SAVE_DIR,
+  tmpDir: TMP_DIR,
+  saveName: 'My Show 01',
+  options: {},
+  ffmpegBin: '/usr/bin/ffmpeg',
+};
+
+describe('buildRecorderArgs', () => {
+  it('locks --save-dir and --tmp-dir to the server-provided sandbox', () => {
+    const { args } = buildRecorderArgs(baseInput);
+    const saveDirIndex = args.indexOf('--save-dir');
+    const tmpDirIndex = args.indexOf('--tmp-dir');
+
+    expect(saveDirIndex).toBeGreaterThan(-1);
+    expect(tmpDirIndex).toBeGreaterThan(-1);
+    expect(args[saveDirIndex + 1]).toBe(SAVE_DIR);
+    expect(args[tmpDirIndex + 1]).toBe(TMP_DIR);
+  });
+
+  it('emits exactly one --save-dir / --tmp-dir even when options try to add more', () => {
+    // `RecordingOptionsSchema` strips these before we ever get here, but the
+    // builder must also be immune to a caller that bypasses validation.
+    const hostile = {
+      ...baseInput,
+      options: {
+        saveName: 'x',
+        'save-dir': '/etc',
+        saveDir: '/etc',
+        'tmp-dir': '/etc',
+      } as never,
+    };
+    const { args } = buildRecorderArgs(hostile);
+    expect(args.filter((arg) => arg === '--save-dir')).toHaveLength(1);
+    expect(args.filter((arg) => arg === '--tmp-dir')).toHaveLength(1);
+    expect(args).not.toContain('/etc');
+  });
+
+  it('maps every whitelisted option to its documented flag', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: {
+        saveName: 'show',
+        threadCount: 8,
+        downloadRetryCount: 3,
+        maxSpeed: '10M',
+        muxFormat: 'mp4',
+        liveRealTimeMerge: true,
+        liveRecordLimit: '01:30:00',
+        headers: { Referer: 'https://example.com/', 'User-Agent': 'M3U8Studio/1.0' },
+        customProxy: 'socks5://127.0.0.1:1080',
+        adKeyword: 'AD',
+        autoSelect: true,
+      },
+    });
+
+    expect(args).toContain('--thread-count');
+    expect(args[args.indexOf('--thread-count') + 1]).toBe('8');
+    expect(args[args.indexOf('--download-retry-count') + 1]).toBe('3');
+    expect(args[args.indexOf('--max-speed') + 1]).toBe('10M');
+    expect(args).toContain('--live-real-time-merge');
+    expect(args[args.indexOf('--live-record-limit') + 1]).toBe('01:30:00');
+    expect(args[args.indexOf('--ad-keyword') + 1]).toBe('AD');
+    expect(args).toContain('--auto-select');
+    expect(args[args.indexOf('--custom-proxy') + 1]).toBe('socks5://127.0.0.1:1080');
+    expect(args.filter((arg) => arg === '--header')).toHaveLength(2);
+    expect(args).toContain('Referer: https://example.com/');
+    expect(args).toContain('--mux-after-done');
+  });
+
+  it('uses binary-merge (no ffmpeg) for the ts container', () => {
+    const { args, muxFormat, expectedFileName } = buildRecorderArgs({
+      ...baseInput,
+      options: { muxFormat: 'ts' },
+    });
+    expect(muxFormat).toBe('ts');
+    expect(args).toContain('--binary-merge');
+    expect(args).not.toContain('--mux-after-done');
+    expect(expectedFileName).toMatch(/\.ts$/);
+  });
+
+  it('strips path separators and traversal from saveName', () => {
+    const { args, expectedFileName } = buildRecorderArgs({
+      ...baseInput,
+      saveName: '../../etc/pa$$wd:..',
+    });
+    const saveName = args[args.indexOf('--save-name') + 1] ?? '';
+    expect(saveName).not.toContain('/');
+    expect(saveName).not.toContain('\\');
+    expect(saveName).not.toContain('..');
+    expect(saveName).not.toContain(':');
+    expect(expectedFileName.startsWith(saveName)).toBe(true);
+  });
+
+  it('rejects an option-injection attempt through saveName', () => {
+    // A save name that starts with "-" would be parsed by the child's own argument
+    // parser as a flag, so it is refused outright.
+    expect(() => buildRecorderArgs({ ...baseInput, saveName: '--ffmpeg-binary-path' })).toThrow(
+      /must not start with/,
+    );
+  });
+
+  it('resolves the sandbox directories to absolute paths', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      saveDir: 'relative/dir',
+      tmpDir: 'relative/tmp',
+    });
+    const saveDir = args[args.indexOf('--save-dir') + 1] ?? '';
+    const tmpDir = args[args.indexOf('--tmp-dir') + 1] ?? '';
+    expect(path.isAbsolute(saveDir)).toBe(true);
+    expect(path.isAbsolute(tmpDir)).toBe(true);
+  });
+
+  it('rejects an invalid maxSpeed that bypassed the schema', () => {
+    expect(() =>
+      buildRecorderArgs({
+        ...baseInput,
+        options: { maxSpeed: '10M; rm -rf /' },
+      }),
+    ).toThrow(/maxSpeed/);
+  });
+
+  it('rejects an invalid liveRecordLimit that bypassed the schema', () => {
+    expect(() =>
+      buildRecorderArgs({
+        ...baseInput,
+        options: { liveRecordLimit: '01:99:99' },
+      }),
+    ).toThrow(/liveRecordLimit/);
+  });
+
+  it('deletes intermediate segments unless live-keep was requested with real-time merge', () => {
+    const plain = buildRecorderArgs({ ...baseInput, options: {} });
+    expect(plain.args).toContain('--del-after-done');
+
+    const keepIgnored = buildRecorderArgs({ ...baseInput, options: { liveKeepSegments: true } });
+    expect(keepIgnored.args).toContain('--del-after-done');
+
+    const keepApplied = buildRecorderArgs({
+      ...baseInput,
+      options: { liveKeepSegments: true, liveRealTimeMerge: true },
+    });
+    expect(keepApplied.args).not.toContain('--del-after-done');
+  });
+
+  it('clamps out-of-range numeric options instead of forwarding them', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { threadCount: 999, downloadRetryCount: -5 },
+    });
+    expect(args[args.indexOf('--thread-count') + 1]).toBe('32');
+    expect(args[args.indexOf('--download-retry-count') + 1]).toBe('0');
+  });
+});
+
+describe('redactArgs', () => {
+  it('masks header credentials and proxy URLs', () => {
+    const redacted = redactArgs([
+      'https://example.com/a.m3u8',
+      '--header',
+      'Authorization: Bearer super-secret-token',
+      '--custom-proxy',
+      'http://user:pass@proxy:8080',
+    ]);
+    expect(redacted).toContain('Authorization: ***');
+    expect(redacted).not.toContain('Bearer super-secret-token');
+    expect(redacted).toContain('***');
+    expect(redacted.join(' ')).not.toContain('user:pass');
+  });
+
+  it('keeps non-sensitive flags readable', () => {
+    const redacted = redactArgs(['--thread-count', '8', '--save-name', 'show']);
+    expect(redacted).toEqual(['--thread-count', '8', '--save-name', 'show']);
+  });
+
+  it('quotes arguments that contain spaces in the log line', () => {
+    const line = formatCommandForLog('N_m3u8DL-RE', ['--save-name', 'my show']);
+    expect(line).toContain('"my show"');
+  });
+});

@@ -1,0 +1,87 @@
+# electron-builder configuration — StreamForge Windows desktop client.
+#
+# Produces, for x64 Windows only:
+#   * NSIS installer      -> release/StreamForge-Setup-<version>-x64.exe
+#   * Portable executable -> release/StreamForge-<version>-x64-portable.exe
+#
+# The renderer bundle is copied to `apps/desktop/web-dist` by
+# `scripts/copy-web.mjs` (run as part of `pnpm build`) and shipped as
+# `resources/web-dist`, which `src/main.ts` loads over `file://`.
+#
+# Icons live in `resources/` (committed) because the repo's .gitignore excludes
+# a top-level `build/` directory.
+
+appId: com.asheblog.m3u8recorderstudio
+productName: StreamForge
+copyright: Copyright © 2026 Asheblog
+
+directories:
+  output: release
+  # Icons live in `resources/` (committed) rather than `build/` (git-ignored).
+  buildResources: resources
+
+# `main` in package.json points at dist/main.js
+#
+# `web-dist` is deliberately NOT listed here: it ships via `extraResources`
+# below so the renderer is unpacked next to the executable instead of being
+# read out of the asar archive (a `file://` load from inside asar breaks
+# relative asset resolution for some Vite chunk layouts).
+files:
+  - dist/**/*
+  - package.json
+  - '!**/*.map'
+  - '!**/*.ts'
+  - '!**/*.md'
+  - '!**/{.eslintrc,.eslintrc.js,.prettierrc,tsconfig.json,tsconfig.test.json,vitest.config.mts}'
+  - '!**/{tests,test,scripts,src}/**/*'
+  - '!node_modules/**/{test,tests,__tests__,example,examples,doc,docs}/**'
+  - '!node_modules/**/*.{md,markdown,map,ts}'
+
+asar: true
+asarUnpack:
+  - dist/preload.js
+
+extraResources:
+  # Packaged renderer: loaded by main.ts from process.resourcesPath/web-dist
+  - from: web-dist
+    to: web-dist
+    filter:
+      - '**/*'
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: StreamForge-${version}-${arch}.${ext}
+  requestedExecutionLevel: asInvoker
+  # No code-signing certificate is shipped with this repository; provide
+  # CSC_LINK / CSC_KEY_PASSWORD in CI to sign release builds.
+  signAndEditExecutable: true
+  executableName: StreamForge
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: StreamForge
+  uninstallDisplayName: StreamForge ${version}
+  deleteAppDataOnUninstall: false
+  artifactName: StreamForge-Setup-${version}-${arch}.${ext}
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+
+portable:
+  artifactName: StreamForge-${version}-${arch}-portable.${ext}
+  # Keep the portable build self-contained next to the executable.
+  requestExecutionLevel: user
+
+# Portable build must not require an installer-created data directory, so the
+# app stores its config under %APPDATA%/StreamForge (Electron default userData).
+publish: null

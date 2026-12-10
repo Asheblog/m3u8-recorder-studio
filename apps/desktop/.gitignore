@@ -1,0 +1,8 @@
+# Build artifacts — never committed.
+#
+# `web-dist` is produced by `scripts/copy-web.mjs` (a copy of `apps/web/dist`),
+# `dist` by `tsc`, and `release` by electron-builder.
+dist/
+web-dist/
+release/
+*.tsbuildinfo

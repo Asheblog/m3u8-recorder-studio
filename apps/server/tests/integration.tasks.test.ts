@@ -1,0 +1,677 @@
+import fs from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  auth,
+  createHarness,
+  createUserAndLogin,
+  login,
+  waitFor,
+  type TestHarness,
+} from './helpers/harness.js';
+
+/**
+ * Task lifecycle, ownership isolation, CLI whitelist enforcement and the signed
+ * download flow.
+ */
+
+let harness: TestHarness;
+let adminToken: string;
+let aliceToken: string;
+let bobToken: string;
+
+beforeAll(async () => {
+  harness = await createHarness();
+  const admin = await login(harness.app, 'admin', harness.adminPassword);
+  adminToken = admin.accessToken;
+  aliceToken = (await createUserAndLogin(harness.app, adminToken, 'alice')).accessToken;
+  bobToken = (await createUserAndLogin(harness.app, adminToken, 'bobs')).accessToken;
+});
+
+afterAll(async () => {
+  await harness.close();
+});
+
+describe('GET /api/tasks', () => {
+  it('requires authentication', async () => {
+    const response = await harness.app.inject({ method: 'GET', url: '/api/tasks' });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it('returns an array with a total-count header', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(Array.isArray(response.json())).toBe(true);
+    expect(response.headers['x-total-count']).toBeDefined();
+  });
+});
+
+describe('POST /api/tasks — CLI whitelist', () => {
+  it('rejects ffmpeg-binary-path in options', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: {
+        url: 'https://example.com/live/index.m3u8',
+        options: { 'ffmpeg-binary-path': '/bin/sh' },
+      },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('VALIDATION_FAILED');
+  });
+
+  it.each([
+    [{ 'save-dir': '/etc' }],
+    [{ 'tmp-dir': '/tmp' }],
+    [{ saveDir: '/etc' }],
+    [{ tmpDir: '/tmp' }],
+    [{ 'shell-command': 'rm -rf /' }],
+  ])('rejects the smuggling payload %j', async (options) => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'https://example.com/a.m3u8', options },
+    });
+    expect(response.statusCode).toBe(400);
+    const body = response.json<{ error: { code: string; message: string } }>();
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.message).toContain('Unrecognized');
+  });
+
+  it('rejects a non-http URL scheme', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'file:///etc/passwd' },
+    });
+    expect(response.statusCode).toBe(400);
+  });
+
+  it('accepts a whitelisted payload and creates a queued/running task', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: {
+        url: 'https://example.com/live/index.m3u8',
+        title: 'My Recording',
+        options: { threadCount: 4, muxFormat: 'mp4', autoSelect: true },
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    const task = response.json<{ id: string; status: string; userId: string; title: string }>();
+    expect(task.title).toBe('My Recording');
+    expect(['queued', 'running', 'muxing', 'completed']).toContain(task.status);
+  });
+});
+
+describe('POST /api/tasks/batch', () => {
+  it('creates several tasks at once', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/batch',
+      headers: auth(aliceToken),
+      payload: {
+        tasks: [
+          { url: 'https://example.com/a.m3u8', title: 'batch A' },
+          { url: 'https://example.com/b.m3u8', title: 'batch B' },
+        ],
+        sharedOptions: { threadCount: 2 },
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    const tasks = response.json<Array<{ title: string; options: { threadCount?: number } }>>();
+    expect(tasks).toHaveLength(2);
+    expect(tasks.every((task) => task.options.threadCount === 2)).toBe(true);
+  });
+
+  it('is all-or-nothing: one bad item rejects the whole batch', async () => {
+    const before = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: auth(bobToken),
+    });
+    const beforeCount = before.json<unknown[]>().length;
+
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/batch',
+      headers: auth(bobToken),
+      payload: {
+        tasks: [
+          { url: 'https://example.com/ok.m3u8' },
+          { url: 'https://example.com/bad.m3u8', options: { 'save-dir': '/etc' } },
+        ],
+      },
+    });
+    expect(response.statusCode).toBe(400);
+
+    const after = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: auth(bobToken),
+    });
+    expect(after.json<unknown[]>().length).toBe(beforeCount);
+  });
+});
+
+describe('task ownership isolation', () => {
+  it('hides another user\'s task behind a 404 (not a 403)', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'https://example.com/private.m3u8', title: 'alice private', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
+
+    const asBob = await harness.app.inject({
+      method: 'GET',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(bobToken),
+    });
+    expect(asBob.statusCode).toBe(404);
+    expect(asBob.json<{ error: { code: string } }>().error.code).toBe('NOT_FOUND');
+
+    // ... and cannot be stopped, deleted, or have its logs read.
+    for (const [method, url] of [
+      ['POST', `/api/tasks/${taskId}/stop`],
+      ['DELETE', `/api/tasks/${taskId}`],
+      ['GET', `/api/tasks/${taskId}/logs`],
+    ] as const) {
+      const response = await harness.app.inject({ method, url, headers: auth(bobToken) });
+      expect(response.statusCode).toBe(404);
+    }
+  });
+
+  it('lets the owner read the task', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'https://example.com/owned.m3u8', autoStart: false },
+    });
+    const taskId = created.json<{ id: string }>().id;
+
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+  });
+
+  it('rejects a foreign groupId on task creation', async () => {
+    const group = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/groups',
+      headers: auth(aliceToken),
+      payload: { name: 'alice-group' },
+    });
+    expect(group.statusCode).toBe(201);
+    const groupId = group.json<{ id: string }>().id;
+
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(bobToken),
+      payload: { url: 'https://example.com/x.m3u8', groupId },
+    });
+    expect(response.statusCode).toBe(404);
+  });
+});
+
+describe('task groups', () => {
+  it('creates, lists, updates and deletes a group', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/groups',
+      headers: auth(aliceToken),
+      payload: { name: 'Series', color: '#ff8800' },
+    });
+    expect(created.statusCode).toBe(201);
+    const group = created.json<{ id: string; name: string; color: string }>();
+    expect(group.name).toBe('Series');
+
+    const listed = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks/groups',
+      headers: auth(aliceToken),
+    });
+    expect(listed.json<Array<{ id: string }>>().some((row) => row.id === group.id)).toBe(true);
+
+    const updated = await harness.app.inject({
+      method: 'PUT',
+      url: `/api/tasks/groups/${group.id}`,
+      headers: auth(aliceToken),
+      payload: { name: 'Series 2' },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json<{ name: string }>().name).toBe('Series 2');
+
+    const stopped = await harness.app.inject({
+      method: 'POST',
+      url: `/api/tasks/groups/${group.id}/stop`,
+      headers: auth(aliceToken),
+    });
+    expect(stopped.statusCode).toBe(200);
+    expect(typeof stopped.json<{ stopped: number }>().stopped).toBe('number');
+
+    const deleted = await harness.app.inject({
+      method: 'DELETE',
+      url: `/api/tasks/groups/${group.id}`,
+      headers: auth(aliceToken),
+    });
+    expect(deleted.statusCode).toBe(204);
+  });
+
+  it('rejects duplicate group names', async () => {
+    const payload = { name: 'Duplicate Group' };
+    const first = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/groups',
+      headers: auth(aliceToken),
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const second = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/groups',
+      headers: auth(aliceToken),
+      payload,
+    });
+    expect(second.statusCode).toBe(409);
+  });
+
+  it('serves the /api/task-groups alias', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/task-groups',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(Array.isArray(response.json())).toBe(true);
+  });
+});
+
+describe('GET /api/tasks/stats', () => {
+  it('returns the concurrency + disk shape', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks/stats',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json<Record<string, unknown>>();
+    for (const key of [
+      'runningCount',
+      'queuedCount',
+      'activeUserCount',
+      'totalSpeedBytesPerSecond',
+      'concurrentLimit',
+      'perUserConcurrentLimit',
+      'diskFreeBytes',
+      'diskTotalBytes',
+    ]) {
+      expect(body).toHaveProperty(key);
+    }
+  });
+});
+
+describe('recording lifecycle + signed download', () => {
+  it('runs a task to completion and produces a downloadable file', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: {
+        url: 'https://example.com/movie/index.m3u8',
+        title: 'Movie',
+        options: { saveName: 'movie-test', muxFormat: 'mp4' },
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
+
+    // The fake recorder writes a 2 KiB mp4 after ~120ms.
+    await waitFor(async () => {
+      const response = await harness.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${taskId}`,
+        headers: auth(aliceToken),
+      });
+      const task = response.json<{ status: string }>();
+      return task.status === 'completed' || task.status === 'failed';
+    }, 20_000);
+
+    const task = await harness.app.inject({
+      method: 'GET',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(aliceToken),
+    });
+    const record = task.json<{ status: string; fileName: string | null; progress: number }>();
+    expect(record.status).toBe('completed');
+    expect(record.progress).toBe(100);
+    expect(record.fileName).toContain('movie-test');
+
+    // Logs must be retained (ring buffer) and readable over HTTP.
+    const logs = await harness.app.inject({
+      method: 'GET',
+      url: `/api/tasks/${taskId}/logs`,
+      headers: auth(aliceToken),
+    });
+    expect(logs.statusCode).toBe(200);
+    const logBody = logs.json<{ taskId: string; lines: string[] }>();
+    expect(logBody.taskId).toBe(taskId);
+    expect(logBody.lines.length).toBeGreaterThan(0);
+    expect(logBody.lines.join('\n')).toContain('fetching playlist');
+
+    // The produced file must appear in the library.
+    const files = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files',
+      headers: auth(aliceToken),
+    });
+    expect(files.statusCode).toBe(200);
+    const mediaFiles = files.json<Array<{ id: string; name: string; sizeBytes: number; taskId: string }>>();
+    const produced = mediaFiles.find((file) => file.taskId === taskId);
+    expect(produced).toBeDefined();
+    expect(produced?.sizeBytes).toBe(2048);
+
+    // --- ticket issuance ---------------------------------------------------
+    const ticketResponse = await harness.app.inject({
+      method: 'POST',
+      url: `/api/files/${produced?.id}/ticket`,
+      headers: auth(aliceToken),
+    });
+    expect(ticketResponse.statusCode).toBe(200);
+    const ticket = ticketResponse.json<{
+      ticket: string;
+      url: string;
+      fileId: string;
+      expiresIn: number;
+      fileName?: string;
+      sizeBytes?: number;
+    }>();
+    expect(ticket.expiresIn).toBe(300);
+    expect(ticket.url).toContain('/api/files/download/');
+    expect(ticket.fileName).toBe(produced?.name);
+    expect(ticket.sizeBytes).toBe(2048);
+
+    // The ticket URL works without any JWT.
+    const download = await harness.app.inject({
+      method: 'GET',
+      url: `/api/files/download/${encodeURIComponent(ticket.ticket)}`,
+    });
+    expect(download.statusCode).toBe(200);
+    expect(download.headers['content-type']).toContain('video/mp4');
+    expect(download.headers['accept-ranges']).toBe('bytes');
+    expect(download.headers['content-disposition']).toContain('attachment');
+    expect(download.rawPayload.byteLength).toBe(2048);
+
+    // Range requests work (video scrubbing).
+    const ranged = await harness.app.inject({
+      method: 'GET',
+      url: `/api/files/download/${encodeURIComponent(ticket.ticket)}`,
+      headers: { range: 'bytes=0-99' },
+    });
+    expect(ranged.statusCode).toBe(206);
+    expect(ranged.headers['content-range']).toBe('bytes 0-99/2048');
+    expect(ranged.rawPayload.byteLength).toBe(100);
+
+    // `inline=1` switches the disposition for the preview player.
+    const inline = await harness.app.inject({
+      method: 'GET',
+      url: `/api/files/download/${encodeURIComponent(ticket.ticket)}?inline=1`,
+    });
+    expect(inline.headers['content-disposition']).toContain('inline');
+
+    // An out-of-range request is a 416.
+    const badRange = await harness.app.inject({
+      method: 'GET',
+      url: `/api/files/download/${encodeURIComponent(ticket.ticket)}`,
+      headers: { range: 'bytes=999999-' },
+    });
+    expect(badRange.statusCode).toBe(416);
+  }, 30_000);
+
+  it('rejects an invalid or expired ticket with 404', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files/download/not-a-real-ticket',
+    });
+    expect(response.statusCode).toBe(404);
+  });
+
+  // NOTE: no static /downloads mount exists, so the raw storage tree is unreachable.
+  it('exposes no static /downloads path', async () => {
+    for (const url of ['/downloads/', '/downloads/anything', '/api/files/downloads/x']) {
+      const response = await harness.app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(404);
+    }
+  });
+
+  it('refuses to mint a ticket for another user\'s file', async () => {
+    const files = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files',
+      headers: auth(aliceToken),
+    });
+    const [first] = files.json<Array<{ id: string }>>();
+    expect(first).toBeDefined();
+
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: `/api/files/${first?.id}/ticket`,
+      headers: auth(bobToken),
+    });
+    expect(response.statusCode).toBe(404);
+  });
+});
+
+describe('GET /api/files/storage', () => {
+  it('reports used bytes and the quota', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files/storage',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json<{
+      usedBytes: number;
+      quotaBytes: number | null;
+      fileCount: number;
+      unlimited: boolean;
+    }>();
+    expect(typeof body.usedBytes).toBe('number');
+    expect(body.usedBytes).toBeGreaterThan(0);
+    expect(typeof body.fileCount).toBe('number');
+  });
+
+  it('serves the /usage alias', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files/usage',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+  });
+});
+
+describe('POST /api/files/clean-temp', () => {
+  it('removes orphaned temp directories', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/files/clean-temp',
+      headers: auth(aliceToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json<{ freedBytes: number; removedDirs: number }>();
+    expect(typeof body.freedBytes).toBe('number');
+    expect(typeof body.removedDirs).toBe('number');
+  });
+});
+
+describe('task cancellation', () => {
+  it('stops a running task via POST /:id/stop', async () => {
+    const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(hanging.app, 'admin', hanging.adminPassword);
+      const created = await hanging.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: { url: 'https://example.com/live/hang.m3u8', title: 'hang' },
+      });
+      expect(created.statusCode).toBe(201);
+      const taskId = created.json<{ id: string }>().id;
+
+      // Wait until it is actually running.
+      await waitFor(async () => {
+        const response = await hanging.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return response.json<{ status: string }>().status === 'running';
+      }, 15_000);
+
+      const stopped = await hanging.app.inject({
+        method: 'POST',
+        url: `/api/tasks/${taskId}/stop`,
+        headers: auth(session.accessToken),
+      });
+      expect(stopped.statusCode).toBe(200);
+      expect(stopped.json<{ status: string }>().status).toBe('cancelled');
+
+      // The process must actually be gone, not merely marked cancelled.
+      await waitFor(
+        () => hanging.app.hasRoute({ method: 'GET', url: '/api/tasks' }) && !hanging.owned.ctx.recorder.isRunning(taskId),
+        15_000,
+      );
+      expect(hanging.owned.ctx.recorder.isRunning(taskId)).toBe(false);
+    } finally {
+      await hanging.close();
+    }
+  }, 45_000);
+});
+
+describe('admin global task monitoring', () => {
+  it('lists every user\'s tasks and can stop them', async () => {
+    // Ensure at least two distinct owners have tasks.
+    const bobTask = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(bobToken),
+      payload: { url: 'https://example.com/admin-visibility.m3u8', autoStart: false },
+    });
+    expect(bobTask.statusCode).toBe(201);
+
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/admin/tasks',
+      headers: auth(adminToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const tasks = response.json<Array<{ userId: string }>>();
+    expect(tasks.length).toBeGreaterThan(0);
+    // At least two distinct owners must be visible to an admin.
+    expect(new Set(tasks.map((task) => task.userId)).size).toBeGreaterThanOrEqual(2);
+  });
+
+  it('GET /api/admin/stats returns the KPI shape the UI expects', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/admin/stats',
+      headers: auth(adminToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json<Record<string, number | string>>();
+    for (const key of [
+      'totalUsers',
+      'activeUsers',
+      'pendingApprovals',
+      'totalTasks',
+      'activeTasks',
+      'queuedTasks',
+      'completedTasks',
+      'failedTasks',
+      'totalStorageUsedBytes',
+      'totalStorageQuotaBytes',
+      'iptvSourceCount',
+      'iptvChannelCount',
+      'uptimeSeconds',
+      'timestamp',
+    ]) {
+      expect(body).toHaveProperty(key);
+    }
+  });
+});
+
+describe('boot reconciliation', () => {
+  it('marks a stale running task as failed and re-queues nothing', async () => {
+    const first = await createHarness({ hangingRecorder: true, keepRootOnClose: true });
+    let dataDir: string;
+    let taskId: string;
+    try {
+      const session = await login(first.app, 'admin', first.adminPassword);
+      const created = await first.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: { url: 'https://example.com/live/stale.m3u8' },
+      });
+      taskId = created.json<{ id: string }>().id;
+
+      await waitFor(async () => {
+        const response = await first.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return response.json<{ status: string }>().status === 'running';
+      }, 15_000);
+      dataDir = first.root;
+    } finally {
+      // Simulate a hard crash: SIGKILL the recorder and drop the DB handle without
+      // running the graceful shutdown, so the `running` row survives on disk.
+      first.crash();
+      // `keepRootOnClose` prevents the temp dir from being wiped.
+    }
+
+    // Re-open the same data directory: the reconciler must convert the leftover
+    // `running` row into `failed` (SERVER_RESTART) because no process owns it.
+    const second = await createHarness({ reuseRoot: dataDir ?? '', keepRootOnClose: true });
+    try {
+      const session = await login(second.app, 'admin', second.adminPassword);
+      const response = await second.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${taskId}`,
+        headers: auth(session.accessToken),
+      });
+      expect(response.statusCode).toBe(200);
+      const task = response.json<{ status: string; errorCode: string | null }>();
+      expect(task.status).toBe('failed');
+      expect(task.errorCode).toBe('SERVER_RESTART');
+    } finally {
+      await second.close();
+      // Windows keeps the SQLite file handle locked briefly after close.
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
+      try {
+        fs.rmSync(dataDir ?? '', { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        /* the temp dir will be reaped by the OS */
+      }
+    }
+  }, 60_000);
+});

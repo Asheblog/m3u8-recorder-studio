@@ -1,0 +1,592 @@
+import type { FastifyPluginAsync } from 'fastify';
+import { and, eq, sql } from 'drizzle-orm';
+import {
+  BatchCreateTasksSchema,
+  CreateTaskGroupSchema,
+  CreateTaskSchema,
+  PartialRecordingOptionsSchema,
+  RecordingOptionsSchema,
+  UpdateTaskGroupSchema,
+  TaskStatusSchema,
+  HttpUrlSchema,
+} from '@m3u8-studio/shared';
+import { z } from 'zod';
+
+import type { AppContext } from '../context.js';
+import { tasks, taskGroups } from '../db/schema.js';
+import { AppError } from '../lib/errors.js';
+import { newId } from '../lib/ids.js';
+import { nowIso } from '../lib/time.js';
+import { requireUser } from '../security/rbac.js';
+import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
+import { clientIp, clientUserAgent } from '../services/audit.js';
+
+/**
+ * `/api/tasks` — task lifecycle, per-user groups, live stats and log tails.
+ *
+ * Every handler re-derives ownership from `request.authUser.id`; a task id from
+ * another account behaves exactly like a non-existent one (404, never 403) so the
+ * API is not an existence oracle.
+ */
+
+const ListQuerySchema = z
+  .object({
+    status: TaskStatusSchema.optional(),
+    groupId: z.string().trim().min(1).max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(500).optional(),
+    offset: z.coerce.number().int().min(0).optional(),
+  })
+  .strict();
+
+const LogQuerySchema = z
+  .object({ limit: z.coerce.number().int().min(1).max(1000).optional() })
+  .strict();
+
+const PatchTaskSchema = z
+  .object({
+    title: z.string().trim().max(200).nullable().optional(),
+    groupId: z.string().trim().min(1).max(128).nullable().optional(),
+    priority: z.number().int().min(0).max(100).optional(),
+    url: HttpUrlSchema.optional(),
+    options: PartialRecordingOptionsSchema.optional(),
+  })
+  .strict();
+
+const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts) => {
+  const { ctx } = opts;
+
+  /* ---------------------------------------------------------------------- */
+  /* GET /api/tasks                                                         */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = ListQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
+    }
+    const { status, groupId, limit = 100, offset = 0 } = parsed.data;
+
+    const conditions = [eq(tasks.userId, user.id)];
+    if (status) conditions.push(eq(tasks.status, status));
+    if (groupId) conditions.push(eq(tasks.groupId, groupId));
+
+    const rows = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(...conditions))
+      .orderBy(sql`created_at DESC`)
+      .limit(limit)
+      .offset(offset)
+      .all();
+
+    const totalRow = ctx.dbh.db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(tasks)
+      .where(and(...conditions))
+      .get();
+
+    reply.header('X-Total-Count', String(Number(totalRow?.count ?? rows.length)));
+    return rows.map(toTaskRecord);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* GET /api/tasks/stats                                                   */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/stats', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    // `requireUser` guarantees authentication; stats are global but non-sensitive.
+    requireUser(request);
+    const stats = await ctx.recorder.stats();
+    reply.header('cache-control', 'no-store');
+    return stats;
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/tasks                                                        */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.post('/', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = CreateTaskSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid task payload');
+    }
+    const payload = parsed.data;
+
+    // Group ownership: a foreign groupId must not let a task be filed elsewhere.
+    if (payload.groupId) {
+      const group = ctx.dbh.db
+        .select()
+        .from(taskGroups)
+        .where(and(eq(taskGroups.id, payload.groupId), eq(taskGroups.userId, user.id)))
+        .get();
+      if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
+    }
+
+    assertProxyAllowed(ctx, user.canUseProxy, payload.options);
+
+    const { task } = ctx.recorder.enqueue({
+      userId: user.id,
+      url: payload.url,
+      title: payload.title ?? null,
+      groupId: payload.groupId ?? null,
+      presetId: payload.presetId ?? null,
+      priority: payload.priority ?? 50,
+      autoStart: payload.autoStart !== false,
+      options: payload.options ?? {},
+    });
+
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'task.created',
+      targetType: 'task',
+      targetId: task.id,
+      details: { url: maskUrlForAudit(ctx, payload.url) },
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+      userAgent: clientUserAgent(request.headers as Record<string, unknown>),
+    });
+
+    return reply.code(201).send(task);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/tasks/batch                                                  */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.post('/batch', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = BatchCreateTasksSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid batch payload');
+    }
+    const { tasks: items, sharedOptions } = parsed.data;
+
+    // Validate everything *before* creating anything: a batch is all-or-nothing.
+    for (const item of items) {
+      if (item.groupId) {
+        const group = ctx.dbh.db
+          .select()
+          .from(taskGroups)
+          .where(and(eq(taskGroups.id, item.groupId), eq(taskGroups.userId, user.id)))
+          .get();
+        if (!group) throw new AppError('NOT_FOUND', `Task group ${item.groupId} not found`);
+      }
+      const merged = mergeOptions(sharedOptions, item.options);
+      assertProxyAllowed(ctx, user.canUseProxy, merged);
+    }
+
+    const created = ctx.recorder.enqueueBatch(
+      items.map((item) => ({
+        userId: user.id,
+        url: item.url,
+        title: item.title ?? null,
+        groupId: item.groupId ?? null,
+        presetId: item.presetId ?? null,
+        priority: item.priority ?? 50,
+        options: mergeOptions(sharedOptions, item.options),
+      })),
+    );
+
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'task.created',
+      targetType: 'task',
+      details: { batch: true, count: created.length },
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+      userAgent: clientUserAgent(request.headers as Record<string, unknown>),
+    });
+
+    return reply.code(201).send(created);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* Task groups                                                            */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/groups', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const rows = ctx.dbh.sqlite
+      .prepare(
+        `SELECT g.*, (
+           SELECT COUNT(*) FROM tasks t WHERE t.group_id = g.id
+         ) AS taskCount
+           FROM task_groups g
+          WHERE g.user_id = ?
+       ORDER BY g.sort_order ASC, g.created_at ASC`,
+      )
+      .all(user.id) as Array<Record<string, unknown>>;
+    return rows.map((row) =>
+      toTaskGroup({
+        id: String(row.id),
+        userId: String(row.userId ?? row.user_id),
+        name: String(row.name),
+        description: (row.description as string | null) ?? null,
+        color: (row.color as string | null) ?? null,
+        sortOrder: Number(row.sortOrder ?? row.sort_order ?? 0),
+        taskCount: Number(row.taskCount ?? 0),
+        createdAt: String(row.createdAt ?? row.created_at),
+        updatedAt: String(row.updatedAt ?? row.updated_at),
+      }),
+    );
+  });
+
+  fastify.post('/groups', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = CreateTaskGroupSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid group payload');
+    }
+    const payload = parsed.data;
+
+    const duplicate = ctx.dbh.db
+      .select()
+      .from(taskGroups)
+      .where(and(eq(taskGroups.userId, user.id), eq(taskGroups.name, payload.name)))
+      .get();
+    if (duplicate) throw new AppError('CONFLICT', 'A group with that name already exists');
+
+    const id = newId();
+    const createdAt = nowIso();
+    ctx.dbh.db
+      .insert(taskGroups)
+      .values({
+        id,
+        userId: user.id,
+        name: payload.name,
+        description: payload.description ?? null,
+        color: payload.color ?? null,
+        sortOrder: payload.sortOrder ?? 0,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+
+    const row = ctx.dbh.db.select().from(taskGroups).where(eq(taskGroups.id, id)).get();
+    if (!row) throw new AppError('INTERNAL_ERROR', 'Failed to create task group');
+    return reply.code(201).send(toTaskGroup(row));
+  });
+
+  const loadOwnedGroup = (groupId: string, userId: string) => {
+    const row = ctx.dbh.db
+      .select()
+      .from(taskGroups)
+      .where(and(eq(taskGroups.id, groupId), eq(taskGroups.userId, userId)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task group not found');
+    return row;
+  };
+
+  fastify.put('/groups/:groupId', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const { groupId } = request.params as { groupId: string };
+    loadOwnedGroup(groupId, user.id);
+
+    const parsed = UpdateTaskGroupSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid group payload');
+    }
+    const patch = parsed.data;
+    const updatedAt = nowIso();
+    ctx.dbh.db
+      .update(taskGroups)
+      .set({
+        ...(patch.name !== undefined ? { name: patch.name } : {}),
+        ...(patch.description !== undefined ? { description: patch.description } : {}),
+        ...(patch.color !== undefined ? { color: patch.color } : {}),
+        ...(patch.sortOrder !== undefined ? { sortOrder: patch.sortOrder } : {}),
+        updatedAt,
+      })
+      .where(eq(taskGroups.id, groupId))
+      .run();
+
+    const row = ctx.dbh.db.select().from(taskGroups).where(eq(taskGroups.id, groupId)).get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task group not found');
+    return reply.send(toTaskGroup(row));
+  });
+
+  fastify.post('/groups/:groupId/stop', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const { groupId } = request.params as { groupId: string };
+    loadOwnedGroup(groupId, user.id);
+    const stopped = await ctx.recorder.stopGroup(user.id, groupId);
+    return { stopped };
+  });
+
+  fastify.delete('/groups/:groupId', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const { groupId } = request.params as { groupId: string };
+    loadOwnedGroup(groupId, user.id);
+
+    // Detach tasks first; deleting a group must never cascade into task loss.
+    ctx.dbh.db.update(tasks).set({ groupId: null, updatedAt: nowIso() }).where(eq(tasks.groupId, groupId)).run();
+    ctx.dbh.db.delete(taskGroups).where(eq(taskGroups.id, groupId)).run();
+    return reply.code(204).send();
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* GET /api/tasks/:id                                                     */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/:id', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+    return toTaskRecord(row);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* PATCH /api/tasks/:id                                                   */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.patch('/:id', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+
+    if (row.status === 'running' || row.status === 'muxing') {
+      throw new AppError('CONFLICT', 'A running task cannot be edited; stop it first');
+    }
+    if (row.status === 'completed') {
+      throw new AppError('CONFLICT', 'A completed task cannot be edited');
+    }
+
+    const parsed = PatchTaskSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid patch payload');
+    }
+    const patch = parsed.data;
+
+    if (patch.groupId) {
+      const group = ctx.dbh.db
+        .select()
+        .from(taskGroups)
+        .where(and(eq(taskGroups.id, patch.groupId), eq(taskGroups.userId, user.id)))
+        .get();
+      if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
+    }
+
+    const mergedOptions =
+      patch.options === undefined
+        ? undefined
+        : RecordingOptionsSchema.parse({
+            ...(row.optionsJson ? (JSON.parse(row.optionsJson) as Record<string, unknown>) : {}),
+            ...patch.options,
+          });
+    if (mergedOptions) assertProxyAllowed(ctx, user.canUseProxy, mergedOptions);
+
+    const updatedAt = nowIso();
+    ctx.dbh.db
+      .update(tasks)
+      .set({
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.groupId !== undefined ? { groupId: patch.groupId } : {}),
+        ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+        ...(patch.url !== undefined ? { url: patch.url } : {}),
+        ...(mergedOptions !== undefined
+          ? {
+              optionsJson: JSON.stringify(mergedOptions),
+              muxFormat: mergedOptions.muxFormat ?? row.muxFormat,
+            }
+          : {}),
+        updatedAt,
+      })
+      .where(eq(tasks.id, id))
+      .run();
+
+    const updated = ctx.dbh.db.select().from(tasks).where(eq(tasks.id, id)).get();
+    if (!updated) throw new AppError('NOT_FOUND', 'Task not found');
+    ctx.hub.pushTaskUpdateById(id);
+    return toTaskRecord(updated);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/tasks/:id/stop                                               */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.post('/:id/stop', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+
+    const wasActive = row.status === 'running' || row.status === 'muxing' || row.status === 'queued';
+    await ctx.recorder.stopTask(id, 'user');
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'task.cancelled',
+      targetType: 'task',
+      targetId: id,
+      details: { wasActive, previousStatus: row.status },
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+    });
+
+    const updated = ctx.dbh.db.select().from(tasks).where(eq(tasks.id, id)).get();
+    if (!updated) throw new AppError('NOT_FOUND', 'Task not found');
+    return toTaskRecord(updated);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/tasks/:id/retry                                              */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.post('/:id/retry', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+
+    if (row.status === 'running' || row.status === 'muxing' || row.status === 'queued') {
+      throw new AppError('CONFLICT', 'Task is already active; stop it before retrying');
+    }
+
+    const updatedAt = nowIso();
+    ctx.dbh.db
+      .update(tasks)
+      .set({
+        status: 'queued',
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        speedBytesPerSecond: null,
+        errorCode: null,
+        errorMessage: null,
+        outputPath: null,
+        startedAt: null,
+        finishedAt: null,
+        retryCount: Number(row.retryCount ?? 0) + 1,
+        updatedAt,
+      })
+      .where(eq(tasks.id, id))
+      .run();
+
+    ctx.recorder.forgetLogs(id);
+    ctx.recorder.schedule();
+    ctx.hub.pushTaskUpdateById(id);
+
+    const updated = ctx.dbh.db.select().from(tasks).where(eq(tasks.id, id)).get();
+    if (!updated) throw new AppError('NOT_FOUND', 'Task not found');
+    return reply.code(200).send(toTaskRecord(updated));
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* DELETE /api/tasks/:id                                                  */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.delete('/:id', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+
+    // Stop first: deleting under a live process would orphan the tree.
+    if (row.status === 'running' || row.status === 'muxing') {
+      await ctx.recorder.stopTask(id, 'delete');
+    }
+
+    ctx.dbh.db.delete(tasks).where(eq(tasks.id, id)).run();
+    ctx.recorder.forgetLogs(id);
+    ctx.hub.dropTaskSubscriptions(id);
+
+    await ctx.storage.removeDirectory(ctx.storage.userTaskTempDir(user.id, id)).catch(() => undefined);
+
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'task.deleted',
+      targetType: 'task',
+      targetId: id,
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+    });
+
+    return reply.code(204).send();
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* GET /api/tasks/:id/logs                                                */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/:id/logs', { preHandler: fastify.requireAuth }, async (request) => {
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+    const parsed = LogQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
+    }
+    const row = ctx.dbh.db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, id), eq(tasks.userId, user.id)))
+      .get();
+    if (!row) throw new AppError('NOT_FOUND', 'Task not found');
+
+    const lines = ctx.recorder.getLogLines(id, parsed.data.limit ?? 1000);
+    return { taskId: id, status: row.status, lines };
+  });
+
+};
+
+/** Merge batch-level shared options under per-item options. */
+function mergeOptions(
+  shared: Record<string, unknown> | undefined,
+  perItem: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  return { ...(shared ?? {}), ...(perItem ?? {}) };
+}
+
+/** Custom proxies are an opt-in group capability. */
+function assertProxyAllowed(
+  ctx: AppContext,
+  canUseProxy: boolean,
+  options: { customProxy?: string | undefined } | Record<string, unknown> | undefined,
+): void {
+  const proxy = (options as { customProxy?: unknown } | undefined)?.customProxy;
+  if (proxy === undefined) return;
+  const allowBySetting = ctx.settings.get().iptvAllowPrivateProxy;
+  if (!canUseProxy && !allowBySetting) {
+    throw new AppError(
+      'FORBIDDEN',
+      'Your user group is not allowed to use a custom proxy; ask an administrator to enable it',
+    );
+  }
+}
+
+function maskUrlForAudit(_ctx: AppContext, url: string): string {
+  try {
+    const parsed = new URL(url);
+    // Audit rows are visible to admins; never persist query strings (tokens live there).
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<invalid-url>';
+  }
+}
+
+export default taskRoutes;
+
+/** Statuses that occupy a concurrency slot. */
+export const TASK_ACTIVE_STATUSES = ['queued', 'running', 'muxing'] as const;

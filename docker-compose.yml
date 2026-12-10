@@ -1,0 +1,74 @@
+# ---------------------------------------------------------------------------
+# StreamForge — local source build
+#
+#   cp .env.example .env    # then set JWT_SECRET
+#   docker compose up -d --build
+#   open http://localhost:3000
+#
+# For a production deploy on 1Panel use deploy/1panel.docker-compose.yml
+# instead (it pulls the published multi-arch image).
+# ---------------------------------------------------------------------------
+
+services:
+  streamforge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Pin a platform when you want to build the "other" arch locally:
+      #   docker compose build --build-arg TARGETARCH=arm64
+    image: ghcr.io/asheblog/m3u8-recorder-studio:local
+    container_name: streamforge
+    restart: unless-stopped
+
+    ports:
+      # Web UI + REST API + WebSocket all share this single port.
+      - "${APP_PORT:-3000}:3000"
+
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      TZ: "${TZ:-Asia/Shanghai}"
+
+      # REQUIRED. Generate one with:  openssl rand -hex 32
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env — run: openssl rand -hex 32}"
+
+      # OPTIONAL. Leave unset and the server prints a random initial admin
+      # password to the container log on first boot:
+      #   docker compose logs streamforge | grep -i password
+      # INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:-}"
+
+      DATA_DIR: /app/data
+      DOWNLOADS_DIR: /app/downloads
+      TEMP_DIR: /app/temp
+      STATIC_DIR: /app/web-dist
+
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+
+    volumes:
+      - ./data:/app/data:rw
+      - ./downloads:/app/downloads:rw
+      - ./temp:/app/temp:rw
+
+    # Matches the image's HEALTHCHECK; keeps `docker compose ps` honest too.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'curl --fail --silent --show-error --max-time 4 "http://127.0.0.1:3000/api/health" >/dev/null || exit 1'
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+    # N_m3u8DL-RE + ffmpeg hold decoded segments in RAM; give concurrent tasks
+    # headroom. Raise this if you run many simultaneous recordings.
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

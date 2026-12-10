@@ -1,0 +1,131 @@
+name: Desktop Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for manual builds (e.g. 0.1.0)'
+        required: false
+        default: '0.0.0-dev'
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: '22'
+  PNPM_VERSION: '8.15.0'
+
+jobs:
+  windows-installer:
+    name: Windows .exe (NSIS + portable)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The desktop app bundles the built web renderer, so build the whole
+      # workspace first (shared -> server -> web -> desktop).
+      - name: Build shared, server and web
+        run: |
+          pnpm --filter @m3u8-studio/shared build
+          pnpm --filter @m3u8-studio/server build
+          pnpm --filter @m3u8-studio/web build
+
+      - name: Verify the renderer bundle exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'apps/web/dist/index.html')) {
+            throw 'apps/web/dist/index.html is missing — the desktop app would ship without a UI.'
+          }
+          Write-Host 'web/dist/index.html OK'
+
+      - name: Type-check the desktop app
+        run: pnpm --filter @m3u8-studio/desktop typecheck
+
+      - name: Run desktop unit tests
+        run: pnpm --filter @m3u8-studio/desktop test
+
+      # `build` = tsc + scripts/copy-web.mjs (copies apps/web/dist -> web-dist).
+      - name: Compile main/preload and copy the renderer bundle
+        run: pnpm --filter @m3u8-studio/desktop build
+
+      - name: Build NSIS installer and portable executable
+        shell: pwsh
+        working-directory: apps/desktop
+        env:
+          # Optional code signing; skipped automatically when CSC_LINK is unset.
+          CSC_LINK: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npx electron-builder --win nsis portable --x64 --publish never
+          if (-not (Test-Path 'release')) { throw 'electron-builder produced no release directory.' }
+          Get-ChildItem -Recurse release | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: Upload Windows executables as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamforge-windows-x64
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest.yml
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: StreamForge ${{ github.ref_name }}
+          draft: true
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          files: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest.yml
+          body: |
+            ## StreamForge ${{ github.ref_name }} — Windows desktop client
+
+            Direct-connect desktop client for a self-hosted StreamForge server.
+
+            | File | What it is |
+            | ---- | ---------- |
+            | `StreamForge-Setup-*-x64.exe` | NSIS installer (Start menu + desktop shortcut, per-user install) |
+            | `StreamForge-*-x64-portable.exe` | Portable single-file build — no install, run from anywhere |
+
+            ### First run
+            1. Launch StreamForge.
+            2. Click **Add server** and enter your server address, e.g. `http://192.168.1.9:3000`.
+               Only `http://` / `https://` are accepted; the WebSocket endpoint is derived automatically.
+            3. Sign in. Tokens are sealed with the Windows DPAPI key via Electron `safeStorage`
+               and stored in `%APPDATA%\StreamForge\vault.json` — never in plaintext.
+
+            ### Notes
+            - Windows 10/11 x64. No Node.js or ffmpeg required on the client.
+            - Recordings finished on the server can be pulled to your local archive folder and
+              opened directly in PotPlayer / MPV / VLC.
+            - Prefer containers? The server image is published at
+              `ghcr.io/asheblog/m3u8-recorder-studio:latest`.
+
+            **Full changelog**: https://github.com/${{ github.repository }}/compare/${{ github.ref_name }}

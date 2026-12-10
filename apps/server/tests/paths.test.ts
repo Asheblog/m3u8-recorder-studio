@@ -1,0 +1,130 @@
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+import {
+  assertRelativePath,
+  isWithin,
+  PathEscapeError,
+  resolveWithin,
+  tryResolveWithin,
+} from '../src/security/paths.js';
+import { sanitizeSegment } from '../src/services/storage.js';
+
+/**
+ * The classic `startsWith(base)` sandbox check is broken by sibling directories
+ * (`/srv/media-evil` vs `/srv/media`). These tests cover the traversal payloads a
+ * hostile filename / stored path could carry.
+ */
+
+const base = path.resolve('/srv/downloads');
+
+describe('resolveWithin', () => {
+  it('resolves a simple relative name inside the base', () => {
+    expect(resolveWithin(base, 'user-1', 'task-1', 'a.mp4')).toBe(path.join(base, 'user-1', 'task-1', 'a.mp4'));
+  });
+
+  it('returns the base itself for an empty segment list', () => {
+    expect(resolveWithin(base)).toBe(base);
+  });
+
+  it.each([
+    ['..', 'etc', 'passwd'],
+    ['../etc/passwd'],
+    ['user-1', '../../etc/passwd'],
+    ['..\\..\\windows\\system32'],
+    ['a/../../../../etc/shadow'],
+  ])('rejects traversal %s', (...segments) => {
+    expect(() => resolveWithin(base, ...segments)).toThrow(PathEscapeError);
+  });
+
+  it('rejects an absolute segment that escapes the base', () => {
+    expect(() => resolveWithin(base, '/etc/passwd')).toThrow(PathEscapeError);
+  });
+
+  it('does not confuse a sibling directory with the base', () => {
+    const sibling = `${base}-evil`;
+    // `/srv/downloads-evil` starts with `/srv/downloads` as a *string*, so a naive
+    // prefix check would allow it.
+    expect(sibling.startsWith(base)).toBe(true);
+    expect(() => resolveWithin(base, '../downloads-evil/x')).toThrow(PathEscapeError);
+    expect(isWithin(base, sibling)).toBe(false);
+  });
+
+  it('blocks null-byte smuggling', () => {
+    // `path.resolve` keeps the NUL; it must never be treated as inside the base.
+    const result = tryResolveWithin(base, 'a\u0000/../../etc/passwd');
+    expect(result === null || result.startsWith(`${base}${'/'}`) || result.startsWith(base)).toBe(true);
+    expect(result?.includes('/etc/passwd')).not.toBe(true);
+  });
+
+  it('accepts a name that merely looks dangerous', () => {
+    expect(resolveWithin(base, 'user-1', 'file..backup.mp4')).toBe(
+      path.join(base, 'user-1', 'file..backup.mp4'),
+    );
+  });
+
+  it('accepts non-ASCII names', () => {
+    expect(resolveWithin(base, 'user-1', '中文录制.mp4')).toBe(path.join(base, 'user-1', '中文录制.mp4'));
+  });
+});
+
+describe('isWithin', () => {
+  it('accepts the base itself and its children', () => {
+    expect(isWithin(base, base)).toBe(true);
+    expect(isWithin(base, path.join(base, 'a', 'b'))).toBe(true);
+  });
+
+  it('rejects parents and siblings', () => {
+    expect(isWithin(base, path.dirname(base))).toBe(false);
+    expect(isWithin(base, `${base}-evil`)).toBe(false);
+  });
+});
+
+describe('tryResolveWithin', () => {
+  it('returns null instead of throwing', () => {
+    expect(tryResolveWithin(base, '../../etc/passwd')).toBeNull();
+    expect(tryResolveWithin(base, 'ok.mp4')).toBe(path.join(base, 'ok.mp4'));
+  });
+});
+
+describe('assertRelativePath', () => {
+  it('accepts a normalised relative path', () => {
+    expect(assertRelativePath('user-1/task-1/movie.mp4')).toBe('user-1/task-1/movie.mp4');
+  });
+
+  it('normalises Windows separators', () => {
+    expect(assertRelativePath('user-1\\task-1\\movie.mp4')).toBe('user-1/task-1/movie.mp4');
+  });
+
+  it.each([['/etc/passwd'], ['C:\\Windows\\System32'], ['../outside.mp4'], ['a/../../b.mp4'], ['']])(
+    'rejects %s',
+    (value) => {
+      expect(() => assertRelativePath(value)).toThrow(PathEscapeError);
+    },
+  );
+
+  it('rejects NUL bytes', () => {
+    expect(() => assertRelativePath('a\0b.mp4')).toThrow(PathEscapeError);
+  });
+});
+
+describe('sanitizeSegment', () => {
+  it('strips separators and dangerous characters', () => {
+    // `..` survives the character filter but the leading dot run is replaced, so the
+    // result can never be read as a parent reference inside the sandbox.
+    expect(sanitizeSegment('../../etc/passwd')).toBe('__.._etc_passwd');
+    expect(sanitizeSegment('../../etc/passwd')).not.toContain('/');
+    expect(sanitizeSegment('a/b\\c')).toBe('a_b_c');
+  });
+
+  it('keeps normal ids untouched', () => {
+    expect(sanitizeSegment('550e8400-e29b-41d4-a716-446655440000')).toBe(
+      '550e8400-e29b-41d4-a716-446655440000',
+    );
+  });
+
+  it('never returns an empty segment', () => {
+    expect(sanitizeSegment('')).toBe('_');
+    expect(sanitizeSegment('...')).not.toBe('');
+  });
+});

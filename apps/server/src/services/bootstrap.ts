@@ -1,0 +1,297 @@
+import bcrypt from 'bcryptjs';
+
+import type { DbHandle } from '../db/client.js';
+import { groupIptvAccess, taskPresets, userGroups, users } from '../db/schema.js';
+import { generateStrongPassword, newId } from '../lib/ids.js';
+import { nowIso } from '../lib/time.js';
+import type { Env } from '../config/env.js';
+import type { SettingsService } from './settings.js';
+
+/**
+ * First-boot provisioning.
+ *
+ * On an empty `users` table we create:
+ * - the two default groups (`默认管理组` unlimited, `标准用户组` 20 GiB / 2 tasks),
+ * - the initial administrator account,
+ * - the built-in task presets.
+ *
+ * The admin password is **never** a hard-coded `admin123`. If
+ * `INITIAL_ADMIN_PASSWORD` is not provided we generate a 16-character
+ * high-entropy password and print it once inside a loud box; the operator copies
+ * it and changes it after logging in.
+ */
+
+const BCRYPT_ROUNDS = 12;
+
+export interface BootstrapResult {
+  readonly created: boolean;
+  readonly adminUsername: string | null;
+  readonly generatedPassword: string | null;
+  readonly groups: readonly string[];
+  readonly presetsCreated: number;
+}
+
+export async function hashPassword(plain: string): Promise<string> {
+  return bcrypt.hash(plain, BCRYPT_ROUNDS);
+}
+
+export async function verifyPassword(plain: string, hash: string): Promise<boolean> {
+  try {
+    return await bcrypt.compare(plain, hash);
+  } catch {
+    return false;
+  }
+}
+
+/** The unmissable console banner carrying a freshly generated admin password. */
+export function renderAdminPasswordBanner(username: string, password: string): string {
+  const line = '╔' + '═'.repeat(74) + '╗';
+  const bottom = '╚' + '═'.repeat(74) + '╝';
+  const row = (text: string): string => {
+    const padded = text.padEnd(74, ' ');
+    return `║${padded}║`;
+  };
+  return [
+    '',
+    line,
+    row('  FIRST BOOT — INITIAL ADMINISTRATOR ACCOUNT CREATED'),
+    row(''),
+    row(`  Username : ${username}`),
+    row(`  Password : ${password}`),
+    row(''),
+    row('  This password is shown ONLY ONCE and is not stored in plaintext.'),
+    row('  Write it down now, sign in, and change it from the admin panel.'),
+    row('  Prefer your own password? Set INITIAL_ADMIN_PASSWORD and recreate'),
+    row('  the container before first start.'),
+    bottom,
+    '',
+  ].join('\n');
+}
+
+/** Built-in presets every user can start from. */
+const SYSTEM_PRESETS: ReadonlyArray<{
+  name: string;
+  description: string;
+  nameTemplate: string;
+  options: Record<string, unknown>;
+  sortOrder: number;
+}> = [
+  {
+    name: '标准录制',
+    description: '默认参数，8 线程下载，MP4 封装',
+    nameTemplate: '{title}',
+    options: { threadCount: 8, downloadRetryCount: 3, muxFormat: 'mp4', autoSelect: true },
+    sortOrder: 0,
+  },
+  {
+    name: '直播实时合并',
+    description: '直播流边下边合成，适合长时间录制',
+    nameTemplate: '{title}-{date}',
+    options: {
+      threadCount: 4,
+      muxFormat: 'mp4',
+      liveRealTimeMerge: true,
+      liveKeepSegments: false,
+      liveRecordLimit: '04:00:00',
+      autoSelect: true,
+    },
+    sortOrder: 10,
+  },
+  {
+    name: '低带宽 (限速 2M)',
+    description: '限速 2MB/s，2 线程，适合共享网络',
+    nameTemplate: '{title}',
+    options: { threadCount: 2, maxSpeed: '2M', downloadRetryCount: 5, muxFormat: 'mp4' },
+    sortOrder: 20,
+  },
+  {
+    name: '原始 TS 直出',
+    description: '不封装，直接二进制合并为 .ts，速度快',
+    nameTemplate: '{title}',
+    options: { threadCount: 16, muxFormat: 'ts', autoSelect: true },
+    sortOrder: 30,
+  },
+];
+
+/** Create the default groups + admin + presets when the DB is empty. */
+export async function bootstrapFirstRun(
+  dbh: DbHandle,
+  env: Env,
+  settings: SettingsService,
+  log: (message: string) => void,
+): Promise<BootstrapResult> {
+  settings.ensureRow();
+
+  const existingUsers = dbh.sqlite.prepare('SELECT COUNT(*) AS count FROM users').get() as
+    | { count: number }
+    | undefined;
+  const userCount = Number(existingUsers?.count ?? 0);
+
+  let groupsCreated: string[] = [];
+  const groupIds = ensureDefaultGroups(dbh, settings.get().defaultMaxConcurrentTasks, log);
+  groupsCreated = Object.keys(groupIds);
+
+  const presetsCreated = ensureSystemPresets(dbh, log);
+
+  if (userCount > 0) {
+    return {
+      created: false,
+      adminUsername: null,
+      generatedPassword: null,
+      groups: groupsCreated,
+      presetsCreated,
+    };
+  }
+
+  // ---- initial administrator ------------------------------------------------
+  const username = env.initialAdminUsername;
+  const password = env.initialAdminPassword ?? generateStrongPassword(16);
+  const passwordHash = await hashPassword(password);
+  const adminGroupId = groupIds['默认管理组'] ?? null;
+  const createdAt = nowIso();
+
+  dbh.db
+    .insert(users)
+    .values({
+      id: newId(),
+      username,
+      passwordHash,
+      role: 'admin',
+      status: 'approved',
+      email: null,
+      groupId: adminGroupId,
+      storageQuotaBytes: 0,
+      storageUsedBytes: 0,
+      isActive: true,
+      lastLoginAt: null,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run();
+
+  if (env.initialAdminPassword === null) {
+    // The banner goes straight to stdout: it must survive `LOG_LEVEL=silent` and a
+    // logger that buffers, because it is the only copy of the password.
+    console.log(renderAdminPasswordBanner(username, password));
+  } else {
+    log(`[bootstrap] initial administrator "${username}" created with INITIAL_ADMIN_PASSWORD`);
+  }
+
+  return {
+    created: true,
+    adminUsername: username,
+    generatedPassword: env.initialAdminPassword === null ? password : null,
+    groups: groupsCreated,
+    presetsCreated,
+  };
+}
+
+/** Idempotently create the two default groups; returns `name -> id`. */
+export function ensureDefaultGroups(
+  dbh: DbHandle,
+  defaultMaxConcurrentTasks: number,
+  log: (message: string) => void,
+): Record<string, string> {
+  const definitions: ReadonlyArray<{
+    name: string;
+    description: string;
+    storageQuotaBytes: number;
+    maxConcurrentTasks: number;
+    canUseIptv: boolean;
+    canUseProxy: boolean;
+    isDefault: boolean;
+  }> = [
+    {
+      name: '默认管理组',
+      description: '管理组：不限存储空间，10 个并行任务，可使用 IPTV 与代理',
+      storageQuotaBytes: 0,
+      maxConcurrentTasks: 10,
+      canUseIptv: true,
+      canUseProxy: true,
+      isDefault: true,
+    },
+    {
+      name: '标准用户组',
+      description: '标准用户：20 GiB 存储空间，2 个并行任务',
+      storageQuotaBytes: 20 * 1024 * 1024 * 1024,
+      maxConcurrentTasks: Math.min(64, Math.max(1, defaultMaxConcurrentTasks)),
+      canUseIptv: false,
+      canUseProxy: false,
+      isDefault: false,
+    },
+  ];
+
+  const ids: Record<string, string> = {};
+  for (const definition of definitions) {
+    const existing = dbh.db.select().from(userGroups).all().find((row) => row.name === definition.name);
+    if (existing) {
+      ids[definition.name] = existing.id;
+      continue;
+    }
+    const id = newId();
+    const createdAt = nowIso();
+    dbh.db
+      .insert(userGroups)
+      .values({
+        id,
+        name: definition.name,
+        description: definition.description,
+        storageQuotaBytes: definition.storageQuotaBytes,
+        maxConcurrentTasks: definition.maxConcurrentTasks,
+        defaultSpeedLimitKbps: null,
+        canUseIptv: definition.canUseIptv,
+        canUseProxy: definition.canUseProxy,
+        isDefault: definition.isDefault,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+    // Every group gets an access row so the admin UI always has something to edit.
+    dbh.db
+      .insert(groupIptvAccess)
+      .values({
+        groupId: id,
+        allowAllSources: definition.canUseIptv,
+        sourceIdsJson: '[]',
+        speedLimitKbps: null,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+    ids[definition.name] = id;
+    log(`[bootstrap] created default group "${definition.name}"`);
+  }
+  return ids;
+}
+
+/** Seed read-only system presets (idempotent by name). */
+export function ensureSystemPresets(dbh: DbHandle, log: (message: string) => void): number {
+  const existing = dbh.sqlite
+    .prepare(`SELECT name FROM task_presets WHERE is_system = 1`)
+    .all() as Array<{ name: string }>;
+  const existingNames = new Set(existing.map((row) => row.name));
+
+  let created = 0;
+  for (const preset of SYSTEM_PRESETS) {
+    if (existingNames.has(preset.name)) continue;
+    const createdAt = nowIso();
+    dbh.db
+      .insert(taskPresets)
+      .values({
+        id: newId(),
+        userId: null,
+        isSystem: true,
+        name: preset.name,
+        description: preset.description,
+        nameTemplate: preset.nameTemplate,
+        optionsJson: JSON.stringify(preset.options),
+        sortOrder: preset.sortOrder,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+    created += 1;
+  }
+  if (created > 0) log(`[bootstrap] seeded ${created} system preset(s)`);
+  return created;
+}

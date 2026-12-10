@@ -1,0 +1,37 @@
+{
+  "name": "@m3u8-studio/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "StreamForge Windows desktop client — direct-connect Electron shell for an M3U8 Recorder Studio server",
+  "license": "MIT",
+  "author": {
+    "name": "Asheblog",
+    "email": "dev@asheblog.com"
+  },
+  "main": "dist/main.js",
+  "scripts": {
+    "clean": "node -e \"const{f:require('fs')}=process;f.rmSync('dist',{recursive:true,force:true});f.rmSync('web-dist',{recursive:true,force:true});f.rmSync('release',{recursive:true,force:true})\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint .",
+    "copy:web": "node scripts/copy-web.mjs",
+    "smoke:electron": "tsc -p tsconfig.json && electron scripts/smoke-electron.cjs",
+    "build": "tsc -p tsconfig.json && pnpm run copy:web",
+    "dev": "pnpm run copy:web && tsc -p tsconfig.json && cross-env STREAMFORGE_DEV_SERVER_URL=http://localhost:5173 electron dist/main.js",
+    "package": "pnpm run build && electron-builder --win --x64 --publish never",
+    "package:portable": "pnpm run build && electron-builder --win portable --x64 --publish never"
+  },
+  "dependencies": {
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "cross-env": "^7.0.3",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

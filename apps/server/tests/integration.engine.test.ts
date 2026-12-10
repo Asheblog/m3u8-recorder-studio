@@ -1,0 +1,474 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { auth, createHarness, createUserAndLogin, login, waitFor, type TestHarness } from './helpers/harness.js';
+/**
+ * Scheduler / quota / IPTV integration coverage.
+ *
+ * These exercise the parts that cannot be unit tested: real concurrency limits
+ * backed by DB rows, real `du` over the temp tree, SSRF-filtered playlist refresh
+ * against a live loopback server, and the SPA fallback.
+ */
+
+let harness: TestHarness;
+
+beforeAll(async () => {
+  harness = await createHarness({ globalConcurrency: 2 });
+});
+
+afterAll(async () => {
+  await harness.close();
+});
+
+describe('concurrency limits', () => {
+  it('queues tasks beyond the global limit and starts them as slots free up', async () => {
+    const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(hanging.app, 'admin', hanging.adminPassword);
+
+      const ids: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const response = await hanging.app.inject({
+          method: 'POST',
+          url: '/api/tasks',
+          headers: auth(session.accessToken),
+          payload: { url: `https://example.com/live/conc-${i}.m3u8`, title: `conc ${i}` },
+        });
+        expect(response.statusCode).toBe(201);
+        ids.push(response.json<{ id: string }>().id);
+      }
+
+      // With a global limit of 1, exactly one task may be live.
+      await waitFor(() => hanging.owned.ctx.recorder.getRunningSnapshot().length === 1, 15_000);
+      expect(hanging.owned.ctx.recorder.getRunningSnapshot()).toHaveLength(1);
+
+      const statuses = await Promise.all(
+        ids.map(async (id) => {
+          const response = await hanging.app.inject({
+            method: 'GET',
+            url: `/api/tasks/${id}`,
+            headers: auth(session.accessToken),
+          });
+          return response.json<{ status: string }>().status;
+        }),
+      );
+      expect(statuses.filter((status) => status === 'running')).toHaveLength(1);
+      expect(statuses.filter((status) => status === 'queued')).toHaveLength(2);
+
+      const stats = await hanging.app.inject({
+        method: 'GET',
+        url: '/api/tasks/stats',
+        headers: auth(session.accessToken),
+      });
+      expect(stats.json<{ runningCount: number; queuedCount: number }>().runningCount).toBe(1);
+      expect(stats.json<{ queuedCount: number }>().queuedCount).toBe(2);
+
+      // Free the slot: a queued task must be promoted automatically.
+      const running = hanging.owned.ctx.recorder.getRunningSnapshot()[0];
+      expect(running).toBeDefined();
+      await hanging.owned.ctx.recorder.stopTask(running?.taskId ?? '', 'user');
+
+      // The stopped task's process exits asynchronously, so wait for a *different*
+      // task id to own the single slot.
+      await waitFor(() => {
+        const snapshot = hanging.owned.ctx.recorder.getRunningSnapshot();
+        return snapshot.length === 1 && snapshot[0]?.taskId !== running?.taskId;
+      }, 20_000);
+
+      const promoted = hanging.owned.ctx.recorder.getRunningSnapshot()[0];
+      expect(promoted?.taskId).toBeDefined();
+      expect(promoted?.taskId).not.toBe(running?.taskId);
+    } finally {
+      await hanging.close();
+    }
+  }, 60_000);
+});
+
+describe('storage quota', () => {
+  it('rejects a task when the user quota is already exhausted', async () => {
+    const quotaHarness = await createHarness({ globalConcurrency: 2 });
+    try {
+      const admin = await login(quotaHarness.app, 'admin', quotaHarness.adminPassword);
+      const user = await createUserAndLogin(quotaHarness.app, admin.accessToken, 'quota-user');
+
+      // Squeeze the quota down to 1 byte.
+      const updated = await quotaHarness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/users/quota-user',
+        headers: auth(admin.accessToken),
+        payload: { storageQuotaBytes: 1 },
+      });
+      expect(updated.statusCode).toBe(200);
+
+      // A fake file already exists on the "used" side of the ledger. It is created
+      // through the real recorder path so the FK relationships stay valid.
+      const ctx = quotaHarness.owned.ctx;
+      const seeded = await quotaHarness.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(user.accessToken),
+        payload: { url: 'https://example.com/live/seed.m3u8' },
+      });
+      expect(seeded.statusCode).toBe(201);
+      const seededId = seeded.json<{ id: string }>().id;
+
+      // Let it finish, then shrink the quota below the produced file size.
+      await waitFor(async () => {
+        const response = await quotaHarness.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${seededId}`,
+          headers: auth(user.accessToken),
+        });
+        return response.json<{ status: string }>().status === 'completed';
+      }, 20_000);
+
+      const shrunk = await quotaHarness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/users/quota-user',
+        headers: auth(admin.accessToken),
+        payload: { storageQuotaBytes: 1 },
+      });
+      expect(shrunk.statusCode).toBe(200);
+      // The 2 KiB output already exceeds the 1 byte quota.
+      expect(await ctx.recorder.usageBytes(user.userId)).toBeGreaterThan(1);
+
+      const created = await quotaHarness.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(user.accessToken),
+        payload: { url: 'https://example.com/live/quota.m3u8' },
+      });
+      expect(created.statusCode).toBe(201);
+      const createdId = created.json<{ id: string }>().id;
+
+      // The scheduler must fail it rather than start it.
+      await waitFor(async () => {
+        const response = await quotaHarness.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${createdId}`,
+          headers: auth(user.accessToken),
+        });
+        const task = response.json<{ status: string; errorCode: string | null }>();
+        return task.status === 'failed';
+      }, 15_000);
+
+      const final = await quotaHarness.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${createdId}`,
+        headers: auth(user.accessToken),
+      });
+      const task = final.json<{ status: string; errorCode: string }>();
+      expect(task.status).toBe('failed');
+      expect(task.errorCode).toBe('QUOTA_EXCEEDED');
+    } finally {
+      await quotaHarness.close();
+    }
+  }, 60_000);
+
+  it('reports real disk usage in GET /api/files/storage', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/files/storage',
+      headers: auth(admin.accessToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const body = response.json<{ usedBytes: number; fileCount: number; temporaryBytes?: number }>();
+    expect(body.usedBytes).toBeGreaterThanOrEqual(0);
+    expect(typeof body.temporaryBytes).toBe('number');
+  });
+});
+
+describe('IPTV', () => {
+  it('is disabled by default and rejects /api/iptv/sources', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/iptv/sources',
+      headers: auth(admin.accessToken),
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('FORBIDDEN');
+  });
+
+  it('enables the feature from settings and lists sources', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const enabled = await harness.app.inject({
+      method: 'PUT',
+      url: '/api/admin/settings',
+      headers: auth(admin.accessToken),
+      payload: { iptvEnabled: true },
+    });
+    expect(enabled.statusCode).toBe(200);
+    expect(enabled.json<{ iptvEnabled: boolean }>().iptvEnabled).toBe(true);
+
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/iptv/sources',
+      headers: auth(admin.accessToken),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(Array.isArray(response.json())).toBe(true);
+  });
+
+  it('blocks an SSRF playlist refresh to a private address', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/iptv-sources',
+      headers: auth(admin.accessToken),
+      payload: {
+        name: 'internal-target',
+        type: 'm3u',
+        url: 'http://169.254.169.254/latest/meta-data/',
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const sourceId = created.json<{ id: string }>().id;
+
+    const refresh = await harness.app.inject({
+      method: 'POST',
+      url: `/api/iptv/sources/${sourceId}/refresh`,
+      headers: auth(admin.accessToken),
+    });
+    expect(refresh.statusCode).toBe(400);
+    expect(refresh.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+  }, 30_000);
+
+  it('blocks the image proxy for a private target', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: `/api/iptv/image-proxy?url=${encodeURIComponent('http://127.0.0.1:22/logo.png')}`,
+      headers: auth(admin.accessToken),
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('requires authentication on the image proxy', async () => {
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: `/api/iptv/image-proxy?url=${encodeURIComponent('https://example.com/logo.png')}`,
+    });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it('parses a real M3U playlist fetched from a local test server', async () => {
+    // A loopback HTTP server is exactly what SSRF protection blocks, so this test
+    // opts into `iptvAllowPrivateProxy` — proving the allow-list is the only gate.
+    const playlist = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="cctv1" tvg-logo="https://example.com/1.png" group-title="央视",CCTV-1 综合',
+      'https://example.com/live/cctv1.m3u8',
+      '#EXTINF:-1 tvg-id="cctv2" group-title="央视",CCTV-2 财经',
+      'https://example.com/live/cctv2.m3u8',
+    ].join('\n');
+
+    const server = http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'audio/x-mpegurl' });
+      response.end(playlist);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const admin = await login(harness.app, 'admin', harness.adminPassword);
+
+      const settings = await harness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/settings',
+        headers: auth(admin.accessToken),
+        payload: { iptvEnabled: true, iptvAllowPrivateProxy: true },
+      });
+      expect(settings.statusCode).toBe(200);
+
+      const created = await harness.app.inject({
+        method: 'POST',
+        url: '/api/admin/iptv-sources',
+        headers: auth(admin.accessToken),
+        payload: {
+          name: 'local-playlist',
+          type: 'm3u',
+          url: `http://127.0.0.1:${port}/playlist.m3u`,
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const sourceId = created.json<{ id: string }>().id;
+
+      const refresh = await harness.app.inject({
+        method: 'POST',
+        url: `/api/iptv/sources/${sourceId}/refresh`,
+        headers: auth(admin.accessToken),
+      });
+      expect(refresh.statusCode).toBe(200);
+      const source = refresh.json<{ channelCount: number; syncStatus: string }>();
+      expect(source.syncStatus).toBe('success');
+      expect(source.channelCount).toBe(2);
+
+      const channels = await harness.app.inject({
+        method: 'GET',
+        url: `/api/iptv/channels?sourceId=${sourceId}`,
+        headers: auth(admin.accessToken),
+      });
+      expect(channels.statusCode).toBe(200);
+      const list = channels.json<Array<{ name: string; groupTitle: string | null; tvgId: string | null }>>();
+      expect(list).toHaveLength(2);
+      expect(list[0]?.name).toBe('CCTV-1 综合');
+      expect(list[0]?.groupTitle).toBe('央视');
+      expect(list[0]?.tvgId).toBe('cctv1');
+
+      // Server-side search must work for the 16:9 preview page.
+      const searched = await harness.app.inject({
+        method: 'GET',
+        url: `/api/iptv/channels?q=CCTV-2`,
+        headers: auth(admin.accessToken),
+      });
+      expect(searched.json<unknown[]>()).toHaveLength(1);
+
+      // Batch "add to record queue" from channels.
+      const record = await harness.app.inject({
+        method: 'POST',
+        url: '/api/iptv/channels/record',
+        headers: auth(admin.accessToken),
+        payload: { channelIds: list.map((_, index) => channels.json<Array<{ id: string }>>()[index]?.id) },
+      });
+      expect(record.statusCode).toBe(201);
+      expect(record.json<unknown[]>()).toHaveLength(2);
+
+      // Restore the default (private proxies off) so later tests see production-like rules.
+      await harness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/settings',
+        headers: auth(admin.accessToken),
+        payload: { iptvAllowPrivateProxy: false },
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it('honours per-group IPTV access lists', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+
+    const groupCreated = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/groups',
+      headers: auth(admin.accessToken),
+      payload: { name: 'IPTV Restricted', canUseIptv: true, maxConcurrentTasks: 2 },
+    });
+    expect(groupCreated.statusCode).toBe(201);
+    const groupId = groupCreated.json<{ id: string }>().id;
+
+    const access = await harness.app.inject({
+      method: 'PUT',
+      url: `/api/admin/groups/${groupId}/iptv-access`,
+      headers: auth(admin.accessToken),
+      payload: { allowAllSources: false, sourceIds: ['source-a', 'source-b'] },
+    });
+    expect(access.statusCode).toBe(200);
+    const body = access.json<{ allowAllSources: boolean; sourceIds: string[] }>();
+    expect(body.allowAllSources).toBe(false);
+    expect(body.sourceIds).toEqual(['source-a', 'source-b']);
+
+    // The schema rejects an empty allow-list when allowAllSources is false.
+    const invalid = await harness.app.inject({
+      method: 'PUT',
+      url: `/api/admin/groups/${groupId}/iptv-access`,
+      headers: auth(admin.accessToken),
+      payload: { allowAllSources: false, sourceIds: [] },
+    });
+    expect(invalid.statusCode).toBe(400);
+  });
+});
+
+describe('SPA static hosting', () => {
+  it('serves index.html for a client-side route and keeps /api and /downloads untouched', async () => {
+    const staticDir = fs.mkdtempSync(path.join(process.env.TMP ?? '/tmp', 'm3u8-spa-'));
+    fs.writeFileSync(
+      path.join(staticDir, 'index.html'),
+      '<!doctype html><html><body><div id="root">SPA</div></body></html>',
+    );
+    fs.writeFileSync(path.join(staticDir, 'app.js'), 'console.log("asset");');
+    fs.writeFileSync(path.join(staticDir, 'secret.txt'), 'should-still-be-served');
+
+    const spa = await createHarness({ env: { STATIC_DIR: staticDir } });
+    try {
+      // The SPA entry point.
+      const index = await spa.app.inject({ method: 'GET', url: '/' });
+      expect(index.statusCode).toBe(200);
+      expect(index.body).toContain('id="root"');
+
+      // A real hashed asset.
+      const asset = await spa.app.inject({ method: 'GET', url: '/app.js' });
+      expect(asset.statusCode).toBe(200);
+      expect(asset.body).toContain('console.log');
+
+      // A client-side route falls back to index.html.
+      const route = await spa.app.inject({ method: 'GET', url: '/tasks/123' });
+      expect(route.statusCode).toBe(200);
+      expect(route.body).toContain('id="root"');
+
+      // An unknown API route must stay a JSON 404, never HTML.
+      const api404 = await spa.app.inject({ method: 'GET', url: '/api/does-not-exist' });
+      expect(api404.statusCode).toBe(404);
+      expect(api404.json<{ error: { code: string } }>().error.code).toBe('NOT_FOUND');
+
+      // The downloads tree is never served, even when STATIC_DIR contains it.
+      fs.mkdirSync(path.join(staticDir, 'downloads'), { recursive: true });
+      fs.writeFileSync(path.join(staticDir, 'downloads', 'leak.mp4'), 'nope');
+      for (const url of ['/downloads/leak.mp4', '/downloads/', '/downloads']) {
+        const response = await spa.app.inject({ method: 'GET', url });
+        expect(response.statusCode).toBe(404);
+      }
+
+      // Path traversal through the static handler is contained: `/../../etc/passwd`
+      // is normalised by the HTTP layer to `/etc/passwd`, which simply falls back to
+      // the SPA index (never the real file).
+      const traversal = await spa.app.inject({ method: 'GET', url: '/../../etc/passwd' });
+      expect(traversal.statusCode).toBe(200);
+      expect(traversal.body).not.toContain('root:');
+      expect(traversal.body).toContain('id="root"');
+    } finally {
+      await spa.close();
+      fs.rmSync(staticDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe('audit log', () => {
+  it('records login and task events and exposes them to admins only', async () => {
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const response = await harness.app.inject({
+      method: 'GET',
+      url: '/api/admin/audit-logs?limit=50',
+      headers: auth(admin.accessToken),
+    });
+    expect(response.statusCode).toBe(200);
+    const logs = response.json<Array<{ action: string; createdAt: string }>>();
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs.some((entry) => entry.action === 'user.login')).toBe(true);
+    // No credential material may appear in the audit trail.
+    expect(response.body).not.toContain('passwordHash');
+    expect(response.body).not.toContain('Bearer ');
+
+    // The alias exists too.
+    const alias = await harness.app.inject({
+      method: 'GET',
+      url: '/api/admin/audit',
+      headers: auth(admin.accessToken),
+    });
+    expect(alias.statusCode).toBe(200);
+  });
+});
+
+describe('unknown routes', () => {
+  it('returns the JSON error envelope', async () => {
+    const response = await harness.app.inject({ method: 'GET', url: '/api/nope' });
+    expect(response.statusCode).toBe(404);
+    expect(response.json<{ error: { code: string; message: string } }>().error.code).toBe('NOT_FOUND');
+  });
+});
