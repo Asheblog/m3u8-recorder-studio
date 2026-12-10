@@ -46,16 +46,13 @@ The container always listens on 3000. To publish a different host port set
 APP_PORT: "8080"
 ```
 
-### Permissions
+### Upgrading from bind mounts
 
-The container runs as the unprivileged `node` user (uid 1000). If you see
-`EACCES` in the logs, the bind-mounted folders are owned by another uid. Fix it
-one of two ways:
-
-- In 1Panel → Files, set the owner of `data`, `downloads` and `temp` to
-  `1000:1000`.
-- Or switch to named volumes — uncomment the `volumes:` block at the bottom of
-  the compose file and replace the three bind mounts.
+New installs use named volumes so the non-root container can write without
+changing ownership on the host. If you already use host directories, back up
+the data and keep your existing three service mounts when updating the Compose
+file. Replacing the binds with empty named volumes would start the app with a
+new database. Host directories must remain writable by uid 1000.
 
 ### Reverse proxy / HTTPS
 
@@ -109,15 +106,19 @@ docker buildx build --platform linux/arm64 -t streamforge:arm64 .
 
 ## Backups
 
-Everything you need to keep is in two folders:
+Back up these two container directories, whether you use named volumes or bind mounts:
 
-- `./data` — the SQLite database and settings. **This is the important one.**
-- `./downloads` — your recordings (re-creatable by re-recording, but slow).
+- `/app/data` — the SQLite database and settings.
+- `/app/downloads` — completed recordings.
 
-`./temp` is scratch space and can be deleted while the container is stopped.
+`/app/temp` holds in-progress recording data. It does not need a backup.
+Stop the container so SQLite and the recordings are not changing during the copy.
 
 ```bash
 docker compose stop
-tar czf streamforge-backup-$(date +%F).tar.gz data downloads
+backup="streamforge-backup-$(date +%Y%m%d-%H%M%S)"
+mkdir "$backup"
+docker cp streamforge:/app/data "$backup/"
+docker cp streamforge:/app/downloads "$backup/"
 docker compose start
 ```

@@ -12,7 +12,7 @@
   },
   "scripts": {
     "dev": "pnpm -r --if-present run dev",
-    "build": "pnpm -r --if-present run build",
+    "build": "pnpm -r --filter \"!@m3u8-studio/desktop\" --if-present run build && pnpm --filter @m3u8-studio/desktop run build",
     "test": "pnpm -r --if-present run test",
     "lint": "pnpm -r --if-present run lint",
     "typecheck": "pnpm -r --if-present run typecheck",

@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # StreamForge — local source build
 #
-#   cp .env.example .env    # then set JWT_SECRET
+#   cp deploy/.env.example .env    # then set JWT_SECRET
 #   docker compose up -d --build
 #   open http://localhost:3000
 #
@@ -14,8 +14,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # Pin a platform when you want to build the "other" arch locally:
-      #   docker compose build --build-arg TARGETARCH=arm64
     image: ghcr.io/asheblog/m3u8-recorder-studio:local
     container_name: streamforge
     restart: unless-stopped
@@ -36,7 +34,7 @@ services:
       # OPTIONAL. Leave unset and the server prints a random initial admin
       # password to the container log on first boot:
       #   docker compose logs streamforge | grep -i password
-      # INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:-}"
+      INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:-}"
 
       DATA_DIR: /app/data
       DOWNLOADS_DIR: /app/downloads
@@ -46,9 +44,9 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-info}"
 
     volumes:
-      - ./data:/app/data:rw
-      - ./downloads:/app/downloads:rw
-      - ./temp:/app/temp:rw
+      - streamforge-data:/app/data
+      - streamforge-downloads:/app/downloads
+      - streamforge-temp:/app/temp
 
     # Matches the image's HEALTHCHECK; keeps `docker compose ps` honest too.
     healthcheck:
@@ -72,3 +70,8 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  streamforge-data:
+  streamforge-downloads:
+  streamforge-temp:

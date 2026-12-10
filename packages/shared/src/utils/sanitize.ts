@@ -6,7 +6,7 @@
 /** Default fallback name used when sanitisation leaves nothing usable. */
 export const DEFAULT_FILE_NAME = 'recording';
 
-/** Hard upper bound for a single path segment on the major filesystems. */
+/** UTF-8 byte budget for a path segment, leaving room for recorder suffixes. */
 export const MAX_FILE_NAME_LENGTH = 200;
 
 /** Windows reserved device names (case insensitive, extension independent). */
@@ -50,7 +50,7 @@ const ILLEGAL_CHARS_RE = /[<>:"|?*/\\\u0000-\u001f\u007f]/g;
  * - Windows reserved device names (`CON`, `NUL`, `COM1`, ...) including the
  *   `CON.txt` form
  * - trailing dots / spaces (invalid on Windows)
- * - length limiting (default {@link MAX_FILE_NAME_LENGTH}), preserving the
+ * - UTF-8 byte limiting (default {@link MAX_FILE_NAME_LENGTH}), preserving the
  *   extension when one exists
  *
  * @returns A non-empty, filesystem safe name; falls back to
@@ -60,11 +60,18 @@ export function sanitizeFileName(
   input: string | null | undefined,
   options: { maxLength?: number; fallback?: string } = {},
 ): string {
-  const maxLength = Math.max(1, Math.trunc(options.maxLength ?? MAX_FILE_NAME_LENGTH));
-  const fallback = sanitizeFallback(options.fallback ?? DEFAULT_FILE_NAME) || DEFAULT_FILE_NAME;
+  const maxLength = Math.max(
+    1,
+    Math.min(MAX_FILE_NAME_LENGTH, Math.trunc(options.maxLength ?? MAX_FILE_NAME_LENGTH)),
+  );
+  return (
+    normalizeFileName(input ?? '', maxLength) ||
+    normalizeFileName(options.fallback ?? DEFAULT_FILE_NAME, maxLength) ||
+    DEFAULT_FILE_NAME.slice(0, maxLength)
+  );
+}
 
-  if (typeof input !== 'string') return fallback;
-
+function normalizeFileName(input: string, maxLength: number): string {
   // 1. Normalise and strip path separators. Replacing (instead of removing)
   //    keeps `a/b.mp4` readable as `a_b.mp4` while destroying traversal.
   let name = input.normalize('NFC').replace(/[\r\n\t]/g, ' ');
@@ -80,42 +87,40 @@ export function sanitizeFileName(
   name = name.replace(/\s+/g, ' ').trim();
   name = name.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
 
-  if (name.length === 0) return fallback;
-
-  // 5. Truncate while preserving the extension.
-  if (name.length > maxLength) {
-    const lastDot = name.lastIndexOf('.');
-    const hasExtension = lastDot > 0 && name.length - lastDot <= 16;
-    const extension = hasExtension ? name.slice(lastDot) : '';
-    const stemBudget = Math.max(1, maxLength - extension.length);
-    const stem = name.slice(0, stemBudget).replace(/[.\s]+$/, '') || DEFAULT_FILE_NAME;
-    name = `${stem}${extension}`;
-  }
+  // 5. Truncate while preserving the extension and whole Unicode characters.
+  name = fitFileName(name, maxLength);
 
   // 6. Reject Windows reserved device names (`CON`, `con.txt`, `NUL.tar.gz`).
   const stemForCheck = name.split('.')[0] ?? '';
   if (WINDOWS_RESERVED_NAMES.has(stemForCheck.toUpperCase())) {
-    name = `_${name}`;
+    name = fitFileName('_' + name, maxLength);
   }
 
   // 7. Final guard: never return an empty, dot-only or filler-only value.
   //    Input such as `...` or `/` is reduced to `_` by the traversal/separator
   //    passes above, which is safe but meaningless — prefer the fallback.
   const cleaned = name.replace(/^[.\s-]+/, '').replace(/[.\s-]+$/, '');
-  if (cleaned.length === 0) return fallback;
-  if (/^[_.\s]+$/.test(cleaned)) return fallback;
-  return cleaned;
+  return /^[_.\s]*$/.test(cleaned) ? '' : cleaned;
 }
 
-/** `sanitizeFileName` cannot recurse, this only normalises the fallback value. */
-function sanitizeFallback(value: string): string {
-  return value
-    .normalize('NFC')
-    .replace(/[\\/]+/g, '_')
-    .replace(/\.{2,}/g, '_')
-    .replace(ILLEGAL_CHARS_RE, '')
-    .trim()
-    .replace(/[.\s]+$/, '');
+const utf8 = new TextEncoder();
+
+function fitFileName(name: string, maxBytes: number): string {
+  const buffer = new Uint8Array(maxBytes);
+  const { read } = utf8.encodeInto(name, buffer);
+  if (read === name.length) return name;
+
+  const dot = name.lastIndexOf('.');
+  if (dot > 0) {
+    const extension = name.slice(dot);
+    const size = utf8.encode(extension).length;
+    if (size <= 16 && size < maxBytes) {
+      const { read: stemLength } = utf8.encodeInto(name.slice(0, dot), buffer.subarray(size));
+      const stem = name.slice(0, stemLength).replace(/[.\s]+$/, '');
+      if (stem) return stem + extension;
+    }
+  }
+  return name.slice(0, read);
 }
 
 /**

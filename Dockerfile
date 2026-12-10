@@ -3,7 +3,7 @@
 # StreamForge / M3U8 Recorder Studio — production image
 #
 # Multi-stage, multi-arch (linux/amd64 + linux/arm64), reproducible and
-# non-root. The recording engine (N_m3u8DL-RE) is fetched as a signed release
+# non-root. The recording engine (N_m3u8DL-RE) is fetched as a pinned release
 # asset and **SHA256-verified** before it is allowed into the runtime stage:
 # a corrupted or swapped download aborts the build.
 #
@@ -116,8 +116,7 @@ RUN set -eux; \
     NM3U8DL_BIN="$(find /tmp/n-m3u8dl -type f -name 'N_m3u8DL-RE' | head -n 1)"; \
     test -n "${NM3U8DL_BIN}"; \
     install -m 0755 "${NM3U8DL_BIN}" /usr/local/bin/N_m3u8DL-RE; \
-    rm -rf /tmp/n-m3u8dl; \
-    /usr/local/bin/N_m3u8DL-RE --version || true
+    rm -rf /tmp/n-m3u8dl
 
 ###############################################################################
 # Stage 3 — runtime: slim, non-root, health-checked
@@ -139,7 +138,6 @@ RUN apt-get update \
 
 # SHA256-verified recording engine from stage 2.
 COPY --from=downloader /usr/local/bin/N_m3u8DL-RE /usr/local/bin/N_m3u8DL-RE
-RUN chmod 0755 /usr/local/bin/N_m3u8DL-RE && test -x /usr/local/bin/N_m3u8DL-RE
 
 WORKDIR /app
 
@@ -155,6 +153,9 @@ RUN mkdir -p /app/data /app/downloads /app/temp \
  && chown -R node:node /app
 
 USER node
+
+# Fail the build if the pinned engine cannot start in the unprivileged image.
+RUN N_m3u8DL-RE --version
 
 ENV NODE_ENV=production \
     PORT=3000 \

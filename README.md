@@ -87,7 +87,7 @@ StreamForge 把「下载 m3u8 直播/点播 → 管理任务 → 在线预览 �
 
 > **端口被占用？** 在 1Panel 的环境变量里加 `APP_PORT=8080`，容器内仍是 3000，不用改任何配置文件。
 >
-> **权限报错 `EACCES`？** 1Panel 的应用目录属主和容器内 `node` 用户（uid 1000）不一致。两种解法：① 在 1Panel「文件」里把 `data` / `downloads` / `temp` 三个目录属主改成 `1000:1000`；② 或者改用命名卷（compose 文件底部有注释掉的写法，取消注释即可）。
+> **已有部署？** 新部署默认使用命名卷。如果旧部署用的是宿主目录，更新时保留原来的三条挂载配置，避免应用启动到空数据库。详见[部署与备份](deploy/README.md)。
 
 #### 不想用 1Panel？纯命令行也行
 
@@ -135,10 +135,10 @@ docker compose up -d
 corepack enable && corepack prepare pnpm@8.15.0 --activate
 
 pnpm install
+pnpm build          # shared -> server -> web -> desktop
 pnpm typecheck      # 全仓库类型检查
 pnpm lint           # ESLint 9 flat config
 pnpm test           # Vitest（shared / server / web / desktop）
-pnpm build          # shared -> server -> web -> desktop
 ```
 
 分包启动：
@@ -296,7 +296,7 @@ That is the whole thing. **One port, one required value, three folders** — no 
 
 > **Port 3000 taken?** Add `APP_PORT=8080` to the 1Panel environment variables. The container side stays 3000; no file needs editing.
 >
-> **`EACCES` permission errors?** The 1Panel app directory owner does not match the container's `node` user (uid 1000). Either ① change the owner of `data` / `downloads` / `temp` to `1000:1000` in 1Panel → Files, or ② switch to named volumes (the commented-out block at the bottom of the compose file).
+> **Upgrading an existing deployment?** New installs use named volumes. If you used host directories, keep your three existing bind mounts so the app does not start with an empty database. See [deployment and backups](deploy/README.md).
 
 #### No 1Panel? Plain command line works too
 
@@ -344,10 +344,10 @@ The desktop app is **not** a replacement for the server — it is a thin client 
 corepack enable && corepack prepare pnpm@8.15.0 --activate
 
 pnpm install
+pnpm build          # shared -> server -> web -> desktop
 pnpm typecheck      # whole workspace
 pnpm lint           # ESLint 9 flat config
 pnpm test           # Vitest (shared / server / web / desktop)
-pnpm build          # shared -> server -> web -> desktop
 ```
 
 Running packages individually:

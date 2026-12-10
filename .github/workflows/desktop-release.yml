@@ -67,6 +67,13 @@ jobs:
       - name: Compile main/preload and copy the renderer bundle
         run: pnpm --filter @m3u8-studio/desktop build
 
+      - name: Set the packaged app version
+        shell: pwsh
+        working-directory: apps/desktop
+        env:
+          RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '0.0.0-dev' }}
+        run: npm pkg set "version=$($env:RELEASE_VERSION -creplace '^v', '')"
+
       - name: Build NSIS installer and portable executable
         shell: pwsh
         working-directory: apps/desktop
@@ -76,7 +83,8 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npx electron-builder --win nsis portable --x64 --publish never
+          pnpm exec electron-builder --win nsis portable --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path 'release')) { throw 'electron-builder produced no release directory.' }
           Get-ChildItem -Recurse release | Select-Object FullName, Length | Format-Table -AutoSize
 

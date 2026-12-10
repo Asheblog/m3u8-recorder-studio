@@ -64,18 +64,11 @@ services:
       STATIC_DIR: /app/web-dist
 
     volumes:
-      # 三个目录，`docker compose down && up` 之后数据依然在。
-      # Three folders — your data survives `docker compose down && up`.
-      #
-      # 提示 / HINT: 如果日志出现 EACCES / Permission denied，说明 1Panel 的
-      # 应用目录属主与容器内的 node 用户（uid 1000）不一致。二选一：
-      #   a) 在 1Panel「文件」里把 data / downloads / temp 的属主改成 1000:1000；
-      #   b) 或者把下面三行换成命名卷（注释掉的写法），避开宿主目录权限：
-      #       - streamforge-data:/app/data
-      # 然后在文件末尾取消注释 volumes: 段的命名卷定义。
-      - ./data:/app/data:rw
-      - ./downloads:/app/downloads:rw
-      - ./temp:/app/temp:rw
+      # 命名卷沿用镜像内的目录权限，普通 down/up 后数据仍在。
+      # Named volumes retain data across ordinary down/up without host chown.
+      - streamforge-data:/app/data
+      - streamforge-downloads:/app/downloads
+      - streamforge-temp:/app/temp
 
     healthcheck:
       test:
@@ -92,10 +85,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-# 需要命名卷时取消下面的注释（并把上面的 ./data 等改成命名卷写法）。
-# Uncomment when you prefer named volumes over host bind mounts.
-#
-# volumes:
-#   streamforge-data:
-#   streamforge-downloads:
-#   streamforge-temp:
+volumes:
+  streamforge-data:
+  streamforge-downloads:
+  streamforge-temp:

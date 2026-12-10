@@ -46,6 +46,10 @@ jobs:
         # The committed lockfile is the only source of dependency truth.
         run: pnpm install --frozen-lockfile
 
+      - name: Build every package
+        # Server and web resolve the shared package through its built exports.
+        run: pnpm build
+
       - name: Type-check every package
         run: pnpm typecheck
 
@@ -55,8 +59,8 @@ jobs:
       - name: Run tests
         run: pnpm test
 
-      - name: Build every package
-        run: pnpm build
+      - name: Smoke-test the compiled server
+        run: pnpm --filter @m3u8-studio/server test:smoke
 
       - name: Upload web build
         uses: actions/upload-artifact@v4

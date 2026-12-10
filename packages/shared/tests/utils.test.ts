@@ -164,6 +164,11 @@ describe('sanitizeFileName', () => {
     expect(custom.length).toBe(20);
   });
 
+  it('budgets UTF-8 bytes without splitting a character or losing the extension', () => {
+    expect(sanitizeFileName('录'.repeat(120), { maxLength: 120 })).toBe('录'.repeat(40));
+    expect(sanitizeFileName('📹📹📹.mp4', { maxLength: 10 })).toBe('📹.mp4');
+  });
+
   it('trims trailing dots and spaces (invalid on Windows)', () => {
     expect(sanitizeFileName('name.  ')).toBe('name');
     expect(sanitizeFileName('  name.mp4  ')).toBe('name.mp4');
