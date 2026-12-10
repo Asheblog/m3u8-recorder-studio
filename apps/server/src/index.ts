@@ -1,6 +1,6 @@
 import { loadEnv, FatalConfigError } from './config/env.js';
 import { buildApp } from './app.js';
-import { createContext, disposeContext } from './createContext.js';
+import { createContext, disposeContextAsync } from './createContext.js';
 
 /**
  * Process entry point.
@@ -39,12 +39,16 @@ async function main(): Promise<void> {
     deadline.unref?.();
 
     try {
+      // `app.close()` runs the `onClose` hook: recorder trees are killed first,
+      // then the recording egress proxy is stopped.
       if (app) await app.close();
     } catch (error) {
       log(`[server] error while closing the HTTP server: ${(error as Error).message}`);
     }
     try {
-      if (owned) disposeContext(owned);
+      // Idempotent second pass: releases the proxy (if the app was never built)
+      // and then the DB handle.
+      if (owned) await disposeContextAsync(owned);
     } catch (error) {
       log(`[server] error while closing the database: ${(error as Error).message}`);
     }
@@ -73,6 +77,12 @@ async function main(): Promise<void> {
         `(env=${env.nodeEnv}, static=${env.staticDir ?? 'disabled'}, downloads=${env.downloadsDir})`,
     );
     log(`[server] recorder binary: ${env.recorderBin}; ffmpeg: ${env.ffmpegBin}`);
+    log(
+      owned.ctx.ssrfProxy === null
+        ? '[security] recording egress proxy: DISABLED (child processes are not network-isolated)'
+        : `[security] recording egress proxy: ${owned.ctx.ssrfProxy.url} ` +
+            `(private/LAN targets ${owned.ctx.settings.get().iptvAllowPrivateProxy ? 'ALLOWED' : 'blocked'})`,
+    );
     log(`[server] WebSocket endpoint: ws://${env.host}:${env.port}/ws?token=<accessToken>`);
   } catch (error) {
     if (error instanceof FatalConfigError) {

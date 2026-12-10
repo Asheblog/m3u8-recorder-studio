@@ -7,6 +7,7 @@ import type { StorageService } from './services/storage.js';
 import type { TicketService } from './services/tickets.js';
 import type { AuthenticatedUser } from './security/rbac.js';
 import type { TokenService } from './security/jwt.js';
+import type { SsrfProxy } from './security/ssrfProxy.js';
 import type { WsHub } from './ws/hub.js';
 
 /**
@@ -25,6 +26,14 @@ export interface AppContext {
   readonly audit: AuditService;
   readonly tickets: TicketService;
   readonly recorder: RecorderManager;
+  /**
+   * Loopback egress filter every recording child process is forced through.
+   *
+   * `null` only when the proxy could not be started (its port is unavailable), in
+   * which case recordings are still gated by the API-level SSRF checks but the
+   * child-process isolation is degraded — a condition that is logged loudly.
+   */
+  readonly ssrfProxy: SsrfProxy | null;
   readonly hub: WsHub;
   readonly log: (message: string) => void;
   /** `HH:MM:SS`-style helpers shared by routes. */

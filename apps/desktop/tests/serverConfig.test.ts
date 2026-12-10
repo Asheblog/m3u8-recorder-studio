@@ -11,6 +11,7 @@ import {
   loadConfig,
   normalizeServerUrl,
   saveConfig,
+  ServerProfileSchema,
   tryNormalizeServerUrl,
 } from '../src/serverConfig.js';
 import {
@@ -345,6 +346,24 @@ describe('config persistence', () => {
     expect(loadConfig(configPath).servers).toEqual([]);
   });
 
+  it('round-trips the per-server TLS opt-out', () => {
+    const configPath = path.join(tmpDir, 'config.json');
+    const now = new Date().toISOString();
+    const strict = createServerProfileRecord(
+      { name: 'Cloud', baseUrl: 'https://rec.example.com' },
+      { id: 'strict', now },
+    );
+    const selfSigned = createServerProfileRecord(
+      { name: 'NAS', baseUrl: 'https://nas.lan:5001', allowInsecureTls: true },
+      { id: 'self', now },
+    );
+
+    saveConfig(configPath, { ...createEmptyConfig(), servers: [strict, selfSigned] });
+
+    const loaded = loadConfig(configPath);
+    expect(loaded.servers.map((server) => server.allowInsecureTls)).toEqual([false, true]);
+  });
+
   it('validates settings written through saveConfig', () => {
     const configPath = path.join(tmpDir, 'config.json');
     expect(() =>
@@ -405,6 +424,54 @@ describe('createServerProfileRecord', () => {
       { id: 'a', now: new Date().toISOString() },
     );
     expect(record.name).toHaveLength(64);
+  });
+
+  it('defaults allowInsecureTls to false (strict certificate verification)', () => {
+    const record = createServerProfileRecord(
+      { name: 'Home', baseUrl: 'https://rec.example.com' },
+      { id: 'a', now: new Date().toISOString() },
+    );
+    expect(record.allowInsecureTls).toBe(false);
+  });
+
+  it('records an explicit allowInsecureTls opt-in', () => {
+    const record = createServerProfileRecord(
+      { name: 'NAS', baseUrl: 'https://nas.lan:5001', allowInsecureTls: true },
+      { id: 'a', now: new Date().toISOString() },
+    );
+    expect(record.allowInsecureTls).toBe(true);
+  });
+});
+
+describe('ServerProfileSchema.allowInsecureTls', () => {
+  const base = {
+    id: 'id-1',
+    name: 'Home',
+    baseUrl: 'https://rec.example.com',
+    wsUrl: 'wss://rec.example.com/ws',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  it('fills in false for profiles persisted before the field existed', () => {
+    // Older `config.json` files have no `allowInsecureTls`; they must keep
+    // verifying certificates rather than silently becoming permissive.
+    expect(ServerProfileSchema.parse(base).allowInsecureTls).toBe(false);
+  });
+
+  it('accepts an explicit true', () => {
+    expect(ServerProfileSchema.parse({ ...base, allowInsecureTls: true }).allowInsecureTls).toBe(
+      true,
+    );
+  });
+
+  it('rejects non-boolean values instead of coercing them', () => {
+    for (const bad of ['true', 1, 0, null, {}]) {
+      expect(
+        ServerProfileSchema.safeParse({ ...base, allowInsecureTls: bad }).success,
+        JSON.stringify(bad),
+      ).toBe(false);
+    }
   });
 });
 

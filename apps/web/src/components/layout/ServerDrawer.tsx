@@ -45,7 +45,7 @@ import { getRuntimeServer, onRuntimeServerChange } from '@/lib/runtimeConfig';
 import { useUiStore, toast } from '@/stores/uiStore';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
-import { Field, Input, Select, Switch } from '@/components/ui/Form';
+import { Checkbox, Field, Input, Select, Switch } from '@/components/ui/Form';
 import { Drawer, ConfirmDialog } from '@/components/ui/Overlay';
 import { SectionTitle } from '@/components/ui/Card';
 
@@ -73,9 +73,12 @@ function latencyTone(latencyMs: number | null): { label: string; tone: 'success'
 function AddServerForm({ onAdded }: { onAdded: () => void }) {
   const [name, setName] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
+  const [allowInsecureTls, setAllowInsecureTls] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [probe, setProbe] = useState<HealthProbeResult | null>(null);
+
+  const isHttps = baseUrl.trim().toLowerCase().startsWith('https://');
 
   const validate = async (): Promise<void> => {
     const result = await desktopServers.validateUrl(baseUrl);
@@ -85,7 +88,12 @@ function AddServerForm({ onAdded }: { onAdded: () => void }) {
       return;
     }
     setError(null);
-    const probed = await desktopServers.probe(result.baseUrl);
+    // Pass the checkbox through so a self-signed NAS can be probed *before* a
+    // profile exists (once saved, the persisted flag is authoritative).
+    const probed = await desktopServers.probe(
+      result.baseUrl,
+      isHttps && allowInsecureTls ? { allowInsecureTls: true } : undefined,
+    );
     setProbe(probed);
   };
 
@@ -100,11 +108,19 @@ function AddServerForm({ onAdded }: { onAdded: () => void }) {
     setError(null);
     try {
       const trimmedName = name.trim() === '' ? new URL(validation.baseUrl).host : name.trim();
-      await desktopServers.add({ name: trimmedName, baseUrl: validation.baseUrl });
+      // `allowInsecureTls` is only meaningful for https; sending it for an http
+      // profile would just persist a flag that can never take effect.
+      const insecure = allowInsecureTls && validation.baseUrl.startsWith('https://');
+      await desktopServers.add({
+        name: trimmedName,
+        baseUrl: validation.baseUrl,
+        ...(insecure ? { allowInsecureTls: true } : {}),
+      });
       await refreshDesktopBootstrap();
       setName('');
       setBaseUrl('');
       setProbe(null);
+      setAllowInsecureTls(false);
       toast.success('服务器已添加', `${trimmedName} · ${validation.baseUrl}`);
       onAdded();
     } catch (caught) {
@@ -144,6 +160,26 @@ function AddServerForm({ onAdded }: { onAdded: () => void }) {
           maxLength={64}
         />
       </Field>
+
+      {/*
+        Optional, desktop-only escape hatch for a self-signed certificate on a
+        LAN NAS. `allowInsecureTls` is an optional extension of the bridge
+        contract: an older main process ignores it, and it is never sent for an
+        http:// profile where it could not take effect.
+      */}
+      <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
+        <Checkbox
+          checked={allowInsecureTls}
+          onChange={setAllowInsecureTls}
+          disabled={!isHttps}
+          label="允许自签名 HTTPS 证书"
+        />
+        <p className="mt-1 pl-6 text-[10px] leading-snug text-[var(--text-muted)]">
+          {isHttps
+            ? '仅用于内网 NAS 的自签名证书；会跳过该服务器的 TLS 校验。'
+            : '仅在服务器地址以 https:// 开头时可用。'}
+        </p>
+      </div>
 
       {probe !== null ? (
         <div
@@ -413,8 +449,14 @@ function LocalSettingsTab() {
       setPlayers(detected);
       setLoading(false);
     })();
+    // Another surface (or a second drawer mount) may have written settings;
+    // keep this form authoritative instead of showing a stale snapshot.
+    const unsubscribe = desktopSettings.subscribe((next) => {
+      if (!cancelled && next !== null) setSettings(next);
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
@@ -424,6 +466,9 @@ function LocalSettingsTab() {
     setSettings(optimistic);
     setSaving(true);
     try {
+      // `desktopSettings.update` publishes the authoritative result to every
+      // subscriber — including the desktop auto-sync listener, so flipping
+      // `autoSyncDownloads` takes effect on the very next completed task.
       const saved = await desktopSettings.update(next);
       if (saved !== null) setSettings(saved);
     } catch (error) {
@@ -433,6 +478,17 @@ function LocalSettingsTab() {
       setSaving(false);
     }
   };
+
+  // MUST stay above every early return: a hook that only runs on the "loaded"
+  // path changes the hook order between renders and crashes React.
+  const detectedList = useMemo((): string[] => {
+    if (players === null) return [];
+    const found: string[] = [];
+    if (players.potplayer !== null) found.push(`PotPlayer: ${players.potplayer}`);
+    if (players.mpv !== null) found.push(`MPV: ${players.mpv}`);
+    if (players.vlc !== null) found.push(`VLC: ${players.vlc}`);
+    return found;
+  }, [players]);
 
   if (loading) {
     return (
@@ -450,15 +506,6 @@ function LocalSettingsTab() {
       </p>
     );
   }
-
-  const detectedList = useMemo(() => {
-    if (players === null) return [] as string[];
-    const found: string[] = [];
-    if (players.potplayer !== null) found.push(`PotPlayer: ${players.potplayer}`);
-    if (players.mpv !== null) found.push(`MPV: ${players.mpv}`);
-    if (players.vlc !== null) found.push(`VLC: ${players.vlc}`);
-    return found;
-  }, [players]);
 
   return (
     <div className="flex flex-col gap-4">
@@ -488,8 +535,17 @@ function LocalSettingsTab() {
             checked={settings.autoSyncDownloads}
             onChange={(checked) => void patch({ autoSyncDownloads: checked })}
             label="录制完成后自动同步到本地"
-            description="任务完成时自动把成品文件下载到上面的目录"
+            description={
+              settings.autoSyncDownloads && settings.downloadDir === null
+                ? '任务完成时自动下载到系统默认的「视频/StreamForge」目录'
+                : '任务完成时自动把成品文件下载到上面的目录'
+            }
           />
+          {settings.autoSyncDownloads && settings.downloadDir === null ? (
+            <p className="text-[10px] leading-snug text-[var(--status-warning)]">
+              尚未指定归档目录，将使用默认目录；建议先选择一个目录。
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -501,7 +557,17 @@ function LocalSettingsTab() {
               value={settings.playerKind ?? 'none'}
               onChange={(event) => {
                 const value = event.target.value;
-                void patch({ playerKind: value === 'none' ? null : (value as PlayerKind) });
+                // Leaving `custom` must also clear `playerPath`. The main process
+                // merges the patch into the previous settings, so omitting the
+                // key would keep a stale executable path around — and the local
+                // player resolver treats a leftover `playerPath` as a candidate
+                // for `null`/omitted kinds. Submit an explicit `playerPath: null`
+                // for every non-custom kind so the persisted state is clean.
+                void patch(
+                  value === 'none'
+                    ? { playerKind: null, playerPath: null }
+                    : { playerKind: value as PlayerKind, playerPath: null },
+                );
               }}
               options={PLAYER_OPTIONS.map((option) => ({
                 value: option.value,

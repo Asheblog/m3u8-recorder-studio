@@ -8,6 +8,7 @@ import { groupIptvAccess, iptvChannels, iptvSources, taskGroups } from '../db/sc
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
+import { assertRecordingUrlAllowed } from '../security/egressGuard.js';
 import { requireUser, extractBearerToken, type AuthenticatedUser } from '../security/rbac.js';
 import { safeFetch, safeFetchImage, SsrfError } from '../security/ssrf.js';
 import { clientIp } from '../services/audit.js';
@@ -538,6 +539,26 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     for (const row of rows) {
       if (allowed !== 'all' && !allowed.includes(row.sourceId)) {
         throw new AppError('NOT_FOUND', 'One or more channels were not found');
+      }
+    }
+
+    // Channel URLs come from a playlist that was itself fetched, so a private
+    // target can legitimately appear here (or be planted in a hostile playlist).
+    // The same SSRF gate that guards `POST /api/tasks` applies before any task is
+    // created, so a blocked channel never reaches the queue.
+    const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy === true;
+    for (const row of rows) {
+      try {
+        await assertRecordingUrlAllowed(row.url, allowPrivate);
+      } catch (error) {
+        if (error instanceof SsrfError) {
+          throw new AppError(
+            'SSRF_BLOCKED',
+            `Channel "${row.name}" points at a blocked target: ${error.reason}`,
+            { channelId: row.id },
+          );
+        }
+        throw error;
       }
     }
 

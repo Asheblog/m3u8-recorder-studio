@@ -31,6 +31,16 @@ export interface ProbeOptions {
   timeoutMs?: number;
   /** Abort signal from the caller (window teardown, user cancel). */
   signal?: AbortSignal;
+  /**
+   * Accept a self-signed / otherwise untrusted TLS certificate.
+   *
+   * Default `false`: for `https:` URLs the certificate chain **is** verified
+   * (`rejectUnauthorized: true`), so a MITM on the LAN cannot impersonate the
+   * server the user configured. Only a profile that the user explicitly marked
+   * as "self-signed" (`ServerProfileSchema.allowInsecureTls`) opts out of
+   * verification, and never globally — it is a per-server decision.
+   */
+  allowInsecureTls?: boolean;
 }
 
 /** Loose, forward-compatible view of the server's health payload. */
@@ -90,7 +100,11 @@ export async function probeServer(baseUrl: string, options: ProbeOptions = {}): 
   const probedUrl = buildHealthUrl(baseUrl);
   const startedAt = performance.now();
 
-  const transport = probedUrl.startsWith('https:') ? https : http;
+  const isHttps = probedUrl.startsWith('https:');
+  const transport = isHttps ? https : http;
+  // Strict by default: a certificate that does not chain to a trusted root is a
+  // hard failure. Only an explicit, per-server opt-in disables verification.
+  const rejectUnauthorized = options.allowInsecureTls === true ? false : true;
 
   return new Promise<ProbeResult>((resolve) => {
     let settled = false;
@@ -113,9 +127,9 @@ export async function probeServer(baseUrl: string, options: ProbeOptions = {}): 
           accept: 'application/json',
           'user-agent': 'StreamForge-Desktop/health-probe',
         },
-        // Local servers often use self-signed certificates; this is a read-only
-        // liveness check against a host the user configured explicitly.
-        rejectUnauthorized: false,
+        // HTTPS: verify the chain unless this specific profile was flagged as
+        // self-signed. Plain HTTP has no certificate to check.
+        ...(isHttps ? { rejectUnauthorized } : {}),
         timeout: timeoutMs,
       },
       (response) => {
@@ -276,7 +290,11 @@ export function describeNetworkError(error: Error & { code?: string }): string {
     case 'CERT_HAS_EXPIRED':
     case 'DEPTH_ZERO_SELF_SIGNED_CERT':
     case 'SELF_SIGNED_CERT_IN_CHAIN':
-      return 'TLS certificate problem on the server.';
+    case 'UNABLE_TO_VERIFY_LEAF_SIGNATURE':
+    case 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY':
+    case 'CERT_UNTRUSTED':
+    case 'ERR_TLS_CERT_ALTNAME_INVALID':
+      return 'TLS certificate not trusted — use https:// with a valid certificate, or enable "allow self-signed certificate" for this server.';
     default:
       return error.message || 'Unknown network error.';
   }

@@ -4,7 +4,10 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  assertHostAllowed,
+  assertHostnameAllowed,
   assertUrlAllowed,
+  blockedAlwaysReason,
   blockedIpReason,
   blockedIpv4Reason,
   blockedIpv6Reason,
@@ -13,6 +16,11 @@ import {
   safeFetchImage,
   SsrfError,
 } from '../src/security/ssrf.js';
+import {
+  assertEgressAllowed,
+  assertRecorderProxyAllowed,
+  assertRecordingUrlAllowed,
+} from '../src/security/egressGuard.js';
 
 /**
  * SSRF is the highest-impact weakness in a self-hosted recorder: a normal user
@@ -111,6 +119,33 @@ describe('blockedIpReason', () => {
   });
 });
 
+/**
+ * `allowPrivate` is an admin opt-in for LAN recording. It must never become a route
+ * to the cloud metadata service, which vends temporary IAM credentials.
+ */
+describe('blockedAlwaysReason', () => {
+  it.each([
+    ['169.254.169.254'],
+    ['169.254.170.2'],
+    ['100.100.100.200'],
+    ['192.0.0.192'],
+    ['fd00:ec2::254'],
+    ['metadata.google.internal'],
+    ['metadata'],
+    ['instance-data'],
+    ['METADATA.GOOGLE.INTERNAL'],
+  ])('refuses %s unconditionally', (target) => {
+    expect(blockedAlwaysReason(target)).not.toBeNull();
+  });
+
+  it.each([['127.0.0.1'], ['192.168.1.1'], ['localhost'], ['redis'], ['example.com'], ['']])(
+    'leaves %j to the allowPrivate policy',
+    (target) => {
+      expect(blockedAlwaysReason(target)).toBeNull();
+    },
+  );
+});
+
 describe('assertUrlAllowed', () => {
   it.each([
     ['http://127.0.0.1/admin'],
@@ -156,6 +191,187 @@ describe('assertUrlAllowed', () => {
     await expect(assertUrlAllowed('http://1.1.1.1:6667/', { allowedPorts: [80, 443] })).rejects.toThrow(
       /port 6667/,
     );
+  });
+
+  it('classifies a malformed URL so callers can answer 400 rather than 403', async () => {
+    await expect(assertUrlAllowed('not a url')).rejects.toMatchObject({ category: 'malformed' });
+  });
+
+  it('classifies a policy violation distinctly', async () => {
+    await expect(assertUrlAllowed('http://169.254.169.254/')).rejects.toMatchObject({
+      category: 'policy',
+    });
+  });
+});
+
+/**
+ * `assertHostAllowed` is the entry point the egress proxy uses: it receives a bare
+ * `host:port` authority (no URL, no scheme) and must return the pinned address the
+ * proxy will connect to.
+ */
+describe('assertHostAllowed', () => {
+  it('pins a public literal IP without any DNS traffic', async () => {
+    const pinned = await assertHostAllowed('1.1.1.1');
+    expect(pinned).toEqual({ hostname: '1.1.1.1', address: '1.1.1.1', family: 4 });
+  });
+
+  it('pins a public IPv6 literal', async () => {
+    const pinned = await assertHostAllowed('2606:4700:4700::1111');
+    expect(pinned.address).toBe('2606:4700:4700::1111');
+    expect(pinned.family).toBe(6);
+  });
+
+  it.each([
+    ['127.0.0.1', 'loopback'],
+    ['0.0.0.0', 'this-network'],
+    ['10.0.0.1', 'private 10/8'],
+    ['172.16.0.1', 'private'],
+    ['192.168.1.1', 'private'],
+    ['169.254.169.254', 'metadata'],
+    ['169.254.170.2', 'ECS metadata'],
+    ['100.64.0.1', 'CGNAT'],
+    ['::1', 'IPv6 loopback'],
+    ['fe80::1', 'link-local'],
+    ['fc00::1', 'unique-local'],
+    ['::ffff:127.0.0.1', 'IPv4-mapped loopback'],
+  ])('refuses the internal address %s (%s)', async (host) => {
+    await expect(assertHostAllowed(host)).rejects.toBeInstanceOf(SsrfError);
+  });
+
+  it.each([['localhost'], ['metadata.google.internal'], ['redis'], ['kubernetes.default.svc']])(
+    'refuses the internal name %s',
+    async (host) => {
+      await expect(assertHostAllowed(host)).rejects.toBeInstanceOf(SsrfError);
+    },
+  );
+
+  it('allows the internal addresses under the allowPrivate escape hatch', async () => {
+    await expect(assertHostAllowed('127.0.0.1', { allowPrivate: true })).resolves.toMatchObject({
+      address: '127.0.0.1',
+    });
+    await expect(assertHostAllowed('localhost', { allowPrivate: true })).resolves.toMatchObject({
+      hostname: 'localhost',
+    });
+  });
+
+  it.each([
+    ['169.254.169.254'],
+    ['169.254.170.2'],
+    ['100.100.100.200'],
+    ['192.0.0.192'],
+    ['metadata.google.internal'],
+    ['fd00:ec2::254'],
+  ])('refuses the cloud metadata target %s even with allowPrivate', async (host) => {
+    // `allowPrivate` is an opt-in for LAN recording; the metadata service hands out
+    // IAM credentials, so it stays unreachable in every configuration.
+    await expect(assertHostAllowed(host, { allowPrivate: true })).rejects.toBeInstanceOf(SsrfError);
+  });
+
+  it('reports a DNS failure with its own category (not a policy block)', async () => {
+    await expect(
+      assertHostAllowed('this-name-does-not-exist.invalid'),
+    ).rejects.toMatchObject({ category: 'dns' });
+  });
+});
+
+describe('assertHostnameAllowed (no DNS)', () => {
+  it('rejects internal names before any resolution', () => {
+    expect(() => assertHostnameAllowed('localhost')).toThrow(SsrfError);
+    expect(() => assertHostnameAllowed('redis')).toThrow(SsrfError);
+    expect(() => assertHostnameAllowed('foo.internal')).toThrow(SsrfError);
+  });
+
+  it('accepts a public hostname without resolving it', () => {
+    expect(() => assertHostnameAllowed('example.com')).not.toThrow();
+  });
+
+  it('rejects an empty host', () => {
+    expect(() => assertHostnameAllowed('')).toThrow(SsrfError);
+  });
+});
+
+/**
+ * Layer 1 gate shared by `POST /api/tasks`, `/batch`, `PATCH /:id` and the
+ * pre-spawn re-check in the recorder manager.
+ */
+describe('egressGuard', () => {
+  it.each([
+    ['http://127.0.0.1:8080/live/index.m3u8'],
+    ['http://169.254.169.254/latest/meta-data'],
+    ['http://10.0.0.1/x.m3u8'],
+  ])('refuses the recording URL %s', async (url) => {
+    await expect(assertRecordingUrlAllowed(url, false)).rejects.toBeInstanceOf(SsrfError);
+  });
+
+  it('accepts a public recording URL', async () => {
+    await expect(assertRecordingUrlAllowed('https://example.com/live/index.m3u8', false)).resolves.toBeUndefined();
+  });
+
+  it('tolerates a DNS failure at the API boundary (the proxy re-checks later)', async () => {
+    await expect(
+      assertRecordingUrlAllowed('https://this-name-does-not-exist.invalid/x.m3u8', false),
+    ).resolves.toBeUndefined();
+  });
+
+  it('honours allowPrivate for the recording URL', async () => {
+    await expect(
+      assertRecordingUrlAllowed('http://127.0.0.1:8080/lan.m3u8', true),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ['socks5://127.0.0.1:1080'],
+    ['http://169.254.169.254:80'],
+    ['http://192.168.0.5:3128'],
+    ['http://localhost:3128'],
+    ['http://[::1]:1080'],
+  ])('refuses the private proxy %s', async (proxy) => {
+    await expect(assertRecorderProxyAllowed(proxy, false)).rejects.toBeInstanceOf(SsrfError);
+  });
+
+  it.each([['http://8.8.8.8:3128'], ['socks5://8.8.8.8:1080'], ['https://1.1.1.1:8443']])(
+    'accepts the public proxy %s',
+    async (proxy) => {
+      await expect(assertRecorderProxyAllowed(proxy, false)).resolves.toBeUndefined();
+    },
+  );
+
+  it.each([['file:///etc/passwd'], ['gopher://8.8.8.8:70'], ['ftp://8.8.8.8:21']])(
+    'refuses the proxy scheme in %s',
+    async (proxy) => {
+      await expect(assertRecorderProxyAllowed(proxy, false)).rejects.toBeInstanceOf(SsrfError);
+    },
+  );
+
+  it('refuses a proxy that is not a URL at all', async () => {
+    await expect(assertRecorderProxyAllowed('not a url', false)).rejects.toMatchObject({
+      category: 'malformed',
+    });
+  });
+
+  it('accepts a private proxy under allowPrivate (self-hosted LAN)', async () => {
+    await expect(assertRecorderProxyAllowed('socks5://127.0.0.1:1080', true)).resolves.toBeUndefined();
+  });
+
+  it('refuses a metadata proxy even under allowPrivate', async () => {
+    await expect(
+      assertRecorderProxyAllowed('http://169.254.169.254:80', true),
+    ).rejects.toBeInstanceOf(SsrfError);
+  });
+
+  it('validates URL and proxy together', async () => {
+    await expect(
+      assertEgressAllowed({ url: 'https://example.com/a.m3u8' }, false),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertEgressAllowed(
+        { url: 'https://example.com/a.m3u8', customProxy: 'http://127.0.0.1:1080' },
+        false,
+      ),
+    ).rejects.toBeInstanceOf(SsrfError);
+    await expect(
+      assertEgressAllowed({ url: 'http://10.0.0.1/a.m3u8' }, false),
+    ).rejects.toBeInstanceOf(SsrfError);
   });
 });
 

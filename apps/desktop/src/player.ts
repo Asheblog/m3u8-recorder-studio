@@ -20,6 +20,10 @@
  *    element, with the `Authorization` header passed via the player's own
  *    header syntax (`--http-header-fields` for mpv, `:http-referrer`-free plain
  *    URL for VLC/PotPlayer). Header values are CRLF-checked first.
+ * 5. **No stale custom path.** A `playerPath` is only used when the caller
+ *    asked for the `custom` kind (or named no kind at all). A user who once
+ *    selected a custom executable and later switched to PotPlayer/mpv/VLC must
+ *    get that player — see `planPlayerResolution`.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -38,8 +42,14 @@ export interface LocalPlayerAvailability {
 export interface OpenMediaInput {
   /** Absolute path to a local file, or an http(s)/rtsp/rtmp URL. */
   path: string;
+  /** `null`/omitted = PotPlayer, unless `playerPath` names an executable. */
   playerKind?: PlayerKind | null;
-  /** Absolute path for `playerKind === 'custom'`. */
+  /**
+   * Absolute executable path. Only honoured for `playerKind === 'custom'` (or
+   * when no `playerKind` is given at all) — it is ignored for
+   * `potplayer`/`mpv`/`vlc` so a residual "custom" selection cannot hijack a
+   * named player launch.
+   */
   playerPath?: string | null;
   /** Optional extra HTTP headers for remote streams (e.g. `Referer`). */
   headers?: Record<string, string> | null;
@@ -332,34 +342,80 @@ export function buildPlayerArguments(
   }
 }
 
+/** The strategy a launch will actually follow, before touching the filesystem. */
+export type PlayerResolution =
+  /** A named player: look up its well-known install locations / `PATH`. */
+  | { kind: Exclude<PlayerKind, 'custom'>; source: 'detected'; customPath: null }
+  /** The user's explicitly configured executable (`playerKind === 'custom'`). */
+  | { kind: 'custom'; source: 'custom'; customPath: string };
+
 /**
- * Resolve which executable to launch for the requested kind, honouring the
- * user's custom player first, then the well-known install paths, then `PATH`.
+ * Decide which player a launch targets — pure, no filesystem access.
+ *
+ * `playerPath` is **only** honoured for a custom player:
+ * - `playerKind === 'custom'` → use `playerPath`;
+ * - `playerKind` is `'potplayer' | 'mpv' | 'vlc'` → always that player, a
+ *   leftover `playerPath` is ignored (this is the bug the strictness fixes: a
+ *   path saved while "custom" was selected used to win over the named player);
+ * - `playerKind` omitted (`null`/`undefined`) → `playerPath` is still respected
+ *   as an explicit "custom executable" request, otherwise PotPlayer is the
+ *   default.
+ *
+ * @throws {PlayerLaunchError} when `playerKind === 'custom'` but no usable path
+ *   was supplied.
+ */
+export function planPlayerResolution(
+  kind: PlayerKind | null | undefined,
+  customPath: string | null | undefined,
+): PlayerResolution {
+  const requestedPath = (customPath ?? '').trim();
+
+  if (kind === 'custom') {
+    if (requestedPath.length === 0) {
+      throw new PlayerLaunchError(
+        'No custom player is configured. Pick the player executable in Settings first.',
+      );
+    }
+    return { kind: 'custom', source: 'custom', customPath: requestedPath };
+  }
+
+  if (kind === 'potplayer' || kind === 'mpv' || kind === 'vlc') {
+    return { kind, source: 'detected', customPath: null };
+  }
+
+  // No explicit kind: a supplied path is an unambiguous "open with this".
+  if (requestedPath.length > 0) {
+    return { kind: 'custom', source: 'custom', customPath: requestedPath };
+  }
+
+  return { kind: 'potplayer', source: 'detected', customPath: null };
+}
+
+/**
+ * Resolve which executable to launch for the requested kind.
+ *
+ * A named player (`potplayer`/`mpv`/`vlc`) is resolved strictly: only its own
+ * install locations and `PATH` names are considered, and any residual
+ * `customPath` from an earlier `custom` selection is ignored.
  */
 export async function resolvePlayerExecutable(
   kind: PlayerKind | null | undefined,
   customPath: string | null | undefined,
 ): Promise<string> {
-  const preferred = kind ?? 'potplayer';
+  const plan = planPlayerResolution(kind, customPath);
 
-  if (preferred === 'custom' || customPath) {
-    const candidate = (customPath ?? '').trim();
-    if (candidate.length > 0) return validatePlayerExecutable(candidate);
-    if (preferred === 'custom') {
-      throw new PlayerLaunchError(
-        'No custom player is configured. Pick the player executable in Settings first.',
-      );
-    }
+  if (plan.source === 'custom') {
+    return validatePlayerExecutable(plan.customPath);
   }
 
   const detected = await detectLocalPlayers();
-  const found = detected[preferred];
+  const found = detected[plan.kind];
   if (found) return validatePlayerExecutable(found);
 
   throw new PlayerLaunchError(
-    preferred === 'potplayer'
+    plan.kind === 'potplayer'
       ? 'PotPlayer was not found. Install it, or choose another player in Settings.'
-      : `${preferred.toUpperCase()} was not found. Install it or choose a custom player in Settings.`,
+      : `${plan.kind.toUpperCase()} was not found. Install it or choose a custom player in Settings.`,
   );
 }
 

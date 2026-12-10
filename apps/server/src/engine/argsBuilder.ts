@@ -35,6 +35,16 @@ export interface BuildArgsInput {
   readonly options?: RecordingOptions;
   /** Trusted ffmpeg binary path from configuration. */
   readonly ffmpegBin: string;
+  /**
+   * Server-owned egress proxy (`http://127.0.0.1:<port>` of the SSRF filter).
+   *
+   * When set it is **always** emitted as `--custom-proxy` and overrides any
+   * user-supplied `options.customProxy`: the child process must never be able to
+   * reach the network except through the validating proxy. The caller
+   * (`recorderManager`) additionally exports `HTTP_PROXY`/`HTTPS_PROXY` so the
+   * recorder's own children (ffmpeg) are covered too.
+   */
+  readonly forcedProxyUrl?: string | null;
 }
 
 export interface BuiltArgs {
@@ -64,6 +74,32 @@ function assertNotOptionLike(value: string, label: string): string {
     throw new Error(`${label} must not start with "-"`);
   }
   return cleaned;
+}
+
+/**
+ * Validate the server-supplied egress proxy URL (`http://127.0.0.1:<port>`).
+ *
+ * This value never comes from a request, but it is re-checked anyway: it is the
+ * single pivot the whole child-process isolation depends on, so a malformed value
+ * must fail loudly here rather than silently leaving the recorder unproxied.
+ */
+function normaliseProxyUrl(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid server egress proxy URL: "${trimmed}"`);
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error(`Server egress proxy must be an http:// URL, got "${parsed.protocol}"`);
+  }
+  if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '::1') {
+    throw new Error(`Server egress proxy must be a loopback address, got "${parsed.hostname}"`);
+  }
+  return trimmed;
 }
 
 /** `10M` / `500K` / `1.5G` (already schema-checked; re-checked defensively). */
@@ -157,7 +193,13 @@ export function buildRecorderArgs(input: BuildArgsInput): BuiltArgs {
   }
 
   // ---- proxy --------------------------------------------------------------
-  if (options.customProxy !== undefined) {
+  // The server-side egress proxy wins over a user-supplied one. Letting the child
+  // talk to a user proxy *instead* of the filter would defeat the whole point of
+  // the isolation, and N_m3u8DL-RE accepts only one `--custom-proxy`.
+  const forcedProxy = normaliseProxyUrl(input.forcedProxyUrl);
+  if (forcedProxy !== null) {
+    args.push('--custom-proxy', forcedProxy);
+  } else if (options.customProxy !== undefined) {
     args.push('--custom-proxy', assertNotOptionLike(options.customProxy, 'customProxy'));
   }
 
@@ -225,6 +267,10 @@ export function redactArgs(args: readonly string[]): string[] {
         const colon = value.indexOf(':');
         const name = colon === -1 ? value : value.slice(0, colon);
         redacted.push(`${name}: ***`);
+      } else if (previous === '--custom-proxy' && isInternalEgressProxy(value)) {
+        // The server's own SSRF filter on loopback: no credential to hide, and
+        // showing it is what lets an operator confirm the isolation is active.
+        redacted.push(value);
       } else {
         redacted.push('***');
       }
@@ -233,6 +279,26 @@ export function redactArgs(args: readonly string[]): string[] {
     redacted.push(value);
   }
   return redacted;
+}
+
+/**
+ * True for the server's built-in loopback egress proxy.
+ *
+ * Credentials can never appear in these URLs (`new URL` would keep them, so they
+ * are checked explicitly), which is what makes it safe to leave them readable in
+ * the log tail.
+ */
+export function isInternalEgressProxy(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:') return false;
+    if (parsed.username !== '' || parsed.password !== '') return false;
+    return (
+      parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Single-line, log-safe rendering of the command. */

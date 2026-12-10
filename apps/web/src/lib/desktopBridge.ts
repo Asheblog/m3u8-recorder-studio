@@ -22,6 +22,7 @@ import type {
   DesktopServerProfile,
   DesktopSettings,
   DownloadProgressEvent,
+  DownloadRequest,
   DownloadResult,
   HealthProbeResult,
   LocalPlayerAvailability,
@@ -241,7 +242,16 @@ export const desktopServers = {
     }
   },
 
-  async add(input: { name: string; baseUrl: string }): Promise<DesktopServerProfile> {
+  /**
+   * `allowInsecureTls` is optional and *extra* to the locked bridge contract:
+   * main processes that predate it simply ignore the key, which keeps the
+   * renderer forward- and backward-compatible.
+   */
+  async add(input: {
+    name: string;
+    baseUrl: string;
+    allowInsecureTls?: boolean;
+  }): Promise<DesktopServerProfile> {
     const bridge = requireBridge();
     if (bridge === null) throw new Error('当前为 Web 模式，请在浏览器地址栏访问服务器');
     return bridge.addServer(input);
@@ -249,7 +259,9 @@ export const desktopServers = {
 
   async update(
     id: string,
-    patch: Partial<Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault'>>,
+    patch: Partial<Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault'>> & {
+      allowInsecureTls?: boolean;
+    },
   ): Promise<DesktopServerProfile> {
     const bridge = requireBridge();
     if (bridge === null) throw new Error('当前为 Web 模式，无法修改服务器配置');
@@ -283,11 +295,22 @@ export const desktopServers = {
     return profile;
   },
 
-  async probe(baseUrl: string): Promise<HealthProbeResult | null> {
+  /**
+   * Stateless health probe.
+   *
+   * `allowInsecureTls` matters *before* a profile exists: the "add server" form
+   * must be able to reach a NAS with a self-signed certificate in order to show
+   * a green "连接正常" badge. For an already-saved server the main process uses
+   * the persisted flag instead and ignores this argument.
+   */
+  async probe(
+    baseUrl: string,
+    options?: { allowInsecureTls?: boolean },
+  ): Promise<HealthProbeResult | null> {
     const bridge = requireBridge();
     if (bridge === null) return null;
     try {
-      return await bridge.probeServer(baseUrl);
+      return await bridge.probeServer(baseUrl, options);
     } catch {
       return null;
     }
@@ -344,21 +367,75 @@ export const desktopWindow = {
 /* Local settings                                                            */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Mirror of the last `DesktopSettings` the renderer has seen.
+ *
+ * Two reasons it exists:
+ *   1. `autoSync` needs the current `autoSyncDownloads` value on every
+ *      `task_update` — an IPC hop per frame would be absurd.
+ *   2. The drawer and the auto-sync listener must never disagree, so `update()`
+ *      publishes the authoritative (main-process-validated) result to every
+ *      subscriber instead of leaving callers to guess.
+ */
+let cachedSettings: DesktopSettings | null = null;
+const settingsListeners = new Set<(settings: DesktopSettings | null) => void>();
+
+/**
+ * Update the cache and (optionally) fan the value out.
+ *
+ * A plain `get()` only refreshes the cache: reacting to a read would make every
+ * mounted form re-render on its own initial fetch, and subscribers care about
+ * *changes* written by someone else, which is exactly the `update()` path.
+ */
+function publishSettings(settings: DesktopSettings | null, notify = true): void {
+  cachedSettings = settings;
+  if (!notify) return;
+  for (const listener of Array.from(settingsListeners)) {
+    try {
+      listener(settings);
+    } catch {
+      /* a broken listener must not break the writer */
+    }
+  }
+}
+
 export const desktopSettings = {
   async get(): Promise<DesktopSettings | null> {
     const bridge = requireBridge();
     if (bridge === null) return null;
     try {
-      return await bridge.getSettings();
+      const settings = await bridge.getSettings();
+      publishSettings(settings, false);
+      return settings;
     } catch {
       return null;
     }
   },
 
+  /** Last known settings without an IPC round-trip (`null` before the first read). */
+  cached(): DesktopSettings | null {
+    return cachedSettings;
+  },
+
   async update(patch: Partial<DesktopSettings>): Promise<DesktopSettings | null> {
     const bridge = requireBridge();
     if (bridge === null) return null;
-    return bridge.updateSettings(patch);
+    const saved = await bridge.updateSettings(patch);
+    // The main process re-validates and may clamp/normalise the patch, so the
+    // response — not the request — is the source of truth from here on.
+    publishSettings(saved);
+    return saved;
+  },
+
+  /**
+   * Observe settings writes. Fires for `update()` calls and for `get()` reads
+   * that discovered a new value. Returns an unsubscribe function.
+   */
+  subscribe(listener: (settings: DesktopSettings | null) => void): () => void {
+    settingsListeners.add(listener);
+    return () => {
+      settingsListeners.delete(listener);
+    };
   },
 
   async chooseDirectory(): Promise<string | null> {
@@ -384,6 +461,18 @@ export const desktopSettings = {
   },
 };
 
+/**
+ * Convenience wrapper over {@link desktopSettings.subscribe} for consumers that
+ * live outside a component (the auto-sync coordinator). No-op unsubscribe in the
+ * browser, so callers never need an `isDesktop()` guard.
+ */
+export function onDesktopSettingsChange(
+  listener: (settings: DesktopSettings | null) => void,
+): () => void {
+  if (requireBridge() === null) return () => undefined;
+  return desktopSettings.subscribe(listener);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Local downloads + players                                                 */
 /* -------------------------------------------------------------------------- */
@@ -397,16 +486,15 @@ export const desktopFiles = {
    * `Authorization` header is involved. Rejects carry a human readable
    * `Error.message` produced in the main process; surface it verbatim.
    */
-  async downloadToLocal(request: {
-    url: string;
-    fileName: string;
-    ticket?: string | null;
-    saveDir?: string | null;
-    openWhenDone?: boolean;
-  }): Promise<DownloadResult | null> {
+  async downloadFile(request: DownloadRequest): Promise<DownloadResult | null> {
     const bridge = requireBridge();
     if (bridge === null) return null;
     return bridge.downloadToLocal(request);
+  },
+
+  /** Alias kept for the file-library / task-row call sites. */
+  async downloadToLocal(request: DownloadRequest): Promise<DownloadResult | null> {
+    return desktopFiles.downloadFile(request);
   },
 
   async cancelDownload(id: string): Promise<boolean> {
@@ -510,6 +598,7 @@ export function connectTokenVault(): () => void {
 export function __resetDesktopBridgeForTests(): void {
   cachedEnv = null;
   bootstrapResult = null;
+  publishSettings(null);
   setTokenPersistence('local');
 }
 
@@ -519,6 +608,7 @@ export type {
   DesktopServerProfile,
   DesktopSettings,
   DownloadProgressEvent,
+  DownloadRequest,
   DownloadResult,
   HealthProbeResult,
   LocalPlayerAvailability,

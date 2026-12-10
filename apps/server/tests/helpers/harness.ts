@@ -62,6 +62,127 @@ setTimeout(() => {
 }, 120);
 `;
 
+/**
+ * A recorder stand-in that behaves like a real downloader with respect to the
+ * egress filter: it reads its configured proxy (`--custom-proxy` and `HTTP_PROXY`)
+ * and then tries to reach **private** targets through it.
+ *
+ * The point is to prove the layer-2 guarantee end to end: whatever the child does
+ * with the URL it was given (segments, keys, redirects — modelled here by a private
+ * literal and a metadata address), the filter refuses at connect time.
+ */
+const SSRF_PROBE_RECORDER_SCRIPT = `#!/usr/bin/env node
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('N_m3u8DL-RE v0.6.0-beta (ssrf probe)');
+  process.exit(0);
+}
+const valueOf = (flag) => {
+  const index = args.indexOf(flag);
+  return index === -1 ? undefined : args[index + 1];
+};
+const saveDir = valueOf('--save-dir');
+const saveName = valueOf('--save-name') || 'out';
+const customProxy = valueOf('--custom-proxy');
+const httpProxy = process.env.HTTP_PROXY;
+const httpsProxy = process.env.HTTPS_PROXY;
+const noProxy = process.env.NO_PROXY;
+
+const line = (text) => console.log('SSRF_PROBE ' + text);
+
+line('custom-proxy=' + String(customProxy));
+line('http-proxy=' + String(httpProxy));
+line('https-proxy=' + String(httpsProxy));
+line('no-proxy=' + JSON.stringify(noProxy === undefined ? null : noProxy));
+
+function parseProxy(url) {
+  const parsed = new URL(url);
+  return { host: parsed.hostname, port: Number(parsed.port || 80) };
+}
+
+/** Speak HTTP/1.1 to the proxy so the raw status line and headers are visible. */
+function rawRequest(proxy, requestText) {
+  return new Promise((resolve) => {
+    let data = '';
+    const socket = net.connect(proxy.port, proxy.host);
+    const finish = () => {
+      socket.destroy();
+      const statusMatch = /^HTTP\\/1\\.1 (\\d{3})/.exec(data);
+      resolve({ status: statusMatch ? Number(statusMatch[1]) : 0, raw: data });
+    };
+    socket.setTimeout(5000, finish);
+    socket.on('connect', () => socket.write(requestText));
+    socket.on('data', (chunk) => { data += chunk.toString('utf8'); });
+    socket.on('end', finish);
+    socket.on('error', finish);
+  });
+}
+
+(async () => {
+  const proxyUrl = customProxy || httpProxy;
+  if (!proxyUrl) {
+    line('result=NO_PROXY_CONFIGURED');
+    process.exit(0);
+  }
+  const proxy = parseProxy(proxyUrl);
+
+  // 1. plain HTTP forward request to a private (loopback) target.
+  const loopback = await rawRequest(
+    proxy,
+    'GET http://127.0.0.1:9999/segment.ts HTTP/1.1\\r\\n' +
+      'Host: 127.0.0.1:9999\\r\\nConnection: close\\r\\n\\r\\n',
+  );
+  line(
+    'http-loopback status=' + loopback.status +
+      ' blocked=' + (/x-streamforge-ssrf-blocked: *1/i.test(loopback.raw) ? '1' : '0'),
+  );
+
+  // 2. plain HTTP forward request to the cloud metadata service.
+  const metadata = await rawRequest(
+    proxy,
+    'GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\\r\\n' +
+      'Host: 169.254.169.254\\r\\nConnection: close\\r\\n\\r\\n',
+  );
+  line(
+    'http-metadata status=' + metadata.status +
+      ' blocked=' + (/x-streamforge-ssrf-blocked: *1/i.test(metadata.raw) ? '1' : '0'),
+  );
+
+  // 3. CONNECT tunnel to the metadata service (what the TLS path would do).
+  const tunnel = await rawRequest(
+    proxy,
+    'CONNECT 169.254.169.254:443 HTTP/1.1\\r\\nHost: 169.254.169.254:443\\r\\n\\r\\n',
+  );
+  line(
+    'connect-metadata status=' + tunnel.status +
+      ' blocked=' + (/x-streamforge-ssrf-blocked: *1/i.test(tunnel.raw) ? '1' : '0'),
+  );
+
+  // 4. CONNECT tunnel to a loopback port.
+  const connectLoopback = await rawRequest(
+    proxy,
+    'CONNECT 127.0.0.1:9999 HTTP/1.1\\r\\nHost: 127.0.0.1:9999\\r\\n\\r\\n',
+  );
+  line(
+    'connect-loopback status=' + connectLoopback.status +
+      ' blocked=' + (/x-streamforge-ssrf-blocked: *1/i.test(connectLoopback.raw) ? '1' : '0'),
+  );
+
+  try {
+    fs.mkdirSync(saveDir, { recursive: true });
+    fs.writeFileSync(path.join(saveDir, saveName + '.mp4'), Buffer.alloc(1024, 5));
+    line('result=DONE');
+    process.exit(0);
+  } catch (error) {
+    console.error('ERROR: ssrf probe recorder failed: ' + error.message);
+    process.exit(1);
+  }
+})();
+`;
+
 /** A recorder stand-in that hangs, so the stop path can be exercised. */
 const HANGING_RECORDER_SCRIPT = `#!/usr/bin/env node
 const args = process.argv.slice(2);
@@ -86,6 +207,11 @@ function writeExecutable(file: string, content: string): void {
 export interface HarnessOptions {
   /** Use the hanging recorder to test cancellation. */
   readonly hangingRecorder?: boolean;
+  /**
+   * Use the SSRF-probe recorder: it reads `--custom-proxy`/`HTTP_PROXY` and tries
+   * to reach private + metadata targets through the egress filter.
+   */
+  readonly ssrfProbeRecorder?: boolean;
   /** Override env values forwarded to `loadEnv`. */
   readonly env?: Record<string, string | undefined>;
   readonly globalConcurrency?: number;
@@ -93,6 +219,13 @@ export interface HarnessOptions {
   readonly reuseRoot?: string;
   /** Do not delete the root directory on `close()` (restart simulation). */
   readonly keepRootOnClose?: boolean;
+  /**
+   * Start the recording-egress SSRF proxy (default `true`).
+   *
+   * The filter is on in every harness by default so tests exercise the production
+   * wiring; set it to `false` only to inspect an un-proxied argv array.
+   */
+  readonly ssrfProxy?: boolean;
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<TestHarness> {
@@ -109,7 +242,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<TestH
   const recorderBin = path.join(binDir, 'fake-recorder');
   writeExecutable(
     recorderBin,
-    options.hangingRecorder === true ? HANGING_RECORDER_SCRIPT : FAKE_RECORDER_SCRIPT,
+    options.ssrfProbeRecorder === true
+      ? SSRF_PROBE_RECORDER_SCRIPT
+      : options.hangingRecorder === true
+        ? HANGING_RECORDER_SCRIPT
+        : FAKE_RECORDER_SCRIPT,
   );
 
   // A fake ffmpeg that only answers `-version`.
@@ -149,6 +286,7 @@ process.exit(0);
     env,
     log: () => {},
     globalConcurrency: options.globalConcurrency ?? 2,
+    ssrfProxy: options.ssrfProxy,
   });
 
   const app = await buildApp(owned.ctx);
@@ -168,6 +306,9 @@ process.exit(0);
         await app.close();
       } finally {
         disposeContext(owned);
+        // `app.close()` already stopped the proxy via the `onClose` hook; this is
+        // the idempotent second pass for harnesses whose app was never built.
+        await owned.closeSsrfProxy().catch(() => undefined);
         if (options.keepRootOnClose !== true) {
           fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
         }

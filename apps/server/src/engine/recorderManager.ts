@@ -14,6 +14,8 @@ import { nowIso } from '../lib/time.js';
 import { buildRecorderArgs, formatCommandForLog } from './argsBuilder.js';
 import { killProcessTree, spawnOptionsFor } from './processKiller.js';
 import { LogRingBuffer } from './ringBuffer.js';
+import { assertEgressAllowed } from '../security/egressGuard.js';
+import { SsrfError } from '../security/ssrf.js';
 import type { SettingsService } from '../services/settings.js';
 import type { StorageService } from '../services/storage.js';
 import { mimeTypeFor } from '../services/storage.js';
@@ -66,6 +68,17 @@ export interface RecorderManagerDeps {
   readonly globalConcurrency: number;
   /** Grace period between SIGTERM and SIGKILL, ms. */
   readonly killGracePeriodMs?: number;
+  /**
+   * Loopback URL of the SSRF egress filter every child process must use, e.g.
+   * `http://127.0.0.1:54321`.
+   *
+   * When present it is passed as `--custom-proxy` *and* exported as
+   * `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (upper- and lowercase) with
+   * `NO_PROXY`/`no_proxy` emptied, so `N_m3u8DL-RE` **and** the `ffmpeg` it spawns
+   * cannot reach any host the filter would refuse — including redirect targets and
+   * individual segments the server never sees.
+   */
+  readonly egressProxyUrl?: string | null;
   readonly log?: (message: string) => void;
 }
 
@@ -387,6 +400,26 @@ export class RecorderManager {
 
     const options = this.parseOptions(row.optionsJson);
 
+    // Re-validate immediately before spawn (layer 1, second pass): the task may
+    // have been queued while the admin setting was different, or written by an
+    // older build/reconciler. `iptvAllowPrivateProxy` is the single switch for
+    // "private/LAN recording and proxies are acceptable".
+    try {
+      await assertEgressAllowed(
+        { url: row.url, customProxy: options.customProxy },
+        this.deps.settings.get().iptvAllowPrivateProxy === true,
+      );
+    } catch (error) {
+      const reason = error instanceof SsrfError ? error.reason : (error as Error).message;
+      if (error instanceof SsrfError && error.category !== 'dns') {
+        this.failTask(taskId, 'SSRF_BLOCKED', `Blocked target: ${reason}`);
+        return false;
+      }
+      // A DNS hiccup must not fail the attempt; N_m3u8DL-RE retries on its own and
+      // the egress proxy re-checks (and pins) every host at connect time anyway.
+      this.log(`[recorder] task ${taskId} pre-flight DNS check failed (continuing): ${reason}`);
+    }
+
     let args: string[];
     let expectedFileName: string;
     let saveDir: string;
@@ -401,6 +434,10 @@ export class RecorderManager {
         saveName: options.saveName ?? row.title ?? `recording-${taskId.slice(0, 8)}`,
         options,
         ffmpegBin: this.deps.ffmpegBin,
+        // Layer 2: the child may only ever talk to the SSRF filter, which is why a
+        // user `customProxy` is overridden rather than chained (a chain would let
+        // the child reach arbitrary hosts through the user's proxy unvalidated).
+        forcedProxyUrl: this.deps.egressProxyUrl ?? null,
       });
       // The argv array is fully built here, before spawn, and never mutated after.
       args = built.args;
@@ -513,8 +550,20 @@ export class RecorderManager {
     return true;
   }
 
+  /**
+   * Environment for the recorder child process.
+   *
+   * Security contract:
+   * 1. This is an **allow-list** — the server's own environment (JWT secret, DB
+   *    path, ...) is never inherited.
+   * 2. The proxy variables are *forced* (not merged) whenever the egress filter is
+   *    running, and `NO_PROXY` is emptied. A non-empty `NO_PROXY` would let the
+   *    child reach, say, `localhost` or the metadata IP directly, bypassing every
+   *    check — the exact hole this whole mechanism exists to close.
+   * 3. Both the upper- and lowercase spellings are set: .NET / Go tooling reads
+   *    uppercase, curl and libav* read lowercase.
+   */
   private childEnv(): NodeJS.ProcessEnv {
-    // Never forward secrets to the recorder process.
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: process.env.HOME ?? process.env.USERPROFILE,
@@ -526,7 +575,25 @@ export class RecorderManager {
       SystemRoot: process.env.SystemRoot,
       // ffmpeg location hint for N_m3u8DL-RE.
       PATH_EXTRA: process.env.PATH_EXTRA,
+      // TLS trust store must still come from the image, not from us.
+      SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+      SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+      NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
     };
+
+    const proxy = this.deps.egressProxyUrl ?? null;
+    if (proxy !== null && proxy.length > 0) {
+      env.HTTP_PROXY = proxy;
+      env.HTTPS_PROXY = proxy;
+      env.ALL_PROXY = proxy;
+      env.http_proxy = proxy;
+      env.https_proxy = proxy;
+      env.all_proxy = proxy;
+      // Explicitly empty: any value here would punch a hole through the filter.
+      env.NO_PROXY = '';
+      env.no_proxy = '';
+    }
+
     for (const key of Object.keys(env)) {
       if (env[key] === undefined) delete env[key];
     }

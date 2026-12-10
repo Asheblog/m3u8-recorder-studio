@@ -1,7 +1,12 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { buildRecorderArgs, formatCommandForLog, redactArgs } from '../src/engine/argsBuilder.js';
+import {
+  buildRecorderArgs,
+  formatCommandForLog,
+  isInternalEgressProxy,
+  redactArgs,
+} from '../src/engine/argsBuilder.js';
 
 /**
  * `argsBuilder` is the firewall between a user payload and the recorder CLI.
@@ -167,6 +172,50 @@ describe('buildRecorderArgs', () => {
     expect(args[args.indexOf('--thread-count') + 1]).toBe('32');
     expect(args[args.indexOf('--download-retry-count') + 1]).toBe('0');
   });
+
+  /* -------------------------------------------------------------------- */
+  /* Server-forced egress proxy (SSRF isolation)                          */
+  /* -------------------------------------------------------------------- */
+
+  it('always emits the server-forced proxy when one is supplied', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      forcedProxyUrl: 'http://127.0.0.1:41234',
+    });
+    expect(args.filter((arg) => arg === '--custom-proxy')).toHaveLength(1);
+    expect(args[args.indexOf('--custom-proxy') + 1]).toBe('http://127.0.0.1:41234');
+  });
+
+  it('lets the server-forced proxy win over a user-supplied one (single --custom-proxy)', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { customProxy: 'socks5://127.0.0.1:1080' },
+      forcedProxyUrl: 'http://127.0.0.1:41234',
+    });
+    // Two proxies would be ambiguous, and the child must not be able to pick the
+    // user's one: the filter is the only permitted egress.
+    expect(args.filter((arg) => arg === '--custom-proxy')).toHaveLength(1);
+    expect(args[args.indexOf('--custom-proxy') + 1]).toBe('http://127.0.0.1:41234');
+    expect(args).not.toContain('socks5://127.0.0.1:1080');
+  });
+
+  it.each([
+    ['http://10.0.0.1:3128'],
+    ['socks5://127.0.0.1:1080'],
+    ['https://127.0.0.1:8443'],
+    ['not a url'],
+  ])('refuses to treat %s as the forced proxy', (forcedProxyUrl) => {
+    expect(() => buildRecorderArgs({ ...baseInput, forcedProxyUrl })).toThrow(/egress proxy/);
+  });
+
+  it('treats an empty forced proxy as absent', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { customProxy: 'socks5://127.0.0.1:1080' },
+      forcedProxyUrl: '   ',
+    });
+    expect(args[args.indexOf('--custom-proxy') + 1]).toBe('socks5://127.0.0.1:1080');
+  });
 });
 
 describe('redactArgs', () => {
@@ -192,5 +241,32 @@ describe('redactArgs', () => {
   it('quotes arguments that contain spaces in the log line', () => {
     const line = formatCommandForLog('N_m3u8DL-RE', ['--save-name', 'my show']);
     expect(line).toContain('"my show"');
+  });
+
+  it('leaves the built-in loopback egress proxy readable (it holds no secret)', () => {
+    const line = formatCommandForLog('N_m3u8DL-RE', [
+      'https://example.com/a.m3u8',
+      '--custom-proxy',
+      'http://127.0.0.1:41234',
+    ]);
+    expect(line).toContain('http://127.0.0.1:41234');
+    expect(line).not.toContain('--custom-proxy ***');
+  });
+
+  it('still redacts a loopback proxy that carries credentials', () => {
+    const redacted = redactArgs(['--custom-proxy', 'http://user:pass@127.0.0.1:41234']);
+    expect(redacted).toEqual(['--custom-proxy', '***']);
+  });
+
+  it.each([
+    ['http://127.0.0.1:41234', true],
+    ['http://localhost:41234', true],
+    ['http://[::1]:41234', true],
+    ['https://127.0.0.1:41234', false],
+    ['http://10.0.0.1:41234', false],
+    ['http://user:pass@127.0.0.1:41234', false],
+    ['nonsense', false],
+  ])('isInternalEgressProxy(%s) === %s', (value, expected) => {
+    expect(isInternalEgressProxy(value)).toBe(expected);
   });
 });

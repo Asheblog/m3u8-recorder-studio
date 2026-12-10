@@ -58,6 +58,14 @@ export interface DesktopServerProfile {
   baseUrl: string;
   /** Derived WebSocket endpoint, e.g. `ws://192.168.1.9:3000/ws`. */
   wsUrl: string;
+  /**
+   * The server uses a self-signed / untrusted TLS certificate and the user
+   * explicitly allowed it. `false` (the default) means every `https:` probe and
+   * WebSocket connection must present a certificate that chains to a trusted
+   * root. Never enable this implicitly — it disables MITM protection for that
+   * one profile.
+   */
+  allowInsecureTls: boolean;
   accessToken: string | null;
   refreshToken: string | null;
   isDefault: boolean;
@@ -198,10 +206,17 @@ export interface StreamForgeDesktopBridge {
   /* -- multi-server profiles + token vault ------------------------------- */
   listServers(): Promise<DesktopServerProfile[]>;
   getActiveServer(): Promise<DesktopServerProfile | null>;
-  addServer(input: { name: string; baseUrl: string }): Promise<DesktopServerProfile>;
+  /** `allowInsecureTls` defaults to `false`; only set it for a self-signed server. */
+  addServer(input: {
+    name: string;
+    baseUrl: string;
+    allowInsecureTls?: boolean;
+  }): Promise<DesktopServerProfile>;
   updateServer(
     id: string,
-    patch: Partial<Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault'>>,
+    patch: Partial<
+      Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault' | 'allowInsecureTls'>
+    >,
   ): Promise<DesktopServerProfile>;
   removeServer(id: string): Promise<void>;
   setActiveServer(id: string): Promise<void>;
@@ -210,8 +225,16 @@ export interface StreamForgeDesktopBridge {
     id: string,
     tokens: { accessToken: string | null; refreshToken: string | null },
   ): Promise<void>;
-  /** Stateless probe; also refreshes `lastLatencyMs` when `baseUrl` matches a profile. */
-  probeServer(baseUrl: string): Promise<HealthProbeResult>;
+  /**
+   * Stateless probe; also refreshes `lastLatencyMs` when `baseUrl` matches a profile.
+   *
+   * TLS certificates are verified by default. `options.allowInsecureTls` only
+   * affects a URL that is **not** a saved profile — for a saved server the
+   * persisted `DesktopServerProfile.allowInsecureTls` is authoritative and the
+   * argument is ignored. It exists so the "add server" form can probe a
+   * self-signed NAS before the profile is stored.
+   */
+  probeServer(baseUrl: string, options?: { allowInsecureTls?: boolean }): Promise<HealthProbeResult>;
   /** Validate + normalize user input without saving anything. */
   validateServerUrl(baseUrl: string): Promise<ServerUrlValidation>;
 
@@ -233,7 +256,13 @@ export interface StreamForgeDesktopBridge {
   onDownloadProgress(callback: (event: DownloadProgressEvent) => void): () => void;
 
   /* -- local player (PotPlayer / MPV / VLC) ------------------------------- */
-  /** `spawn(executable, [media], { shell: false })` — no shell interpolation. */
+  /**
+   * `spawn(executable, [media], { shell: false })` — no shell interpolation.
+   *
+   * `playerPath` is only used for `playerKind === 'custom'`. For the named
+   * players it is ignored, so a leftover custom path never overrides an
+   * explicit PotPlayer/mpv/VLC choice.
+   */
   openWithLocalPlayer(input: {
     path: string;
     playerKind?: PlayerKind | null;

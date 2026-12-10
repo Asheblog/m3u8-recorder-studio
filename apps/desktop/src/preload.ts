@@ -76,8 +76,8 @@ const bridge: StreamForgeDesktopBridge = {
   removeServer: (id) => ipcRenderer.invoke(IPC.serversRemove, id) as Promise<void>,
   setActiveServer: (id) => ipcRenderer.invoke(IPC.serversSetActive, id) as Promise<void>,
   saveTokens: (id, tokens) => ipcRenderer.invoke(IPC.vaultSaveTokens, id, tokens) as Promise<void>,
-  probeServer: (baseUrl) =>
-    ipcRenderer.invoke(IPC.serverProbe, baseUrl) as Promise<HealthProbeResult>,
+  probeServer: (baseUrl, options) =>
+    ipcRenderer.invoke(IPC.serverProbe, baseUrl, options) as Promise<HealthProbeResult>,
   validateServerUrl: (baseUrl) =>
     ipcRenderer.invoke(IPC.serverValidateUrl, baseUrl) as Promise<ServerUrlValidation>,
 

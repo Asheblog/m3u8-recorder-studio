@@ -48,6 +48,16 @@ export interface DesktopServerProfile {
   lastCheckedAt: string | null;
   /** `version` reported by `/api/health` on the last probe. */
   serverVersion: string | null;
+  /**
+   * The server uses a self-signed / untrusted TLS certificate and the user
+   * explicitly allowed it. Only ever appropriate for a LAN NAS: enabling it
+   * disables MITM protection for that one profile.
+   *
+   * Only `true` when the user ticked 「允许自签名 HTTPS 证书」 in the add/edit
+   * form; it is never inferred. Optional here purely so a test double does not
+   * have to spell it out — the main process always sends it.
+   */
+  allowInsecureTls?: boolean;
 }
 
 /** Result of a `/api/health` probe issued by the main process. */
@@ -172,10 +182,18 @@ export interface StreamForgeDesktopBridge {
   /* -- multi-server profiles + token vault ------------------------------- */
   listServers(): Promise<DesktopServerProfile[]>;
   getActiveServer(): Promise<DesktopServerProfile | null>;
-  addServer(input: { name: string; baseUrl: string }): Promise<DesktopServerProfile>;
+  addServer(input: {
+    name: string;
+    baseUrl: string;
+    /** Optional: see {@link DesktopServerProfile.allowInsecureTls}. */
+    allowInsecureTls?: boolean;
+  }): Promise<DesktopServerProfile>;
   updateServer(
     id: string,
-    patch: Partial<Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault'>>,
+    patch: Partial<Pick<DesktopServerProfile, 'name' | 'baseUrl' | 'isDefault'>> & {
+      /** Optional: see {@link DesktopServerProfile.allowInsecureTls}. */
+      allowInsecureTls?: boolean;
+    },
   ): Promise<DesktopServerProfile>;
   removeServer(id: string): Promise<void>;
   setActiveServer(id: string): Promise<void>;
@@ -184,8 +202,18 @@ export interface StreamForgeDesktopBridge {
     id: string,
     tokens: { accessToken: string | null; refreshToken: string | null },
   ): Promise<void>;
-  /** Stateless probe; also refreshes `lastLatencyMs` when `baseUrl` matches a profile. */
-  probeServer(baseUrl: string): Promise<HealthProbeResult>;
+  /**
+   * Stateless probe; also refreshes `lastLatencyMs` when `baseUrl` matches a profile.
+   *
+   * Certificates are verified by default. `options.allowInsecureTls` only affects
+   * a URL that is **not** a saved profile — for a stored server the persisted
+   * `allowInsecureTls` is authoritative. It exists so the "add server" form can
+   * probe a self-signed NAS before the profile is saved.
+   */
+  probeServer(
+    baseUrl: string,
+    options?: { allowInsecureTls?: boolean },
+  ): Promise<HealthProbeResult>;
   /** Validate + normalize user input without saving anything. */
   validateServerUrl(baseUrl: string): Promise<ServerUrlValidation>;
 

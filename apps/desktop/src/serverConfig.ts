@@ -242,6 +242,15 @@ export const ServerProfileSchema = z
     name: z.string().trim().min(1).max(64),
     baseUrl: BaseUrlSchema,
     wsUrl: WsUrlSchema,
+    /**
+     * Opt out of TLS certificate verification for this server only.
+     *
+     * Default `false` — an `https:` profile must present a certificate that
+     * chains to a trusted root. Users running a home NAS with a self-signed
+     * certificate flip this on deliberately; the health probe is the only
+     * consumer today.
+     */
+    allowInsecureTls: z.boolean().default(false),
     isDefault: z.boolean().default(false),
     lastLatencyMs: z.number().int().nonnegative().nullable().default(null),
     lastCheckedAt: z.string().datetime({ offset: true }).nullable().default(null),
@@ -391,6 +400,8 @@ export interface CreateServerProfileInput {
   name: string;
   baseUrl: string;
   isDefault?: boolean;
+  /** Default `false` — only set when the user opts into a self-signed server. */
+  allowInsecureTls?: boolean;
 }
 
 /** Build a validated profile record from raw user input. */
@@ -411,6 +422,7 @@ export function createServerProfileRecord(
     baseUrl,
     wsUrl,
     isDefault: input.isDefault ?? false,
+    allowInsecureTls: input.allowInsecureTls ?? false,
     lastLatencyMs: null,
     lastCheckedAt: null,
     serverVersion: null,

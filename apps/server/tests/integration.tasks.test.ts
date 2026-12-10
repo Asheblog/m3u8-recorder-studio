@@ -112,6 +112,198 @@ describe('POST /api/tasks — CLI whitelist', () => {
   });
 });
 
+describe('POST /api/tasks — SSRF gate (layer 1)', () => {
+  // The admin switch `iptvAllowPrivateProxy` is the single knob meaning "private
+  // /LAN targets are acceptable"; it is off by default, so these must all fail.
+  it.each([
+    ['loopback', 'http://127.0.0.1:8080/live/index.m3u8'],
+    ['localhost by name', 'http://localhost:9000/live/index.m3u8'],
+    ['IPv6 loopback', 'http://[::1]:8080/live/index.m3u8'],
+    ['cloud metadata', 'http://169.254.169.254/latest/meta-data'],
+    ['private 10/8', 'http://10.0.0.1/live/index.m3u8'],
+    ['private 192.168/16', 'http://192.168.1.10/live/index.m3u8'],
+    ['Docker service name', 'http://redis:6379/'],
+  ])('refuses a %s recording URL with SSRF_BLOCKED', async (_label, url) => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url },
+    });
+    expect(response.statusCode).toBe(400);
+    const body = response.json<{ error: { code: string; message: string } }>();
+    expect(body.error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('refuses the metadata service and never persists a row', async () => {
+    const before = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+    });
+    const beforeCount = before.json<unknown[]>().length;
+
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'http://169.254.169.254/latest/meta-data' },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+
+    const after = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+    });
+    expect(after.json<unknown[]>().length).toBe(beforeCount);
+  });
+
+  it('refuses a batch containing one private URL (all-or-nothing)', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks/batch',
+      headers: auth(aliceToken),
+      payload: {
+        tasks: [
+          { url: 'https://example.com/ok.m3u8' },
+          { url: 'http://10.1.2.3/private.m3u8' },
+        ],
+      },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('refuses a custom proxy for a user whose group may not use one', async () => {
+    // RBAC is checked first: the proxy capability is its own gate (403, not 400).
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: {
+        url: 'https://example.com/live/index.m3u8',
+        options: { customProxy: 'socks5://127.0.0.1:1080' },
+      },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('FORBIDDEN');
+  });
+
+  it('refuses a custom proxy that points at a private address (proxy-capable user)', async () => {
+    // The admin group is allowed to use proxies, so only the SSRF gate can stop it.
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(adminToken),
+      payload: {
+        url: 'https://example.com/live/index.m3u8',
+        // The recorder would send the playlist request into the Docker network.
+        options: { customProxy: 'socks5://127.0.0.1:1080' },
+      },
+    });
+    expect(response.statusCode).toBe(400);
+    const body = response.json<{ error: { code: string; message: string } }>();
+    expect(body.error.code).toBe('SSRF_BLOCKED');
+    expect(body.error.message).toContain('127.0.0.1');
+  });
+
+  it('refuses a custom proxy aimed at the metadata service', async () => {
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(adminToken),
+      payload: {
+        url: 'https://example.com/live/index.m3u8',
+        options: { customProxy: 'http://169.254.169.254:80' },
+      },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('refuses a PATCH that switches the URL to a private address', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(aliceToken),
+      payload: { url: 'https://example.com/patched.m3u8', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
+
+    const patched = await harness.app.inject({
+      method: 'PATCH',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(aliceToken),
+      payload: { url: 'http://169.254.169.254/latest/meta-data' },
+    });
+    expect(patched.statusCode).toBe(400);
+    expect(patched.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+
+    // The stored URL is unchanged.
+    const reloaded = await harness.app.inject({
+      method: 'GET',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(aliceToken),
+    });
+    expect(reloaded.json<{ url: string }>().url).toBe('https://example.com/patched.m3u8');
+  });
+
+  it('refuses a PATCH that adds a private custom proxy', async () => {
+    // Owned by the admin so the request is past BOTH the ownership check and the
+    // group proxy capability check; only the SSRF gate can stop it here.
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(adminToken),
+      payload: { url: 'https://example.com/proxy-patch.m3u8', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
+
+    const patched = await harness.app.inject({
+      method: 'PATCH',
+      url: `/api/tasks/${taskId}`,
+      headers: auth(adminToken),
+      payload: { options: { customProxy: 'http://192.168.0.5:3128' } },
+    });
+    expect(patched.statusCode).toBe(400);
+    expect(patched.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('honours the iptvAllowPrivateProxy escape hatch for a loopback URL', async () => {
+    // An admin deliberately opts in (self-hosted LAN / local IPTV box).
+    const admin = await login(harness.app, 'admin', harness.adminPassword);
+    const enabled = await harness.app.inject({
+      method: 'PUT',
+      url: '/api/admin/settings',
+      headers: auth(admin.accessToken),
+      payload: { iptvAllowPrivateProxy: true },
+    });
+    expect(enabled.statusCode).toBe(200);
+
+    try {
+      const response = await harness.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(aliceToken),
+        payload: { url: 'http://127.0.0.1:18080/lan/index.m3u8', autoStart: false },
+      });
+      expect(response.statusCode).toBe(201);
+    } finally {
+      // Restore the production default so later tests see the real policy.
+      await harness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/settings',
+        headers: auth(admin.accessToken),
+        payload: { iptvAllowPrivateProxy: false },
+      });
+    }
+  });
+});
+
 describe('POST /api/tasks/batch', () => {
   it('creates several tasks at once', async () => {
     const response = await harness.app.inject({
@@ -562,6 +754,150 @@ describe('task cancellation', () => {
       await hanging.close();
     }
   }, 45_000);
+});
+
+describe('recording child-process egress isolation (layer 2)', () => {
+  it('forces the SSRF proxy onto the recorder argv and its environment', async () => {
+    const probe = await createHarness({ ssrfProbeRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(probe.app, 'admin', probe.adminPassword);
+      const created = await probe.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: { url: 'https://example.com/live/probe.m3u8', title: 'probe' },
+      });
+      expect(created.statusCode).toBe(201);
+      const taskId = created.json<{ id: string }>().id;
+
+      await waitFor(async () => {
+        const response = await probe.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return ['completed', 'failed', 'cancelled'].includes(
+          response.json<{ status: string }>().status,
+        );
+      }, 30_000);
+
+      const logs = await probe.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${taskId}/logs`,
+        headers: auth(session.accessToken),
+      });
+      expect(logs.statusCode).toBe(200);
+      const text = logs.json<{ lines: string[] }>().lines.join('\n');
+
+      // --- the proxy is actually wired in --------------------------------
+      const proxyUrl = probe.owned.ctx.ssrfProxy?.url;
+      expect(proxyUrl).toBe(`http://127.0.0.1:${String(probe.owned.ctx.ssrfProxy?.port)}`);
+
+      // `--custom-proxy` (visible in the log line: a loopback filter carries no
+      // credential, so it is deliberately not redacted) ...
+      expect(text).toContain(`SSRF_PROBE custom-proxy=${String(proxyUrl)}`);
+      // ... plus every proxy env var, with NO_PROXY emptied.
+      expect(text).toContain(`SSRF_PROBE http-proxy=${String(proxyUrl)}`);
+      expect(text).toContain(`SSRF_PROBE https-proxy=${String(proxyUrl)}`);
+      expect(text).toContain('SSRF_PROBE no-proxy=""');
+
+      // --- and it blocked every private target the child tried -----------
+      expect(text).toContain('SSRF_PROBE http-loopback status=403 blocked=1');
+      expect(text).toContain('SSRF_PROBE http-metadata status=403 blocked=1');
+      expect(text).toContain('SSRF_PROBE connect-metadata status=403 blocked=1');
+      expect(text).toContain('SSRF_PROBE connect-loopback status=403 blocked=1');
+      expect(text).toContain('SSRF_PROBE result=DONE');
+      expect(probe.owned.ctx.ssrfProxy?.stats().blocked).toBeGreaterThanOrEqual(4);
+    } finally {
+      await probe.close();
+    }
+  }, 60_000);
+
+  it('overrides a user-supplied custom proxy with the internal filter', async () => {
+    const probe = await createHarness({ ssrfProbeRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(probe.app, 'admin', probe.adminPassword);
+      const created = await probe.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: {
+          url: 'https://example.com/live/probe2.m3u8',
+          title: 'probe2',
+          // A public proxy the admin group is allowed to use.
+          options: { customProxy: 'http://8.8.8.8:3128' },
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const taskId = created.json<{ id: string }>().id;
+
+      await waitFor(async () => {
+        const response = await probe.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return ['completed', 'failed', 'cancelled'].includes(
+          response.json<{ status: string }>().status,
+        );
+      }, 30_000);
+
+      const logs = await probe.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${taskId}/logs`,
+        headers: auth(session.accessToken),
+      });
+      const text = logs.json<{ lines: string[] }>().lines.join('\n');
+
+      // The child never learns the user's proxy: the filter is the only route out.
+      expect(text).not.toContain('8.8.8.8');
+      expect(text).toContain(`custom-proxy=http://127.0.0.1:${String(probe.owned.ctx.ssrfProxy?.port)}`);
+    } finally {
+      await probe.close();
+    }
+  }, 60_000);
+
+  it('keeps a user proxy credential out of the log tail', async () => {
+    // The proxy is replaced by the filter, so the credential never reaches the
+    // child — and it must not be echoed in the command log either.
+    const probe = await createHarness({ ssrfProbeRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(probe.app, 'admin', probe.adminPassword);
+      const created = await probe.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: {
+          url: 'https://example.com/live/probe3.m3u8',
+          options: { customProxy: 'http://user:sup3rsecret@8.8.8.8:3128' },
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const taskId = created.json<{ id: string }>().id;
+
+      await waitFor(async () => {
+        const response = await probe.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return ['completed', 'failed', 'cancelled'].includes(
+          response.json<{ status: string }>().status,
+        );
+      }, 30_000);
+
+      const logs = await probe.app.inject({
+        method: 'GET',
+        url: `/api/tasks/${taskId}/logs`,
+        headers: auth(session.accessToken),
+      });
+      const text = logs.json<{ lines: string[] }>().lines.join('\n');
+      expect(text).not.toContain('sup3rsecret');
+      expect(text).not.toContain('user:');
+    } finally {
+      await probe.close();
+    }
+  }, 60_000);
 });
 
 describe('admin global task monitoring', () => {

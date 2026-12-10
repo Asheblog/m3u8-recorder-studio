@@ -351,6 +351,83 @@ describe('IPTV', () => {
     }
   }, 60_000);
 
+  it('refuses to queue an IPTV channel that points at a private target', async () => {
+    // A hostile playlist can plant `http://169.254.169.254/...` as a channel URL;
+    // queueing it must be blocked exactly like a direct task creation.
+    const playlist = [
+      '#EXTM3U',
+      '#EXTINF:-1 group-title="meta",Metadata channel',
+      'http://169.254.169.254/latest/meta-data/',
+    ].join('\n');
+
+    const server = http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'audio/x-mpegurl' });
+      response.end(playlist);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const admin = await login(harness.app, 'admin', harness.adminPassword);
+      await harness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/settings',
+        headers: auth(admin.accessToken),
+        payload: { iptvEnabled: true, iptvAllowPrivateProxy: true },
+      });
+
+      const created = await harness.app.inject({
+        method: 'POST',
+        url: '/api/admin/iptv-sources',
+        headers: auth(admin.accessToken),
+        payload: {
+          name: 'hostile-playlist',
+          type: 'm3u',
+          url: `http://127.0.0.1:${String(port)}/hostile.m3u`,
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const sourceId = created.json<{ id: string }>().id;
+
+      const refresh = await harness.app.inject({
+        method: 'POST',
+        url: `/api/iptv/sources/${sourceId}/refresh`,
+        headers: auth(admin.accessToken),
+      });
+      expect(refresh.statusCode).toBe(200);
+
+      const channels = await harness.app.inject({
+        method: 'GET',
+        url: `/api/iptv/channels?sourceId=${sourceId}`,
+        headers: auth(admin.accessToken),
+      });
+      const list = channels.json<Array<{ id: string; url: string }>>();
+      expect(list).toHaveLength(1);
+      expect(list[0]?.url).toBe('http://169.254.169.254/latest/meta-data/');
+
+      // `allowPrivate` is on (that is how the loopback playlist was fetched), but a
+      // cloud metadata address stays blocked — the escape hatch only covers
+      // loopback/RFC1918, never the metadata service.
+      const record = await harness.app.inject({
+        method: 'POST',
+        url: '/api/iptv/channels/record',
+        headers: auth(admin.accessToken),
+        payload: { channelIds: [list[0]?.id] },
+      });
+      expect(record.statusCode).toBe(400);
+      expect(record.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+    } finally {
+      const admin = await login(harness.app, 'admin', harness.adminPassword);
+      await harness.app.inject({
+        method: 'PUT',
+        url: '/api/admin/settings',
+        headers: auth(admin.accessToken),
+        payload: { iptvAllowPrivateProxy: false },
+      });
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 60_000);
+
   it('honours per-group IPTV access lists', async () => {
     const admin = await login(harness.app, 'admin', harness.adminPassword);
 

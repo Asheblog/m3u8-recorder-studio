@@ -17,7 +17,9 @@ import { tasks, taskGroups } from '../db/schema.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
+import { assertEgressAllowed } from '../security/egressGuard.js';
 import { requireUser } from '../security/rbac.js';
+import { SsrfError } from '../security/ssrf.js';
 import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
 
@@ -126,6 +128,14 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
     assertProxyAllowed(ctx, user.canUseProxy, payload.options);
 
+    // SSRF gate (layer 1): the stream URL *and* any user-supplied proxy are
+    // validated before the row exists, so a blocked target never burns a queue
+    // slot. Layer 2 (the child-process egress proxy) re-checks every request.
+    await assertEgressAllowedAsync(
+      { url: payload.url, customProxy: payload.options?.customProxy },
+      ctx,
+    );
+
     const { task } = ctx.recorder.enqueue({
       userId: user.id,
       url: payload.url,
@@ -175,6 +185,16 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       }
       const merged = mergeOptions(sharedOptions, item.options);
       assertProxyAllowed(ctx, user.canUseProxy, merged);
+      // `mergeOptions` returns a loose record; the schemas above already proved the
+      // value is a `CustomProxy` string, so the cast only restores the static type.
+      const mergedProxy = merged.customProxy;
+      await assertEgressAllowedAsync(
+        {
+          url: item.url,
+          customProxy: typeof mergedProxy === 'string' ? mergedProxy : undefined,
+        },
+        ctx,
+      );
     }
 
     const created = ctx.recorder.enqueueBatch(
@@ -387,6 +407,20 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
           });
     if (mergedOptions) assertProxyAllowed(ctx, user.canUseProxy, mergedOptions);
 
+    // SSRF gate (layer 1) for edits: only a *changed* URL or proxy needs a fresh
+    // check (the stored value was validated when the task was created), but the
+    // effective pair is what gets validated so a patch cannot combine an old,
+    // never-validated value with a new one.
+    if (patch.url !== undefined || patch.options?.customProxy !== undefined) {
+      await assertEgressAllowedAsync(
+        {
+          url: patch.url ?? row.url,
+          customProxy: mergedOptions?.customProxy,
+        },
+        ctx,
+      );
+    }
+
     const updatedAt = nowIso();
     ctx.dbh.db
       .update(tasks)
@@ -557,6 +591,31 @@ function mergeOptions(
   perItem: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   return { ...(shared ?? {}), ...(perItem ?? {}) };
+}
+
+/**
+ * Layer 1 SSRF gate: validate the recording URL and any user-supplied proxy.
+ *
+ * `iptvAllowPrivateProxy` is the single admin switch meaning "private/LAN
+ * recording and proxies are acceptable" (default `false`). It is read per request,
+ * so a change applies to the next task without a restart.
+ *
+ * A policy violation becomes `SSRF_BLOCKED`; a resolver failure is *not* a policy
+ * decision and is allowed through (the egress proxy re-checks at connect time).
+ */
+async function assertEgressAllowedAsync(
+  target: { readonly url: string; readonly customProxy?: string | undefined },
+  ctx: AppContext,
+): Promise<void> {
+  const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy === true;
+  try {
+    await assertEgressAllowed(target, allowPrivate);
+  } catch (error) {
+    if (error instanceof SsrfError) {
+      throw new AppError('SSRF_BLOCKED', error.reason, { target: error.target });
+    }
+    throw error;
+  }
 }
 
 /** Custom proxies are an opt-in group capability. */

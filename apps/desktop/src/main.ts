@@ -124,6 +124,7 @@ function toPublicProfile(server: ServerProfileRecord): DesktopServerProfile {
     name: server.name,
     baseUrl: server.baseUrl,
     wsUrl: server.wsUrl,
+    allowInsecureTls: server.allowInsecureTls,
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     isDefault: server.isDefault,
@@ -131,6 +132,31 @@ function toPublicProfile(server: ServerProfileRecord): DesktopServerProfile {
     lastCheckedAt: server.lastCheckedAt,
     serverVersion: server.serverVersion,
   };
+}
+
+/**
+ * Decide whether a probe may skip TLS certificate verification.
+ *
+ * Precedence:
+ * 1. the stored profile that owns the normalized `baseUrl` — a saved server's
+ *    persisted opt-in is authoritative, so a renderer cannot downgrade the
+ *    transport of a configured server by passing an argument,
+ * 2. for a URL that is not saved yet (the "add server" form, where the
+ *    "allow self-signed certificate" checkbox has not been persisted): an
+ *    explicit `true` from the caller,
+ * 3. `false` — strict verification everywhere else. Anything that is not
+ *    literally `true` keeps the certificate chain checked.
+ */
+function resolveAllowInsecureTls(baseUrl: string, options: unknown): boolean {
+  const profile = config.servers.find((server) => server.baseUrl === baseUrl);
+  if (profile) return profile.allowInsecureTls === true;
+
+  if (options !== null && typeof options === 'object') {
+    const requested = (options as { allowInsecureTls?: unknown }).allowInsecureTls;
+    return requested === true;
+  }
+
+  return false;
 }
 
 function activeServerRecord(): ServerProfileRecord | null {
@@ -336,7 +362,9 @@ function createTray(): Tray {
         click: () => {
           const active = activeServerRecord();
           if (!active) return;
-          void probeServer(active.baseUrl).then((result) => {
+          void probeServer(active.baseUrl, {
+            allowInsecureTls: active.allowInsecureTls,
+          }).then((result) => {
             const text = result.ok
               ? `${active.name}: online, ${result.latencyMs ?? '?'} ms, v${result.version ?? '?'}`
               : `${active.name}: ${result.error ?? 'unreachable'}`;
@@ -399,6 +427,22 @@ function asRecord(value: unknown, field: string): Record<string, unknown> {
     throw new Error(`"${field}" must be an object.`);
   }
   return value as Record<string, unknown>;
+}
+
+/**
+ * Read a tri-state optional boolean from a renderer-supplied patch.
+ *
+ * `undefined` (absent) and `null` (explicitly cleared) both mean "not supplied",
+ * which keeps `Partial<>`/`null` IPC payloads interoperable. Anything other than
+ * a real boolean is rejected instead of being coerced — `"false"` must never
+ * turn certificate verification off.
+ */
+function requireOptionalBoolean(value: unknown, field: string): boolean | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'boolean') {
+    throw new Error(`"${field}" must be a boolean.`);
+  }
+  return value;
 }
 
 function optionalToken(value: unknown, field: string): string | null {
@@ -476,7 +520,13 @@ function registerIpcHandlers(): void {
     }
 
     const created = createServerProfileRecord(
-      { name, baseUrl, isDefault: config.servers.length === 0 },
+      {
+        name,
+        baseUrl,
+        isDefault: config.servers.length === 0,
+        allowInsecureTls:
+          requireOptionalBoolean(record.allowInsecureTls, 'allowInsecureTls') ?? false,
+      },
       { id: randomUUID(), now: nowIso() },
     );
 
@@ -515,6 +565,18 @@ function registerIpcHandlers(): void {
       throw new Error('"isDefault" must be a boolean.');
     }
 
+    const nextAllowInsecureTls = requireOptionalBoolean(
+      rawPatch.allowInsecureTls,
+      'allowInsecureTls',
+    );
+    // Moving a "self-signed" profile to a new host must not silently carry the
+    // opt-out with it: the certificate has to be vetted again for that origin.
+    const baseUrlChanged = nextBaseUrl !== target.baseUrl;
+    const allowInsecureTls =
+      baseUrlChanged && nextAllowInsecureTls === null
+        ? false
+        : (nextAllowInsecureTls ?? target.allowInsecureTls);
+
     const makeDefault = rawPatch.isDefault === true;
 
     const servers = config.servers.map((server) => {
@@ -524,6 +586,7 @@ function registerIpcHandlers(): void {
           name: nextName,
           baseUrl: nextBaseUrl,
           wsUrl: nextWsUrl,
+          allowInsecureTls,
           isDefault: makeDefault ? true : server.isDefault,
           updatedAt: nowIso(),
         };
@@ -581,7 +644,7 @@ function registerIpcHandlers(): void {
 
   /* -- probe / URL validation -------------------------------------------- */
 
-  handle<[unknown], HealthProbeResult>(IPC.serverProbe, async (baseUrl) => {
+  handle<[unknown, unknown], HealthProbeResult>(IPC.serverProbe, async (baseUrl, options) => {
     const raw = requireString(baseUrl, 'baseUrl', 2048);
     const normalized = tryNormalizeServerUrl(raw);
 
@@ -597,7 +660,9 @@ function registerIpcHandlers(): void {
       };
     }
 
-    const result = await probeServer(normalized.baseUrl);
+    const result = await probeServer(normalized.baseUrl, {
+      allowInsecureTls: resolveAllowInsecureTls(normalized.baseUrl, options),
+    });
 
     if (config.servers.some((server) => server.baseUrl === normalized.baseUrl)) {
       persistConfig({
@@ -723,15 +788,21 @@ function registerIpcHandlers(): void {
     const raw = asRecord(input, 'input');
     const mediaPath = requireString(raw.path, 'path', 4096);
 
+    // An explicitly requested kind wins; otherwise fall back to the setting.
     const playerKind: PlayerKind | null =
       typeof raw.playerKind === 'string' && PLAYER_KINDS.has(raw.playerKind)
         ? (raw.playerKind as PlayerKind)
         : config.settings.playerKind;
 
-    const playerPath =
+    // Only a `custom` player may use a `playerPath`. For potplayer/mpv/vlc the
+    // renderer-supplied path is dropped here so a stale "custom" selection can
+    // never leak into a named-player launch.
+    const requestedPath =
       typeof raw.playerPath === 'string' && raw.playerPath.trim().length > 0
         ? raw.playerPath.trim()
-        : config.settings.playerPath;
+        : null;
+    const playerPath =
+      playerKind === 'custom' ? (requestedPath ?? config.settings.playerPath) : null;
 
     await openWithLocalPlayer({ path: mediaPath, playerKind, playerPath });
   });
@@ -792,7 +863,9 @@ function bootstrap(): void {
         await openWithLocalPlayer({
           path: result.savedPath,
           playerKind: config.settings.playerKind,
-          playerPath: config.settings.playerPath,
+          // A leftover path from a previous `custom` selection must not override
+          // a now-explicit PotPlayer/mpv/VLC preference.
+          playerPath: config.settings.playerKind === 'custom' ? config.settings.playerPath : null,
         });
       } catch (error) {
         console.warn(

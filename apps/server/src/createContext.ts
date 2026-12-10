@@ -10,6 +10,7 @@ import { StorageService } from './services/storage.js';
 import { TicketService } from './services/tickets.js';
 import { TokenService } from './security/jwt.js';
 import { buildRbac } from './security/rbac.js';
+import { SsrfProxy } from './security/ssrfProxy.js';
 import { WsHub } from './ws/hub.js';
 import type { AppContext } from './context.js';
 
@@ -38,6 +39,14 @@ export interface CreateContextOptions {
   readonly globalConcurrency?: number;
   /** Use the process-wide DB singleton instead of a dedicated handle. */
   readonly useProcessSingleton?: boolean;
+  /**
+   * Force the recording-egress SSRF proxy on or off.
+   *
+   * Always on in production. Tests may turn it off when they assert on an exact
+   * argv array; when off the child process still gets `HTTP_PROXY` only if a proxy
+   * exists, so nothing silently bypasses a *running* filter.
+   */
+  readonly ssrfProxy?: boolean;
 }
 
 export interface CreatedContext {
@@ -46,6 +55,8 @@ export interface CreatedContext {
   readonly ownsDb: boolean;
   /** Close the DB handle if this context owns it. */
   close(): void;
+  /** Stop the egress proxy (idempotent; also called by `close`). */
+  closeSsrfProxy(): Promise<void>;
 }
 
 export async function createContext(options: CreateContextOptions): Promise<CreatedContext> {
@@ -98,6 +109,33 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     options.globalConcurrency ??
     Math.max(2, Math.min(32, Number(process.env.MAX_CONCURRENT_TASKS ?? 4) || 4));
 
+  // ---- egress filter for the recording child processes --------------------
+  // Started before the recorder so every `spawn` can be proxied from the very
+  // first task. A failure to bind is fatal in production (recordings must never
+  // run without the filter) but degrades to a loud log line in dev/test.
+  let ssrfProxy: SsrfProxy | null = null;
+  if (options.ssrfProxy !== false) {
+    try {
+      ssrfProxy = await SsrfProxy.start({
+        // Re-read on every request so an admin toggle applies without a restart.
+        isPrivateAllowed: () => settings.get().iptvAllowPrivateProxy === true,
+        log,
+      });
+    } catch (error) {
+      const message =
+        `[security] failed to start the recording egress proxy: ${(error as Error).message}. ` +
+        'Recording child processes cannot be network-isolated; API-level SSRF checks still apply.';
+      if (options.env.isProduction) throw new Error(message);
+      log(message);
+      ssrfProxy = null;
+    }
+  }
+  const closeSsrfProxy = async (): Promise<void> => {
+    const proxy = ssrfProxy;
+    ssrfProxy = null;
+    if (proxy) await proxy.close();
+  };
+
   // The hub is created first so the recorder can push frames through it; the hub
   // only ever reads log snapshots lazily (after this function returns), which is
   // why the forward reference below is safe. `late` keeps that ordering explicit
@@ -120,6 +158,9 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     recorderArgs: options.env.recorderArgs,
     ffmpegBin: options.env.ffmpegBin,
     globalConcurrency,
+    // Every recording child (and its ffmpeg grandchild) is forced through this
+    // loopback proxy, which re-validates each host at connect time.
+    egressProxyUrl: ssrfProxy?.url ?? null,
     log,
   });
   late.recorder = recorder;
@@ -139,6 +180,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     audit,
     tickets,
     recorder,
+    ssrfProxy,
     hub,
     log,
     version: APP_VERSION,
@@ -149,7 +191,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     await recorder.reconcileOnBoot();
   }
 
-  return { ctx, ownsDb, close: closeDb };
+  return { ctx, ownsDb, close: closeDb, closeSsrfProxy };
 }
 
 /** Close everything owned by a context (idempotent). */
@@ -159,6 +201,22 @@ export function disposeContext(owned: { close: () => void }): void {
   } catch {
     /* already closed */
   }
+}
+
+/**
+ * Full teardown: stop the egress proxy first (so no in-flight child request can
+ * outlive the server) and then release the DB handle.
+ */
+export async function disposeContextAsync(owned: {
+  close: () => void;
+  closeSsrfProxy?: () => Promise<void>;
+}): Promise<void> {
+  try {
+    await owned.closeSsrfProxy?.();
+  } catch {
+    /* the proxy is best-effort during shutdown */
+  }
+  disposeContext(owned);
 }
 
 /** Convenience: open a throwaway DB handle (integration tests). */

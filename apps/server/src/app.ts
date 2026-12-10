@@ -271,7 +271,11 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
 
   app.addHook('onClose', async () => {
     ctx.hub.closeAll();
+    // Order matters: kill and reap every recording process tree *first*, then close
+    // the egress proxy, so an in-flight child request cannot be torn down in the
+    // middle of an upstream handshake and leave a socket dangling.
     await ctx.recorder.shutdown();
+    await ctx.ssrfProxy?.close();
   });
 
   return app;

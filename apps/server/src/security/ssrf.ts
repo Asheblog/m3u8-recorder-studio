@@ -233,6 +233,23 @@ const CLOUD_METADATA_IPS: Readonly<Record<string, string>> = {
   'fd00:ec2::254': 'AWS metadata over IPv6',
 };
 
+/**
+ * Hostnames that are refused **even with `allowPrivate`**.
+ *
+ * `allowPrivate` exists so a self-hosted deployment can record from a LAN box
+ * (`http://192.168.1.20/live.m3u8`). That is a deliberate, bounded relaxation — it
+ * must never become a route to the cloud control plane, because the metadata
+ * service hands out IAM credentials. `localhost`/`redis`/`kubernetes` stay in the
+ * relaxed set (they *are* the LAN use case); the metadata names do not.
+ */
+const ALWAYS_BLOCKED_HOSTNAMES = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+]);
+
 export interface SsrfOptions {
   /** Allow loopback/private targets. Only ever enable in tests / self-hosted LAN use. */
   readonly allowPrivate?: boolean;
@@ -240,15 +257,40 @@ export interface SsrfOptions {
   readonly allowedPorts?: readonly number[];
 }
 
+/**
+ * Reason a target is refused **regardless of `allowPrivate`**, or `null`.
+ *
+ * Cloud metadata endpoints are the highest-value SSRF target (temporary IAM
+ * credentials), so they are never reachable — not even for an instance that has
+ * opted into private/LAN recording.
+ */
+export function blockedAlwaysReason(addressOrName: string): string | null {
+  const lower = addressOrName.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (lower.length === 0) return null;
+  const metadata = CLOUD_METADATA_IPS[lower];
+  if (metadata) return `cloud metadata endpoint (${metadata})`;
+  if (ALWAYS_BLOCKED_HOSTNAMES.has(lower)) return `cloud metadata hostname "${lower}"`;
+  return null;
+}
+
 export class SsrfError extends Error {
   readonly target: string;
   readonly reason: string;
+  /**
+   * Why the request was refused — callers map this onto a status code:
+   * - `policy`    the target is a forbidden address/name (403 at the egress proxy;
+   *               `SSRF_BLOCKED` over the HTTP API);
+   * - `dns`       resolution failed, which is *not* a policy decision (502);
+   * - `malformed` the target is not a usable http(s) URL (400).
+   */
+  readonly category: 'policy' | 'dns' | 'malformed';
 
-  constructor(target: string, reason: string) {
+  constructor(target: string, reason: string, category: 'policy' | 'dns' | 'malformed' = 'policy') {
     super(`Blocked request to "${target}": ${reason}`);
     this.name = 'SsrfError';
     this.target = target;
     this.reason = reason;
+    this.category = category;
   }
 }
 
@@ -270,16 +312,34 @@ export function blockedIpReason(address: string): string | null {
   return null;
 }
 
-function assertHostnameAllowed(hostname: string, url: URL, options: SsrfOptions): void {
+/**
+ * Name/literal-IP policy check for a bare host (no URL, no DNS).
+ *
+ * Kept separate from {@link assertHostAllowed} because the egress proxy receives a
+ * `host:port` authority rather than a URL, and must reject an internal *name*
+ * before it ever resolves anything.
+ */
+export function assertHostnameAllowed(
+  hostname: string,
+  options: SsrfOptions = {},
+  target = hostname,
+): void {
   const lower = hostname.toLowerCase().replace(/\.$/, '');
-  if (lower.length === 0) throw new SsrfError(url.href, 'URL has no host');
+  if (lower.length === 0) throw new SsrfError(target, 'host is empty');
 
-  // IPv6 literals arrive bracketed from `URL`.
+  // Cloud metadata is refused unconditionally: `allowPrivate` is an opt-in for
+  // LAN recording, never a route to IAM credentials.
+  const always = blockedAlwaysReason(lower);
+  if (always !== null) {
+    throw new SsrfError(target, `${lower} is not allowed (${always})`);
+  }
+
+  // IPv6 literals arrive bracketed from `URL` and from a CONNECT authority.
   const literal = lower.replace(/^\[|\]$/g, '');
   if (net.isIP(literal) !== 0) {
     const reason = blockedIpReason(literal);
     if (reason && options.allowPrivate !== true) {
-      throw new SsrfError(url.href, `${literal} is not allowed (${reason})`);
+      throw new SsrfError(target, `${literal} is not allowed (${reason})`);
     }
     return;
   }
@@ -287,22 +347,22 @@ function assertHostnameAllowed(hostname: string, url: URL, options: SsrfOptions)
   if (options.allowPrivate === true) return;
 
   if (BLOCKED_HOSTNAMES.has(lower)) {
-    throw new SsrfError(url.href, `hostname "${lower}" is not allowed (internal name)`);
+    throw new SsrfError(target, `hostname "${lower}" is not allowed (internal name)`);
   }
   if (BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => lower.endsWith(suffix))) {
-    throw new SsrfError(url.href, `hostname "${lower}" is not allowed (internal suffix)`);
+    throw new SsrfError(target, `hostname "${lower}" is not allowed (internal suffix)`);
   }
   // A single-label name (`redis`, `db`, `traefik`) always resolves inside the
   // Docker/LAN namespace. Public hosts always contain a dot.
   if (!lower.includes('.') && !lower.includes(':')) {
-    throw new SsrfError(url.href, `hostname "${lower}" is not allowed (private DNS name)`);
+    throw new SsrfError(target, `hostname "${lower}" is not allowed (private DNS name)`);
   }
 }
 
 function assertPortAllowed(url: URL, options: SsrfOptions): void {
   const port = url.port === '' ? (url.protocol === 'https:' ? 443 : 80) : Number(url.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
-    throw new SsrfError(url.href, `invalid port "${url.port}"`);
+    throw new SsrfError(url.href, `invalid port "${url.port}"`, 'malformed');
   }
   if (options.allowedPorts && !options.allowedPorts.includes(port)) {
     throw new SsrfError(url.href, `port ${port} is not allowed`);
@@ -314,6 +374,68 @@ export interface ResolvedTarget {
   /** The address the socket will be pinned to. */
   readonly address: string;
   readonly family: 4 | 6;
+}
+
+/** The pinned upstream address chosen for a validated host. */
+export interface PinnedHost {
+  readonly hostname: string;
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+/**
+ * Validate a bare hostname (from a proxy `host:port` authority) and resolve it to
+ * a single pinned address.
+ *
+ * The pinned address is what the caller must connect to: re-resolving after the
+ * check would reopen the DNS-rebinding window this function exists to close.
+ */
+export async function assertHostAllowed(
+  hostname: string,
+  options: SsrfOptions = {},
+): Promise<PinnedHost> {
+  assertHostnameAllowed(hostname, options, hostname);
+
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(bare) !== 0) {
+    return { hostname: bare, address: bare, family: net.isIP(bare) === 6 ? 6 : 4 };
+  }
+
+  let addresses: dns.LookupAddress[];
+  try {
+    addresses = await dns.promises.lookup(bare, { all: true, verbatim: true });
+  } catch (error) {
+    throw new SsrfError(
+      hostname,
+      `DNS lookup failed for "${bare}": ${(error as Error).message}`,
+      'dns',
+    );
+  }
+  if (addresses.length === 0) {
+    throw new SsrfError(hostname, `hostname "${bare}" did not resolve`, 'dns');
+  }
+
+  for (const entry of addresses) {
+    // Cloud metadata is never reachable, even with `allowPrivate` enabled: a
+    // public name that resolves to `169.254.169.254` is the classic bypass.
+    const always = blockedAlwaysReason(entry.address);
+    if (always !== null) {
+      throw new SsrfError(
+        hostname,
+        `hostname "${bare}" resolves to ${entry.address}, which is not allowed (${always})`,
+      );
+    }
+    const reason = blockedIpReason(entry.address);
+    if (reason && options.allowPrivate !== true) {
+      throw new SsrfError(
+        hostname,
+        `hostname "${bare}" resolves to ${entry.address}, which is not allowed (${reason})`,
+      );
+    }
+  }
+
+  const preferred = addresses[0]!;
+  return { hostname: bare, address: preferred.address, family: preferred.family === 6 ? 6 : 4 };
 }
 
 /**
@@ -328,7 +450,7 @@ export async function assertUrlAllowed(
   try {
     url = new URL(rawUrl);
   } catch {
-    throw new SsrfError(String(rawUrl).slice(0, 200), 'not a valid URL');
+    throw new SsrfError(String(rawUrl).slice(0, 200), 'not a valid URL', 'malformed');
   }
 
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -339,44 +461,10 @@ export async function assertUrlAllowed(
   }
 
   assertPortAllowed(url, options);
-  assertHostnameAllowed(url.hostname, url, options);
 
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
-
-  // Literal IP: no DNS step, the address itself was just validated.
-  if (net.isIP(hostname) !== 0) {
-    const family = net.isIP(hostname) === 6 ? 6 : 4;
-    return { url, address: hostname, family };
-  }
-
-  let addresses: dns.LookupAddress[];
-  try {
-    addresses = await dns.promises.lookup(hostname, { all: true, verbatim: true });
-  } catch (error) {
-    throw new SsrfError(url.href, `DNS lookup failed for "${hostname}": ${(error as Error).message}`);
-  }
-  if (addresses.length === 0) {
-    throw new SsrfError(url.href, `hostname "${hostname}" did not resolve`);
-  }
-
-  // Reject when *any* answer is internal: accepting a mixed answer set would let
-  // an attacker race the pinned lookup (DNS rebinding) into the private address.
-  for (const entry of addresses) {
-    const reason = blockedIpReason(entry.address);
-    if (reason && options.allowPrivate !== true) {
-      throw new SsrfError(
-        url.href,
-        `hostname "${hostname}" resolves to ${entry.address}, which is not allowed (${reason})`,
-      );
-    }
-  }
-
-  const preferred = addresses[0]!;
-  return {
-    url,
-    address: preferred.address,
-    family: preferred.family === 6 ? 6 : 4,
-  };
+  const pinned = await assertHostAllowed(hostname, options);
+  return { url, address: pinned.address, family: pinned.family };
 }
 
 /* -------------------------------------------------------------------------- */

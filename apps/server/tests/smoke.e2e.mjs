@@ -42,6 +42,7 @@ const recorderScript = path.join(binDir, 'recorder.mjs');
 fs.writeFileSync(
   recorderScript,
   `import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('N_m3u8DL-RE v0.6.0-beta (smoke)'); process.exit(0); }
@@ -49,6 +50,43 @@ const at = (flag) => { const i = args.indexOf(flag); return i === -1 ? undefined
 const saveDir = at('--save-dir');
 const saveName = at('--save-name') || 'out';
 console.log('INFO: smoke recorder running');
+
+// Prove the egress isolation end to end: the child only knows a loopback proxy and
+// that proxy must refuse a private target on its behalf.
+const proxyUrl = at('--custom-proxy') || process.env.HTTP_PROXY;
+console.log('EGRESS custom-proxy=' + String(at('--custom-proxy')));
+console.log('EGRESS http-proxy=' + String(process.env.HTTP_PROXY));
+console.log('EGRESS https-proxy=' + String(process.env.HTTPS_PROXY));
+console.log('EGRESS no-proxy=' + JSON.stringify(process.env.NO_PROXY));
+
+function probe(proxy, requestText) {
+  return new Promise((resolve) => {
+    let data = '';
+    const socket = net.connect(proxy.port, proxy.host);
+    const finish = () => {
+      socket.destroy();
+      const status = /^HTTP\\/1\\.1 (\\d{3})/.exec(data);
+      resolve(status ? Number(status[1]) : 0);
+    };
+    socket.setTimeout(4000, finish);
+    socket.on('connect', () => socket.write(requestText));
+    socket.on('data', (chunk) => { data += chunk.toString('utf8'); });
+    socket.on('end', finish);
+    socket.on('error', finish);
+  });
+}
+
+const proxy = proxyUrl ? new URL(proxyUrl) : null;
+if (proxy === null) {
+  console.log('EGRESS probe=NO_PROXY_CONFIGURED');
+} else {
+  const target = { host: proxy.hostname, port: Number(proxy.port || 80) };
+  console.log('EGRESS private-http-status=' + String(await probe(target,
+    'GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\\r\\nHost: 169.254.169.254\\r\\nConnection: close\\r\\n\\r\\n')));
+  console.log('EGRESS private-connect-status=' + String(await probe(target,
+    'CONNECT 127.0.0.1:22 HTTP/1.1\\r\\nHost: 127.0.0.1:22\\r\\n\\r\\n')));
+}
+
 setTimeout(() => {
   fs.mkdirSync(saveDir, { recursive: true });
   fs.writeFileSync(path.join(saveDir, saveName + '.mp4'), Buffer.alloc(4096, 3));
@@ -255,6 +293,43 @@ async function main() {
   });
   record('image proxy blocks a metadata IP', ssrf.status === 400 || ssrf.status === 403, `status=${ssrf.status}`);
 
+  // --- SSRF: recording egress (layer 1 at the API, layer 2 in the child) ---
+  for (const [label, target] of [
+    ['metadata service', 'http://169.254.169.254/latest/meta-data'],
+    ['loopback', 'http://127.0.0.1:8080/live/index.m3u8'],
+    ['private 10/8', 'http://10.0.0.1/live/index.m3u8'],
+  ]) {
+    const blocked = await json('POST', '/api/tasks', {
+      token: userToken,
+      body: { url: target },
+    });
+    record(
+      `POST /api/tasks rejects a ${label} URL with SSRF_BLOCKED`,
+      blocked.status === 400 && blocked.body?.error?.code === 'SSRF_BLOCKED',
+      `status=${blocked.status} code=${blocked.body?.error?.code}`,
+    );
+  }
+
+  const privateProxy = await json('POST', '/api/tasks', {
+    token: adminToken2,
+    body: {
+      url: 'https://example.com/a.m3u8',
+      options: { customProxy: 'socks5://127.0.0.1:1080' },
+    },
+  });
+  record(
+    'POST /api/tasks rejects a private customProxy with SSRF_BLOCKED',
+    privateProxy.status === 400 && privateProxy.body?.error?.code === 'SSRF_BLOCKED',
+    `status=${privateProxy.status} code=${privateProxy.body?.error?.code}`,
+  );
+
+  // The recorder child must be confined to the loopback egress proxy.
+  record(
+    'recording egress proxy is started',
+    /\[security\] recording egress proxy: http:\/\/127\.0\.0\.1:\d+/.test(serverLog),
+    serverLog.split('\n').find((line) => line.includes('recording egress proxy')) ?? 'not logged',
+  );
+
   // --- recording + signed download ---------------------------------------
   const task = await json('POST', '/api/tasks', {
     token: userToken,
@@ -278,6 +353,32 @@ async function main() {
 
   const logs = await json('GET', `/api/tasks/${taskId}/logs`, { token: userToken });
   record('task logs retained', logs.status === 200 && Array.isArray(logs.body.lines) && logs.body.lines.length > 0);
+
+  // --- child-process egress isolation (layer 2) --------------------------
+  const taskLog = (logs.body?.lines ?? []).join('\n');
+  const egressProxy = /EGRESS custom-proxy=(http:\/\/127\.0\.0\.1:\d+)/.exec(taskLog)?.[1] ?? '';
+  record(
+    'recorder child is given the loopback egress proxy as --custom-proxy',
+    egressProxy.length > 0,
+    `proxy=${egressProxy || 'absent'}`,
+  );
+  record(
+    'recorder child inherits HTTP_PROXY / HTTPS_PROXY pointing at the same proxy',
+    egressProxy.length > 0 &&
+      taskLog.includes(`EGRESS http-proxy=${egressProxy}`) &&
+      taskLog.includes(`EGRESS https-proxy=${egressProxy}`),
+  );
+  record('recorder child has NO_PROXY emptied', taskLog.includes('EGRESS no-proxy=""'));
+  record(
+    'egress proxy blocks a private HTTP target for the child (403)',
+    taskLog.includes('EGRESS private-http-status=403'),
+    (taskLog.split('\n').find((line) => line.includes('private-http-status')) ?? '').trim(),
+  );
+  record(
+    'egress proxy blocks a CONNECT tunnel to loopback for the child (403)',
+    taskLog.includes('EGRESS private-connect-status=403'),
+    (taskLog.split('\n').find((line) => line.includes('private-connect-status')) ?? '').trim(),
+  );
 
   const files = await json('GET', '/api/files', { token: userToken });
   record('GET /api/files lists the output', files.status === 200 && files.body.length > 0);

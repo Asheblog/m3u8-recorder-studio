@@ -12,6 +12,7 @@ import { BrowserRouter, HashRouter, Navigate, Route, Routes } from 'react-router
 
 import { createQueryClient } from '@/lib/queryClient';
 import { startWsBridge } from '@/lib/wsBridge';
+import { startAutoSync } from '@/lib/autoSync';
 import { connectTerminalStore } from '@/stores/terminalStore';
 import { initTheme, watchSystemTheme } from '@/stores/themeStore';
 import { AppShell } from '@/components/layout/AppShell';
@@ -42,7 +43,12 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     const disconnectTerminal = connectTerminalStore();
     const stopBridge = startWsBridge({ queryClient });
+    // Desktop only: after the socket is live, watch `task_update` frames so a
+    // finished recording is pulled into the local archive when the user enabled
+    // 「录制完成后自动同步到本地」. No-op in a browser.
+    const stopAutoSync = startAutoSync();
     return () => {
+      stopAutoSync();
       stopBridge();
       disconnectTerminal();
     };
