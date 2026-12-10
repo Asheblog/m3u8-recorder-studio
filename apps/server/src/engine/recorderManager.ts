@@ -351,12 +351,17 @@ export class RecorderManager {
           if (userLive >= this.perUserLimit(candidate.userId)) continue;
 
           if (!(await this.hasQuotaFor(candidate.userId))) {
-            this.failTask(
-              candidate.id,
-              'QUOTA_EXCEEDED',
-              `Storage quota of ${formatBytes(this.effectiveQuotaBytes(candidate.userId))} reached; ` +
-                'delete files or ask an administrator to raise the quota.',
-            );
+            if (this.shuttingDown) return;
+            const current = this.dbh.db.select({ status: tasks.status }).from(tasks)
+              .where(eq(tasks.id, candidate.id)).get();
+            if (current?.status === 'queued') {
+              this.failTask(
+                candidate.id,
+                'QUOTA_EXCEEDED',
+                `Storage quota of ${formatBytes(this.effectiveQuotaBytes(candidate.userId))} reached; ` +
+                  'delete files or ask an administrator to raise the quota.',
+              );
+            }
             progressed = true;
             continue;
           }
@@ -394,11 +399,13 @@ export class RecorderManager {
   /* ---------------------------------------------------------------------- */
 
   private async startTask(taskId: string): Promise<boolean> {
+    if (this.shuttingDown) return false;
     const row = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!row || row.status !== 'queued') return false;
     if (this.running.has(taskId)) return false;
 
     const options = this.parseOptions(row.optionsJson);
+    let blockedReason: string | undefined;
 
     // Re-validate immediately before spawn (layer 1, second pass): the task may
     // have been queued while the admin setting was different, or written by an
@@ -410,16 +417,37 @@ export class RecorderManager {
         this.deps.settings.get().iptvAllowPrivateProxy === true,
       );
     } catch (error) {
-      const reason = error instanceof SsrfError ? error.reason : (error as Error).message;
-      if (error instanceof SsrfError && error.category !== 'dns') {
-        this.failTask(taskId, 'SSRF_BLOCKED', `Blocked target: ${reason}`);
-        return false;
-      }
-      // A DNS hiccup must not fail the attempt; N_m3u8DL-RE retries on its own and
-      // the egress proxy re-checks (and pins) every host at connect time anyway.
-      this.log(`[recorder] task ${taskId} pre-flight DNS check failed (continuing): ${reason}`);
+      if (!(error instanceof SsrfError)) throw error;
+      blockedReason = error.reason;
+    }
+    const hasQuota = blockedReason === undefined && await this.hasQuotaFor(row.userId);
+
+    // Apply the preflight result only to the queued task we inspected. It may
+    // have been stopped, deleted or edited while quota and DNS I/O were pending.
+    if (this.shuttingDown) return false;
+    const current = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (
+      current?.status !== 'queued' ||
+      current.url !== row.url ||
+      current.optionsJson !== row.optionsJson ||
+      current.title !== row.title
+    ) {
+      return false;
     }
 
+    if (blockedReason !== undefined) {
+      this.failTask(taskId, 'SSRF_BLOCKED', `Blocked target: ${blockedReason}`);
+      return false;
+    }
+    if (!hasQuota) {
+      this.failTask(
+        taskId,
+        'QUOTA_EXCEEDED',
+        `Storage quota of ${formatBytes(this.effectiveQuotaBytes(row.userId))} reached; ` +
+          'delete files or ask an administrator to raise the quota.',
+      );
+      return false;
+    }
     let args: string[];
     let expectedFileName: string;
     let saveDir: string;
@@ -450,17 +478,6 @@ export class RecorderManager {
     const logs = this.logsFor(taskId);
     logs.clear();
     const startedAt = nowIso();
-
-    // Re-check the quota right before we commit: the pass above may have been
-    // queued behind another user's finish.
-    if (!(await this.hasQuotaFor(row.userId))) {
-      this.failTask(
-        taskId,
-        'QUOTA_EXCEEDED',
-        `Storage quota of ${formatBytes(this.effectiveQuotaBytes(row.userId))} reached.`,
-      );
-      return false;
-    }
 
     this.dbh.db
       .update(tasks)

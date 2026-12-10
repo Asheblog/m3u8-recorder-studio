@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import dns from 'node:dns';
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { auth, createHarness, createUserAndLogin, login, waitFor, type TestHarness } from './helpers/harness.js';
 /**
@@ -24,6 +25,71 @@ afterAll(async () => {
 });
 
 describe('concurrency limits', () => {
+  function pauseLookup(hostname: string) {
+    const resolver: {
+      lookup(host: string, options: dns.LookupAllOptions): Promise<dns.LookupAddress[]>;
+    } = dns.promises;
+    const realLookup = resolver.lookup.bind(resolver);
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const lookup = vi.spyOn(resolver, 'lookup').mockImplementation(async (host, options) => {
+      if (host !== hostname) return realLookup(host, options);
+      entered();
+      await gate;
+      return [{ address: '93.184.215.14', family: 4 }];
+    });
+    return { started, release, restore: () => { release(); lookup.mockRestore(); } };
+  }
+
+  it('does not spawn a queued task cancelled during recording preflight', async () => {
+    const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 2 });
+    const lookup = pauseLookup('slow-recording.example');
+    try {
+      const session = await login(hanging.app, 'admin', hanging.adminPassword);
+      const recorder = hanging.owned.ctx.recorder;
+      const { task } = recorder.enqueue({ userId: session.userId, url: 'https://slow-recording.example/live.m3u8' });
+      await lookup.started;
+      const stop = await hanging.app.inject({
+        method: 'POST', url: '/api/tasks/' + task.id + '/stop', headers: auth(session.accessToken),
+      });
+      expect(stop.json().status).toBe('cancelled');
+      const next = recorder.enqueue({ userId: session.userId, url: 'https://93.184.215.14/next.m3u8' }).task;
+      lookup.release();
+      await waitFor(() => recorder.getRunningSnapshot().some(({ taskId }) => taskId === next.id));
+      expect(recorder.getRunningSnapshot().map(({ taskId }) => taskId)).toEqual([next.id]);
+    } finally {
+      lookup.restore();
+      await hanging.close();
+    }
+  });
+
+  it('rejects an edit if a queued task starts while its new URL is checked', async () => {
+    const hanging = await createHarness({ hangingRecorder: true });
+    const lookup = pauseLookup('slow-edit.example');
+    try {
+      const session = await login(hanging.app, 'admin', hanging.adminPassword);
+      const recorder = hanging.owned.ctx.recorder;
+      const original = 'https://93.184.215.14/live.m3u8';
+      const { task } = recorder.enqueue({ userId: session.userId, url: original, autoStart: false });
+      const url = '/api/tasks/' + task.id;
+      const headers = auth(session.accessToken);
+      const edit = hanging.app.inject({
+        method: 'PATCH', url, headers, payload: { url: 'https://slow-edit.example/live.m3u8' },
+      });
+      await lookup.started;
+      recorder.schedule();
+      await waitFor(() => recorder.getRunningSnapshot().some(({ taskId }) => taskId === task.id));
+      lookup.release();
+      expect((await edit).statusCode).toBe(409);
+      expect((await hanging.app.inject({ method: 'GET', url, headers })).json().url).toBe(original);
+    } finally {
+      lookup.restore();
+      await hanging.close();
+    }
+  });
+
   it('queues tasks beyond the global limit and starts them as slots free up', async () => {
     const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
     try {

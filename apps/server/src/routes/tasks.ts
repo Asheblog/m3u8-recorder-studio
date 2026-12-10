@@ -422,7 +422,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     }
 
     const updatedAt = nowIso();
-    ctx.dbh.db
+    const result = ctx.dbh.db
       .update(tasks)
       .set({
         ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -437,11 +437,21 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
           : {}),
         updatedAt,
       })
-      .where(eq(tasks.id, id))
+      .where(
+        and(
+          eq(tasks.id, id),
+          eq(tasks.status, row.status),
+          eq(tasks.url, row.url),
+          eq(tasks.optionsJson, row.optionsJson),
+        ),
+      )
       .run();
 
     const updated = ctx.dbh.db.select().from(tasks).where(eq(tasks.id, id)).get();
     if (!updated) throw new AppError('NOT_FOUND', 'Task not found');
+    if (result.changes === 0) {
+      throw new AppError('CONFLICT', 'Task changed while the edit was being validated; reload and try again');
+    }
     ctx.hub.pushTaskUpdateById(id);
     return toTaskRecord(updated);
   });
