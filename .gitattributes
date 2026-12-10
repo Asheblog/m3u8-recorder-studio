@@ -1,0 +1,26 @@
+# Normalise line endings: LF in the repository, native on checkout.
+* text=auto eol=lf
+
+# Source code and config must always be LF.
+*.ts  text eol=lf
+*.tsx text eol=lf
+*.js  text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md  text eol=lf
+
+# Binary assets are left untouched.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.ico  binary
+*.webp binary
+*.ttf  binary
+*.woff binary
+*.woff2 binary
+
+# Lockfile: tracked, generated, never merged by hand.
+pnpm-lock.yaml text eol=lf merge=union linguist-generated=true

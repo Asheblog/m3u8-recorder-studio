@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+release/
+out/
+
+# Runtime data
+data/
+downloads/
+temp/
+tmp/
+logs/
+*.log
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Test / tooling caches
+coverage/
+.vitest/
+.eslintcache
+*.tsbuildinfo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# NOTE: TypeScript sources (*.ts / *.tsx) are NEVER ignored.
+# NOTE: pnpm-lock.yaml is NEVER ignored and MUST be committed.

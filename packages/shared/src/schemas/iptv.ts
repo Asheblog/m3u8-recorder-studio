@@ -1,0 +1,174 @@
+import { z } from 'zod';
+import { BytesSchema, DescriptionSchema, IdSchema, IsoDateTimeSchema } from './common.js';
+import { HttpUrlSchema } from './recording.js';
+
+/**
+ * IPTV source / channel / per-group access contracts.
+ */
+
+/* -------------------------------------------------------------------------- */
+/* Enums                                                                       */
+/* -------------------------------------------------------------------------- */
+
+/** `m3u` = plain M3U/M3U8 playlist, `txt` = `name,url` lines, `xtream` = Xtream Codes API. */
+export const IptvSourceTypeSchema = z.enum(['m3u', 'txt', 'xtream']);
+export type IptvSourceType = z.infer<typeof IptvSourceTypeSchema>;
+
+export const IptvSyncStatusSchema = z.enum(['idle', 'syncing', 'success', 'failed']);
+export type IptvSyncStatus = z.infer<typeof IptvSyncStatusSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Source                                                                      */
+/* -------------------------------------------------------------------------- */
+
+export const IptvSourceSchema = z
+  .object({
+    id: IdSchema,
+    /** Owner; `null` for a global/admin-managed source. */
+    userId: IdSchema.nullable().optional(),
+    name: z.string().trim().min(1).max(64),
+    description: DescriptionSchema.nullable().optional(),
+    type: IptvSourceTypeSchema,
+    /** Playlist URL (or Xtream base URL). http/https only. */
+    url: HttpUrlSchema.nullable().optional(),
+    /** Optional proxy for fetching the playlist. */
+    customProxy: z.string().max(512).nullable().optional(),
+    /** Whether http(s)-only or proxies are required; enforced server side. */
+    channelCount: z.number().int().nonnegative().optional(),
+    isEnabled: z.boolean(),
+    syncIntervalMinutes: z.number().int().min(0).max(1440).optional(),
+    syncStatus: IptvSyncStatusSchema.optional(),
+    lastSyncedAt: IsoDateTimeSchema.nullable().optional(),
+    lastSyncError: z.string().max(500).nullable().optional(),
+    createdAt: IsoDateTimeSchema,
+    updatedAt: IsoDateTimeSchema,
+  })
+  .strict();
+export type IptvSource = z.infer<typeof IptvSourceSchema>;
+
+export const CreateIptvSourceSchema = z
+  .object({
+    name: z.string().trim().min(1).max(64),
+    description: DescriptionSchema.nullable().optional(),
+    type: IptvSourceTypeSchema,
+    /** Required for `m3u` / `txt`, optional when the body is uploaded instead. */
+    url: HttpUrlSchema.optional(),
+    /** Used by the `xtream` type only. */
+    username: z.string().trim().max(128).optional(),
+    password: z.string().max(128).optional(),
+    customProxy: z.string().max(512).nullable().optional(),
+    isEnabled: z.boolean().default(true),
+    syncIntervalMinutes: z.number().int().min(0).max(1440).default(0),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.type !== 'xtream' && value.url === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['url'],
+        message: 'url is required for m3u/txt sources',
+      });
+    }
+    if (value.type === 'xtream' && (value.username === undefined || value.password === undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['username'],
+        message: 'username and password are required for xtream sources',
+      });
+    }
+  });
+export type CreateIptvSource = z.infer<typeof CreateIptvSourceSchema>;
+
+export const UpdateIptvSourceSchema = z
+  .object({
+    name: z.string().trim().min(1).max(64).optional(),
+    description: DescriptionSchema.nullable().optional(),
+    url: HttpUrlSchema.optional(),
+    username: z.string().trim().max(128).optional(),
+    password: z.string().max(128).optional(),
+    customProxy: z.string().max(512).nullable().optional(),
+    isEnabled: z.boolean().optional(),
+    syncIntervalMinutes: z.number().int().min(0).max(1440).optional(),
+  })
+  .strict();
+export type UpdateIptvSource = z.infer<typeof UpdateIptvSourceSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Channel                                                                     */
+/* -------------------------------------------------------------------------- */
+
+export const IptvChannelSchema = z
+  .object({
+    id: IdSchema,
+    sourceId: IdSchema,
+    /** Stable identity inside the source (tvg-id / stream id / url hash). */
+    externalId: z.string().trim().min(1).max(256),
+    name: z.string().trim().min(1).max(200),
+    /** Playable stream URL. */
+    url: HttpUrlSchema,
+    logoUrl: HttpUrlSchema.nullable().optional(),
+    /** Source-provided grouping, e.g. `Sports`. */
+    groupTitle: z.string().max(128).nullable().optional(),
+    tvgId: z.string().max(128).nullable().optional(),
+    /** Local admin grouping used for access control. */
+    category: z.string().max(64).nullable().optional(),
+    isEnabled: z.boolean(),
+    sortOrder: z.number().int().nonnegative().optional(),
+    createdAt: IsoDateTimeSchema.optional(),
+    updatedAt: IsoDateTimeSchema.optional(),
+  })
+  .strict();
+export type IptvChannel = z.infer<typeof IptvChannelSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Per-group access control                                                    */
+/* -------------------------------------------------------------------------- */
+
+export const GroupIptvAccessSchema = z
+  .object({
+    groupId: IdSchema,
+    groupName: z.string().max(64).nullable().optional(),
+    /** `true` grants the group access to every source. */
+    allowAllSources: z.boolean(),
+    /** Explicit allow-list of source ids (used when `allowAllSources` is false). */
+    sourceIds: z.array(IdSchema).max(500),
+    /** Per-group override of download speed limit, kbps. */
+    speedLimitKbps: z.number().int().nonnegative().nullable().optional(),
+    createdAt: IsoDateTimeSchema.optional(),
+    updatedAt: IsoDateTimeSchema.optional(),
+  })
+  .strict();
+export type GroupIptvAccess = z.infer<typeof GroupIptvAccessSchema>;
+
+export const UpdateGroupIptvAccessSchema = z
+  .object({
+    allowAllSources: z.boolean(),
+    sourceIds: z.array(IdSchema).max(500),
+    speedLimitKbps: z.number().int().nonnegative().nullable().optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (!value.allowAllSources && value.sourceIds.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sourceIds'],
+        message: 'sourceIds must not be empty when allowAllSources is false',
+      });
+    }
+    if (new Set(value.sourceIds).size !== value.sourceIds.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sourceIds'],
+        message: 'sourceIds must not contain duplicates',
+      });
+    }
+  });
+export type UpdateGroupIptvAccess = z.infer<typeof UpdateGroupIptvAccessSchema>;
+
+/** Convenience: unused import guard for BytesSchema consumers of this module. */
+export const IptvSourceQuotaSchema = z.object({
+  sourceId: IdSchema,
+  channelCount: z.number().int().nonnegative(),
+  maxChannels: BytesSchema.nullable().optional(),
+});
+export type IptvSourceQuota = z.infer<typeof IptvSourceQuotaSchema>;
