@@ -12,11 +12,9 @@
  *     away from `/` while a recording finishes), so it cannot live in a page;
  *   - it must be testable without an Electron bridge, so every side effect is an
  *     injectable dependency ({@link AutoSyncCoordinatorOptions});
- *   - it must be **exactly once** per task/file. WS reconnects, `wsBridge`'s
- *     reconnect invalidation and the 15s task poll can all deliver the same
- *     `completed` frame several times, so a module-level in-memory
- *     `Set<string>` records what has already been attempted. Failures are
- *     recorded too: a broken download must not turn into a retry loop.
+ *   - repeated `completed` frames must not queue duplicate downloads for the
+ *     same recording attempt. The coordinator tracks the attempts it handles
+ *     independently of the REST task cache. Failed downloads are recorded too.
  *
  * Security: nothing here invents a URL. The download always goes through
  * `POST /api/files/:id/ticket` and the resulting absolute, short-lived,
@@ -143,7 +141,7 @@ export class AutoSyncCoordinator {
 
   constructor(private readonly options: AutoSyncCoordinatorOptions) {}
 
-  /** Keys already attempted (`task:<id>` / `file:<id>`). Test/introspection hook. */
+  /** Keys already attempted (`task:<id>:<retryCount>` / `file:<id>:<retryCount>`). */
   getAttemptedKeys(): string[] {
     return Array.from(this.attempted);
   }
@@ -179,27 +177,23 @@ export class AutoSyncCoordinator {
    * two frames delivered in the same tick can never both get past it — the
    * second one is a no-op regardless of how the microtask queue interleaves.
    */
-  async handleTaskUpdate(
-    task: TaskRecord,
-    previous?: TaskRecord | undefined,
-  ): Promise<AutoSyncOutcome> {
+  async handleTaskUpdate(task: TaskRecord): Promise<AutoSyncOutcome> {
     if (!this.options.isDesktop()) return 'ignored-web';
     if (task.status !== 'completed') return 'ignored-not-completed';
-    // `wsBridge` only knows the previous record when the task was cached; a
-    // reconnect therefore yields `undefined`, which is *not* a reason to skip.
-    if (previous !== undefined && previous.status === 'completed') return 'ignored-duplicate';
+    const retryCount = task.retryCount ?? 0;
 
     const settings = await this.ensureSettings();
     if (settings === null) return 'ignored-no-settings';
     if (!settings.autoSyncDownloads) return 'ignored-disabled';
 
-    const taskKey = `task:${task.id}`;
+    // The server reuses both the task ID and the media row when retrying.
+    const taskKey = `task:${task.id}:${retryCount}`;
     if (this.attempted.has(taskKey)) return 'ignored-duplicate';
     // Claim the key *synchronously* (no await between the check and the write)
     // so a second frame in the same tick cannot queue a parallel download.
     this.remember(taskKey);
 
-    const outcome = await this.sync(task, settings);
+    const outcome = await this.sync(task, settings, retryCount);
     if (RETRYABLE_SKIPS.has(outcome)) {
       const skips = (this.skipCounts.get(taskKey) ?? 0) + 1;
       if (skips < MAX_SKIP_ATTEMPTS) {
@@ -248,7 +242,11 @@ export class AutoSyncCoordinator {
     return null;
   }
 
-  private async sync(task: TaskRecord, settings: DesktopSettings): Promise<AutoSyncOutcome> {
+  private async sync(
+    task: TaskRecord,
+    settings: DesktopSettings,
+    retryCount: number,
+  ): Promise<AutoSyncOutcome> {
     const saveDir = await this.resolveSaveDir(settings);
     if (saveDir === null) {
       this.options.notify.warning(
@@ -274,7 +272,7 @@ export class AutoSyncCoordinator {
       return 'skipped-no-file';
     }
 
-    const fileKey = `file:${file.id}`;
+    const fileKey = `file:${file.id}:${retryCount}`;
     if (this.attempted.has(fileKey)) return 'ignored-duplicate';
     this.remember(fileKey);
 
@@ -384,8 +382,8 @@ export function startAutoSync(): () => void {
 
   const coordinator = createAutoSyncCoordinator(defaultAutoSyncOptions());
 
-  const stopTaskUpdates = onTaskUpdate((task, previous) => {
-    void coordinator.handleTaskUpdate(task, previous);
+  const stopTaskUpdates = onTaskUpdate((task) => {
+    void coordinator.handleTaskUpdate(task);
   });
 
   // Flip the switch → the very next completion honours it, no reload.

@@ -22,6 +22,7 @@ import {
   type AutoSyncNotifier,
 } from '@/lib/autoSync';
 import { __resetDesktopBridgeForTests, isDesktop } from '@/lib/desktopBridge';
+import type { onTaskUpdate } from '@/lib/wsBridge';
 
 /* -------------------------------------------------------------------------- */
 /* Fixtures                                                                  */
@@ -214,10 +215,7 @@ describe('AutoSyncCoordinator — completed task', () => {
     }));
     const { coordinator, notify } = harness({ requestTicket, downloadFile });
 
-    const outcome = await coordinator.handleTaskUpdate(
-      makeTask(),
-      makeTask({ status: 'muxing' }),
-    );
+    const outcome = await coordinator.handleTaskUpdate(makeTask());
 
     expect(outcome).toBe('downloaded');
     expect(requestTicket).toHaveBeenCalledTimes(1);
@@ -233,7 +231,18 @@ describe('AutoSyncCoordinator — completed task', () => {
     expect(notify.error).not.toHaveBeenCalled();
   });
 
-  it('is idempotent across replayed frames (reconnect / poll / invalidation)', async () => {
+  it('syncs the first completion frame even if a REST refresh already cached it', async () => {
+    const requestTicket = vi.fn(async () => TICKET);
+    const { coordinator } = harness({ requestTicket });
+    const consumeFrame: Parameters<typeof onTaskUpdate>[0] =
+      coordinator.handleTaskUpdate.bind(coordinator);
+
+    await consumeFrame(makeTask(), makeTask());
+
+    expect(requestTicket.mock.calls).toEqual([['file-1']]);
+  });
+
+  it('is idempotent across replayed completion frames', async () => {
     const requestTicket = vi.fn(async () => TICKET);
     const downloadFile = vi.fn(async () => ({
       id: 'download-1',
@@ -243,19 +252,8 @@ describe('AutoSyncCoordinator — completed task', () => {
     }));
     const { coordinator } = harness({ requestTicket, downloadFile });
 
-    // 1st: real transition (previous known).
-    expect(await coordinator.handleTaskUpdate(makeTask(), makeTask({ status: 'running' }))).toBe(
-      'downloaded',
-    );
-    // 2nd..4th: the same `completed` frame delivered again, including the
-    // `previous === undefined` shape a WS reconnect produces.
-    expect(await coordinator.handleTaskUpdate(makeTask(), makeTask({ status: 'completed' }))).toBe(
-      'ignored-duplicate',
-    );
+    expect(await coordinator.handleTaskUpdate(makeTask())).toBe('downloaded');
     expect(await coordinator.handleTaskUpdate(makeTask())).toBe('ignored-duplicate');
-    expect(await coordinator.handleTaskUpdate(makeTask(), makeTask({ status: 'running' }))).toBe(
-      'ignored-duplicate',
-    );
 
     expect(requestTicket).toHaveBeenCalledTimes(1);
     expect(downloadFile).toHaveBeenCalledTimes(1);
@@ -296,7 +294,7 @@ describe('AutoSyncCoordinator — completed task', () => {
     expect(downloadFile).toHaveBeenCalledTimes(1);
   });
 
-  it('dedupes by file id as well, so a retried task cannot re-download the same artefact', async () => {
+  it('does not download the same file twice within a recording attempt', async () => {
     const requestTicket = vi.fn(async () => TICKET);
     const downloadFile = vi.fn(async () => ({
       id: 'download-1',
@@ -306,16 +304,25 @@ describe('AutoSyncCoordinator — completed task', () => {
     }));
     const { coordinator } = harness({ requestTicket, downloadFile });
 
-    await coordinator.handleTaskUpdate(makeTask(), makeTask({ status: 'running' }));
-    // A retry creates a new task that produced the very same file record.
-    const retried = await coordinator.handleTaskUpdate(
-      makeTask({ id: 'task-2' }),
-      makeTask({ id: 'task-2', status: 'running' }),
-    );
+    await coordinator.handleTaskUpdate(makeTask());
+    // Even if file resolution returns the same artefact for a second task.
+    const duplicateFile = await coordinator.handleTaskUpdate(makeTask({ id: 'task-2' }));
 
-    expect(retried).toBe('ignored-duplicate');
+    expect(duplicateFile).toBe('ignored-duplicate');
     expect(requestTicket).toHaveBeenCalledTimes(1);
     expect(downloadFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('syncs the new recording when a retry reuses the task and file IDs', async () => {
+    const requestTicket = vi.fn(async () => TICKET);
+    const { coordinator } = harness({ requestTicket });
+
+    expect(await coordinator.handleTaskUpdate(makeTask({ retryCount: 0 }))).toBe('downloaded');
+
+    const retry = makeTask({ retryCount: 1 });
+    await expect(coordinator.handleTaskUpdate(retry)).resolves.toBe('downloaded');
+    await expect(coordinator.handleTaskUpdate(retry)).resolves.toBe('ignored-duplicate');
+    expect(requestTicket).toHaveBeenCalledTimes(2);
   });
 });
 
