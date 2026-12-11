@@ -74,6 +74,16 @@ export interface DownloadManagerOptions {
   onCompleted?: (result: DownloadResult) => void | Promise<void>;
   /** Progress throttle in ms (default 200). */
   progressIntervalMs?: number;
+  /**
+   * Whether a given absolute URL belongs to a server the user opted out of TLS
+   * verification for. Default: never.
+   *
+   * The main process resolves this against the stored profiles by **exact
+   * origin** (scheme + host + port, 443 normalised), so a renderer cannot widen
+   * it by editing the request, and opting out for `https://nas.local:8443`
+   * never relaxes `https://nas.local:443` or `https://nas.local:9000`.
+   */
+  resolveAllowInsecureTls?: (url: string) => boolean;
 }
 
 interface ActiveDownload {
@@ -270,7 +280,14 @@ export class DownloadManager {
   ): Promise<http.IncomingMessage> {
     return new Promise<http.IncomingMessage>((resolve, reject) => {
       const parsedUrl = new URL(url);
-      const transport = parsedUrl.protocol === 'https:' ? https : http;
+      const isHttps = parsedUrl.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      // Strict by default; only an exact origin the user marked as self-signed
+      // skips verification. Redirects re-enter `openStream`, so the decision is
+      // made per hop against *that* hop's origin — a redirect to a different
+      // port or host is re-vetted instead of inheriting the opt-out.
+      const rejectUnauthorized =
+        isHttps && this.options.resolveAllowInsecureTls?.(url) === true ? false : true;
 
       const request = transport.request(
         parsedUrl,
@@ -280,6 +297,7 @@ export class DownloadManager {
             accept: 'application/octet-stream,*/*;q=0.8',
             'user-agent': 'StreamForge-Desktop/downloader',
           },
+          ...(isHttps ? { rejectUnauthorized } : {}),
           timeout: 30_000,
         },
         (response) => {

@@ -19,7 +19,16 @@
  *   arbitrary path, executable or IPC channel.
  */
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  shell,
+  Tray,
+} from 'electron';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -38,6 +47,11 @@ import {
 } from './serverConfig.js';
 import { TokenVault } from './vault.js';
 import { probeServer } from './probe.js';
+import {
+  certificateErrorIsAllowed,
+  originAllowsInsecureTls,
+  probeAllowsInsecureTls,
+} from './tlsPolicy.js';
 import { DownloadManager, type DownloadProgressEvent } from './downloader.js';
 import { detectLocalPlayers, openWithLocalPlayer } from './player.js';
 import { assertPathInsideAnyDir } from './paths.js';
@@ -132,31 +146,6 @@ function toPublicProfile(server: ServerProfileRecord): DesktopServerProfile {
     lastCheckedAt: server.lastCheckedAt,
     serverVersion: server.serverVersion,
   };
-}
-
-/**
- * Decide whether a probe may skip TLS certificate verification.
- *
- * Precedence:
- * 1. the stored profile that owns the normalized `baseUrl` — a saved server's
- *    persisted opt-in is authoritative, so a renderer cannot downgrade the
- *    transport of a configured server by passing an argument,
- * 2. for a URL that is not saved yet (the "add server" form, where the
- *    "allow self-signed certificate" checkbox has not been persisted): an
- *    explicit `true` from the caller,
- * 3. `false` — strict verification everywhere else. Anything that is not
- *    literally `true` keeps the certificate chain checked.
- */
-function resolveAllowInsecureTls(baseUrl: string, options: unknown): boolean {
-  const profile = config.servers.find((server) => server.baseUrl === baseUrl);
-  if (profile) return profile.allowInsecureTls === true;
-
-  if (options !== null && typeof options === 'object') {
-    const requested = (options as { allowInsecureTls?: unknown }).allowInsecureTls;
-    return requested === true;
-  }
-
-  return false;
 }
 
 function activeServerRecord(): ServerProfileRecord | null {
@@ -661,7 +650,7 @@ function registerIpcHandlers(): void {
     }
 
     const result = await probeServer(normalized.baseUrl, {
-      allowInsecureTls: resolveAllowInsecureTls(normalized.baseUrl, options),
+      allowInsecureTls: probeAllowsInsecureTls(normalized.baseUrl, config.servers, options),
     });
 
     if (config.servers.some((server) => server.baseUrl === normalized.baseUrl)) {
@@ -852,6 +841,10 @@ function bootstrap(): void {
 
   downloads = new DownloadManager({
     getSettings: () => config.settings,
+    // The download ticket is fetched from the profile's origin, so the opt-out is
+    // resolved per request URL against the stored profiles — including every
+    // redirect hop, which re-enters the downloader's `openStream` separately.
+    resolveAllowInsecureTls: (url) => originAllowsInsecureTls(url, config.servers),
     emitProgress: (event: DownloadProgressEvent) => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(IPC.downloadProgress, event);
@@ -879,10 +872,52 @@ function bootstrap(): void {
 
   registerIpcHandlers();
 
+  installCertificateErrorPolicy();
+
   mainWindow = createMainWindow();
   tray = createTray();
 
   app.on('activate', showMainWindow);
+}
+
+/**
+ * Certificate policy for Chromium's own transports.
+ *
+ * The renderer's `fetch` (apiClient) and the WebSocket handshake never touch the
+ * Node transports above, so they need their own hook. Two Electron APIs could
+ * express the opt-out; only one of them can be port-precise:
+ *
+ * - `session.setCertificateVerifyProc(request, cb)` is handed a
+ *   `CertificateVerifyProcProcRequest`, which exposes `hostname` but **not** the
+ *   port. Its `verificationResult` is also spelled `net::OK` (not `OK`) for a
+ *   valid chain, so a naive `=== 'OK'` test rejects every trusted certificate.
+ *   It is therefore unusable for an exact-origin rule.
+ * - `app.on('certificate-error', …, url, …)` only fires *after* verification
+ *   failed and hands over the full request URL — scheme, host **and** port —
+ *   for both `https://…` fetches and `wss://…` handshakes. That is the origin
+ *   the policy needs.
+ *
+ * Default deny: the event is left to its default (the request fails) unless the
+ * URL's exact origin belongs to an `https:` profile the user marked as
+ * self-signed. Nothing here is a global switch.
+ *
+ * Known limitation (Chromium, not this policy): the network service caches a
+ * certificate decision per host+port for the lifetime of the process, so
+ * *revoking* an opt-in mid-session does not retroactively reject a connection
+ * the user already authorised — it takes effect on the next launch. A fresh
+ * origin with no opt-in is always refused. Verified against Electron 33.
+ */
+function installCertificateErrorPolicy(): void {
+  app.on('certificate-error', (event, _webContents, url, error, _certificate, callback) => {
+    if (!certificateErrorIsAllowed(url, config.servers)) {
+      // Fail closed: leave the default rejection in place.
+      console.warn(`[tls] refused untrusted certificate for ${url} (${error})`);
+      return;
+    }
+    console.warn(`[tls] accepting self-signed certificate for opted-in origin ${url} (${error})`);
+    event.preventDefault();
+    callback(true);
+  });
 }
 
 // Single instance: focus the existing window instead of starting a second tray.
@@ -904,12 +939,15 @@ if (!app.requestSingleInstanceLock()) {
     tray = null;
   });
 
-  app.whenReady().then(bootstrap).catch((error: unknown) => {
-    console.error('[main] failed to start:', error);
-    dialog.showErrorBox(
-      'StreamForge could not start',
-      error instanceof Error ? error.message : String(error),
-    );
-    app.quit();
-  });
+  app
+    .whenReady()
+    .then(bootstrap)
+    .catch((error: unknown) => {
+      console.error('[main] failed to start:', error);
+      dialog.showErrorBox(
+        'StreamForge could not start',
+        error instanceof Error ? error.message : String(error),
+      );
+      app.quit();
+    });
 }

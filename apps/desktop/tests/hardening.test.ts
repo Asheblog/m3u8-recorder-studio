@@ -360,4 +360,24 @@ describe('desktop process-spawn hardening', () => {
     expect(main).toMatch(/minimizeToTray/);
     expect(main).toMatch(/titleBarStyle:\s*'hidden'/);
   });
+
+  it('scopes the desktop TLS opt-out through the origin policy, not a hostname', () => {
+    const main = readFileSync(path.join(srcDir, 'main.ts'), 'utf8');
+    // Comments explain *why* setCertificateVerifyProc is unusable; only real
+    // code matters for the negative assertions below.
+    const code = main.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+    // The certificate hook must be `certificate-error`, which carries the full
+    // request URL (scheme + host + port). `setCertificateVerifyProc` only sees a
+    // hostname, so it cannot express an exact-origin rule — and its
+    // `verificationResult` is spelled `net::OK`, which a naive `=== 'OK'` test
+    // rejects, breaking every trusted certificate.
+    expect(code).toMatch(/app\.on\('certificate-error'/);
+    expect(code).not.toMatch(/setCertificateVerifyProc/);
+
+    // Both the downloader and Chromium resolve through the same origin helper.
+    expect(code).toMatch(/originAllowsInsecureTls\(url, config\.servers\)/);
+    expect(code).toMatch(/certificateErrorIsAllowed\(url, config\.servers\)/);
+    expect(code).not.toMatch(/hostAllowsInsecureTls/);
+  });
 });
