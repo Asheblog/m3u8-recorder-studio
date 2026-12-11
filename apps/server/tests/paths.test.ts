@@ -41,6 +41,42 @@ describe('resolveWithin', () => {
     expect(() => resolveWithin(base, '/etc/passwd')).toThrow(PathEscapeError);
   });
 
+  /**
+   * On POSIX, `\` is a legal filename character, so a Windows-style payload used
+   * to resolve to a harmless-looking file *inside* the sandbox. `resolveWithin`
+   * rewrites backslashes to `/` before `path.resolve`, so these must be caught
+   * on every platform (Windows and Linux/macOS alike).
+   */
+  it.each([
+    ['user-1', '..\\..\\etc\\passwd'],
+    ['a\\..\\..\\..\\windows\\system32'],
+    ['\\\\evil-host\\share\\file'],
+  ])('rejects mixed backslash traversal %#', (...segments) => {
+    expect(() => resolveWithin(base, ...segments)).toThrow(PathEscapeError);
+  });
+
+  it('rejects a NUL byte in a segment outright', () => {
+    expect(() => resolveWithin(base, 'a\u0000b.mp4')).toThrow(PathEscapeError);
+    expect(() => resolveWithin(base, 'a\u0000b.mp4')).toThrow(/NUL/);
+  });
+
+  it('rejects a Windows drive-letter segment outside the base', () => {
+    // On POSIX a drive letter would otherwise become a harmless filename
+    // *inside* the sandbox, so it is refused up front with a dedicated reason;
+    // on Windows `path.resolve` already makes it an absolute path outside the
+    // base and the `isWithin` check rejects it.
+    expect(() => resolveWithin(base, 'Z:\\Windows\\System32')).toThrow(PathEscapeError);
+    if (process.platform !== 'win32') {
+      expect(() => resolveWithin(base, 'Z:\\Windows\\System32')).toThrow(/drive letter/);
+    }
+  });
+
+  it('still accepts Windows-style relative names that stay inside the base', () => {
+    expect(resolveWithin(base, 'user-1\\task-1\\a.mp4')).toBe(
+      path.join(base, 'user-1', 'task-1', 'a.mp4'),
+    );
+  });
+
   it('does not confuse a sibling directory with the base', () => {
     const sibling = `${base}-evil`;
     // `/srv/downloads-evil` starts with `/srv/downloads` as a *string*, so a naive

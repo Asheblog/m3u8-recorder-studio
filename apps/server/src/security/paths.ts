@@ -56,11 +56,38 @@ export function isWithin(baseDir: string, candidate: string): boolean {
 /**
  * Resolve `segments` under `baseDir`, refusing anything that escapes it.
  *
+ * Each segment is normalised before `path.resolve` sees it:
+ *
+ * - NUL bytes are rejected outright (they truncate paths in C-level APIs);
+ * - a Windows drive letter (`Z:\`) is rejected on POSIX, where `path.resolve`
+ *   would otherwise treat `\` as an ordinary filename character and keep the
+ *   "path" safely — but nonsensically — inside the sandbox;
+ * - backslashes are rewritten to `/`. On POSIX, `\` is a valid filename
+ *   character, so `path.resolve(base, '..\\..\\windows\\system32')` yields a file
+ *   *inside* `base` named `..\..\windows\system32` instead of a traversal
+ *   attempt. Normalising makes Windows-style separators (including UNC roots
+ *   such as `\\server\share\file`) behave identically on every platform, so the
+ *   `isWithin` check below sees the real would-be destination.
+ *
+ * On Windows the normalisation is a no-op (`/` is already an accepted
+ * separator) and valid relative segments inside `baseDir` are unaffected on
+ * both platforms.
+ *
  * @throws {PathEscapeError} when the resolved path leaves the sandbox.
  */
 export function resolveWithin(baseDir: string, ...segments: readonly (string | number)[]): string {
   const base = normaliseBase(baseDir);
-  const joined = path.resolve(base, ...segments.map((segment) => String(segment)));
+  const normalised = segments.map((segment) => {
+    const raw = String(segment);
+    if (raw.includes('\0')) {
+      throw new PathEscapeError(base, raw, 'path segment contains NUL');
+    }
+    if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(raw)) {
+      throw new PathEscapeError(base, raw, 'path segment contains Windows drive letter');
+    }
+    return raw.replace(/\\/g, '/');
+  });
+  const joined = path.resolve(base, ...normalised);
 
   if (!isWithin(base, joined)) {
     throw new PathEscapeError(base, joined);
