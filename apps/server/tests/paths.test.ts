@@ -77,6 +77,19 @@ describe('resolveWithin', () => {
     );
   });
 
+  it.skipIf(process.platform === 'win32').each([
+    'C:movie.mp4',
+    '//workspace/media/movie.mp4',
+    '\\\\workspace\\media\\movie.mp4',
+  ])('rejects Windows drive-relative and UNC paths on POSIX: %s', (segment) => {
+    expect(() => resolveWithin('/workspace/media', segment)).toThrow(PathEscapeError);
+  });
+
+  it.runIf(process.platform === 'win32')('accepts a path within a Windows UNC base', () => {
+    const share = '//workspace/media';
+    expect(resolveWithin(share, '//workspace/media/movie.mp4')).toBe(path.join(share, 'movie.mp4'));
+  });
+
   it('does not confuse a sibling directory with the base', () => {
     const sibling = `${base}-evil`;
     // `/srv/downloads-evil` starts with `/srv/downloads` as a *string*, so a naive
@@ -84,13 +97,6 @@ describe('resolveWithin', () => {
     expect(sibling.startsWith(base)).toBe(true);
     expect(() => resolveWithin(base, '../downloads-evil/x')).toThrow(PathEscapeError);
     expect(isWithin(base, sibling)).toBe(false);
-  });
-
-  it('blocks null-byte smuggling', () => {
-    // `path.resolve` keeps the NUL; it must never be treated as inside the base.
-    const result = tryResolveWithin(base, 'a\u0000/../../etc/passwd');
-    expect(result === null || result.startsWith(`${base}${'/'}`) || result.startsWith(base)).toBe(true);
-    expect(result?.includes('/etc/passwd')).not.toBe(true);
   });
 
   it('accepts a name that merely looks dangerous', () => {
@@ -119,6 +125,7 @@ describe('isWithin', () => {
 describe('tryResolveWithin', () => {
   it('returns null instead of throwing', () => {
     expect(tryResolveWithin(base, '../../etc/passwd')).toBeNull();
+    expect(tryResolveWithin(base, 'a\u0000b.mp4')).toBeNull();
     expect(tryResolveWithin(base, 'ok.mp4')).toBe(path.join(base, 'ok.mp4'));
   });
 });

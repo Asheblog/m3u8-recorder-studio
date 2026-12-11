@@ -56,24 +56,11 @@ export function isWithin(baseDir: string, candidate: string): boolean {
 /**
  * Resolve `segments` under `baseDir`, refusing anything that escapes it.
  *
- * Each segment is normalised before `path.resolve` sees it:
+ * Reject NUL bytes and treat both slashes as path separators. On POSIX, reject
+ * Windows drive prefixes and UNC roots rather than interpreting them as local
+ * paths. Windows uses its native drive and UNC rules for the containment check.
  *
- * - NUL bytes are rejected outright (they truncate paths in C-level APIs);
- * - a Windows drive letter (`Z:\`) is rejected on POSIX, where `path.resolve`
- *   would otherwise treat `\` as an ordinary filename character and keep the
- *   "path" safely — but nonsensically — inside the sandbox;
- * - backslashes are rewritten to `/`. On POSIX, `\` is a valid filename
- *   character, so `path.resolve(base, '..\\..\\windows\\system32')` yields a file
- *   *inside* `base` named `..\..\windows\system32` instead of a traversal
- *   attempt. Normalising makes Windows-style separators (including UNC roots
- *   such as `\\server\share\file`) behave identically on every platform, so the
- *   `isWithin` check below sees the real would-be destination.
- *
- * On Windows the normalisation is a no-op (`/` is already an accepted
- * separator) and valid relative segments inside `baseDir` are unaffected on
- * both platforms.
- *
- * @throws {PathEscapeError} when the resolved path leaves the sandbox.
+ * @throws {PathEscapeError} when a segment is invalid or the path leaves the sandbox.
  */
 export function resolveWithin(baseDir: string, ...segments: readonly (string | number)[]): string {
   const base = normaliseBase(baseDir);
@@ -82,10 +69,16 @@ export function resolveWithin(baseDir: string, ...segments: readonly (string | n
     if (raw.includes('\0')) {
       throw new PathEscapeError(base, raw, 'path segment contains NUL');
     }
-    if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(raw)) {
-      throw new PathEscapeError(base, raw, 'path segment contains Windows drive letter');
+    const portable = raw.replace(/\\/g, '/');
+    if (process.platform !== 'win32') {
+      if (/^[A-Za-z]:/.test(portable)) {
+        throw new PathEscapeError(base, raw, 'path segment contains Windows drive letter');
+      }
+      if (portable.startsWith('//')) {
+        throw new PathEscapeError(base, raw, 'path segment contains a Windows UNC root');
+      }
     }
-    return raw.replace(/\\/g, '/');
+    return portable;
   });
   const joined = path.resolve(base, ...normalised);
 

@@ -223,7 +223,7 @@ m3u8-recorder-studio/
 | --- | --- | --- |
 | `ci.yml` | push / PR 到 `main` | `pnpm install --frozen-lockfile` → `typecheck` → `lint` → `test` → `build`，另外跑一次 amd64 镜像构建（验证 SHA256 下载链路） |
 | `docker-publish.yml` | push 到 `main`、`v*` tag | QEMU + Buildx 构建 `linux/amd64,linux/arm64` 多架构清单，推送 `ghcr.io/asheblog/m3u8-recorder-studio`（`latest` / `sha-…` / 语义化版本标签） |
-| `desktop-release.yml` | `v*` tag、手动 | `windows-latest` 上构建 Web + 主进程，产出 NSIS 安装包与 portable 绿色版，上传 Artifact 并创建 Draft Release |
+| `desktop-release.yml` | `v*` tag、手动 | `windows-latest` 上构建 Web + 主进程，产出 NSIS 与 portable 两个 x64 exe；指向 `v*` tag 时校验两种 exe 后发布正式 Release，其余运行仅上传 Artifact |
 
 ---
 
@@ -434,7 +434,7 @@ m3u8-recorder-studio/
 | --- | --- | --- |
 | `ci.yml` | push / PR to `main` | `pnpm install --frozen-lockfile` → `typecheck` → `lint` → `test` → `build`, plus an amd64 image build to prove the SHA256 download path still works |
 | `docker-publish.yml` | push to `main`, `v*` tags | QEMU + Buildx builds a `linux/amd64,linux/arm64` manifest list and pushes `ghcr.io/asheblog/m3u8-recorder-studio` (`latest` / `sha-…` / semver tags) |
-| `desktop-release.yml` | `v*` tags, manual dispatch | Builds the web bundle and the main process on `windows-latest`, produces an NSIS installer and a portable build, uploads artifacts and opens a draft Release |
+| `desktop-release.yml` | `v*` tags, manual dispatch | Builds the web bundle and the main process on `windows-latest`, producing NSIS and portable x64 executables; runs pointing at a `v*` tag verify both and publish a full Release, other runs only upload artifacts |
 
 ---
 

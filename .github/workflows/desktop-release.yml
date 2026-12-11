@@ -85,7 +85,22 @@ jobs:
         run: |
           pnpm exec electron-builder --win nsis portable --x64 --publish never
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path 'release')) { throw 'electron-builder produced no release directory.' }
+
+          # Every published Release needs both x64 executables, so match the
+          # artifactName templates in electron-builder.yml. latest.yml and
+          # *.blockmap stay optional: publish: null does not guarantee them.
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $requiredArtifacts = @(
+            "StreamForge-Setup-$version-x64.exe",
+            "StreamForge-$version-x64-portable.exe"
+          )
+          $missingArtifacts = $requiredArtifacts | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path 'release' $_) -PathType Leaf)
+          }
+          if ($missingArtifacts) {
+            throw "Missing required x64 release artifacts: $($missingArtifacts -join ', ')"
+          }
+          Write-Host "Release artifacts OK: $($requiredArtifacts -join ', ')"
           Get-ChildItem -Recurse release | Select-Object FullName, Length | Format-Table -AutoSize
 
       - name: Upload Windows executables as artifacts
