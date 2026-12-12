@@ -181,26 +181,24 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     } catch {
       return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'Malformed URL' } });
     }
-    // The storage tree is never served statically.
-    if (decoded === '/downloads' || decoded.startsWith('/downloads/')) {
-      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
-    }
-
     const relative = decoded.replace(/^[/\\]+/, '');
     // Resolve inside the static root, refusing any path that escapes it.
     const candidate = tryResolveWithin(staticRoot, relative);
-    if (candidate !== null && fs.existsSync(candidate)) {
+    if (candidate === null) return sendSpaIndex(reply);
+
+    const segments = path.relative(staticRoot, candidate).split(path.sep);
+    const safeRelative = segments.join('/');
+    // Reserve the downloads namespace regardless of filesystem casing. Neither
+    // it nor hidden paths should fall back to the SPA when no file exists.
+    const isDownloads = /^downloads(?:\/|$)/i.test(safeRelative);
+    if (isDownloads || segments.some((segment) => segment.startsWith('.'))) {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+    }
+
+    if (fs.existsSync(candidate)) {
       try {
         const stat = fs.statSync(candidate);
         if (stat.isFile()) {
-          // The storage tree and dotfiles must never be reachable over HTTP, even
-          // if a deployment happens to place them under STATIC_DIR.
-          const safeRelative = path.relative(staticRoot, candidate).split(path.sep).join('/');
-          const isDownloads = safeRelative === 'downloads' || safeRelative.startsWith('downloads/');
-          const isDotfile = safeRelative.split('/').some((segment) => segment.startsWith('.'));
-          if (isDownloads || isDotfile) {
-            return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
-          }
           // Serve via @fastify/static so the correct Content-Type (plus
           // Content-Length / ETag / Last-Modified / HEAD) is sent for .js, .css
           // and other assets. A bare `reply.send(stream)` omits Content-Type,

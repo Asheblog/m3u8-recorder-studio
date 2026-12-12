@@ -65,6 +65,8 @@ describe('static asset serving', () => {
     const res = await harness.app.inject({ method: 'HEAD', url: '/assets/app.js' });
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toMatch(/javascript/i);
+    expect(res.headers['content-length']).toBe(String(Buffer.byteLength(JS_BODY)));
+    expect(res.body).toBe('');
   });
 
   it('falls back to index.html (text/html) for unknown routes', async () => {
@@ -72,7 +74,7 @@ describe('static asset serving', () => {
       const res = await harness.app.inject({ method: 'GET', url });
       expect(res.statusCode).toBe(200);
       expect(res.headers['content-type']).toMatch(/text\/html/i);
-      expect(res.body).toContain('StreamForge');
+      expect(res.body).toBe(INDEX_HTML);
     }
   });
 
@@ -91,16 +93,28 @@ describe('static asset serving', () => {
     }
   });
 
+  it.each(['/downloads', '/downloads/', '/Downloads'])('returns 404 for the reserved route %s', async (url) => {
+    const res = await harness.app.inject({ method: 'GET', url });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ error: { code: 'NOT_FOUND' } });
+  });
+
   it('never serves dotfiles from the static root', async () => {
     const res = await harness.app.inject({ method: 'GET', url: '/.env' });
     expect(res.statusCode).toBe(404);
     expect(res.body).not.toContain('SECRET_SHOULD_NOT_LEAK');
   });
 
+  it('does not return the SPA for a missing dotfile', async () => {
+    const res = await harness.app.inject({ method: 'GET', url: '/.missing' });
+    expect(res.statusCode).toBe(404);
+  });
+
   it('never escapes the static root via traversal', async () => {
     for (const url of ['/../outside.txt', '/..%5Coutside.txt']) {
       const res = await harness.app.inject({ method: 'GET', url });
-      expect(res.body).not.toContain(OUTSIDE_BODY);
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toBe(INDEX_HTML);
     }
   });
 });

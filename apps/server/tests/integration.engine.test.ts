@@ -1,7 +1,5 @@
-import fs from 'node:fs';
 import dns from 'node:dns';
 import http from 'node:http';
-import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -11,7 +9,7 @@ import { auth, createHarness, createUserAndLogin, login, waitFor, type TestHarne
  *
  * These exercise the parts that cannot be unit tested: real concurrency limits
  * backed by DB rows, real `du` over the temp tree, SSRF-filtered playlist refresh
- * against a live loopback server, and the SPA fallback.
+ * against a live loopback server.
  */
 
 let harness: TestHarness;
@@ -526,60 +524,6 @@ describe('IPTV', () => {
     });
     expect(invalid.statusCode).toBe(400);
   });
-});
-
-describe('SPA static hosting', () => {
-  it('serves index.html for a client-side route and keeps /api and /downloads untouched', async () => {
-    const staticDir = fs.mkdtempSync(path.join(process.env.TMP ?? '/tmp', 'm3u8-spa-'));
-    fs.writeFileSync(
-      path.join(staticDir, 'index.html'),
-      '<!doctype html><html><body><div id="root">SPA</div></body></html>',
-    );
-    fs.writeFileSync(path.join(staticDir, 'app.js'), 'console.log("asset");');
-    fs.writeFileSync(path.join(staticDir, 'secret.txt'), 'should-still-be-served');
-
-    const spa = await createHarness({ env: { STATIC_DIR: staticDir } });
-    try {
-      // The SPA entry point.
-      const index = await spa.app.inject({ method: 'GET', url: '/' });
-      expect(index.statusCode).toBe(200);
-      expect(index.body).toContain('id="root"');
-
-      // A real hashed asset.
-      const asset = await spa.app.inject({ method: 'GET', url: '/app.js' });
-      expect(asset.statusCode).toBe(200);
-      expect(asset.body).toContain('console.log');
-
-      // A client-side route falls back to index.html.
-      const route = await spa.app.inject({ method: 'GET', url: '/tasks/123' });
-      expect(route.statusCode).toBe(200);
-      expect(route.body).toContain('id="root"');
-
-      // An unknown API route must stay a JSON 404, never HTML.
-      const api404 = await spa.app.inject({ method: 'GET', url: '/api/does-not-exist' });
-      expect(api404.statusCode).toBe(404);
-      expect(api404.json<{ error: { code: string } }>().error.code).toBe('NOT_FOUND');
-
-      // The downloads tree is never served, even when STATIC_DIR contains it.
-      fs.mkdirSync(path.join(staticDir, 'downloads'), { recursive: true });
-      fs.writeFileSync(path.join(staticDir, 'downloads', 'leak.mp4'), 'nope');
-      for (const url of ['/downloads/leak.mp4', '/downloads/', '/downloads']) {
-        const response = await spa.app.inject({ method: 'GET', url });
-        expect(response.statusCode).toBe(404);
-      }
-
-      // Path traversal through the static handler is contained: `/../../etc/passwd`
-      // is normalised by the HTTP layer to `/etc/passwd`, which simply falls back to
-      // the SPA index (never the real file).
-      const traversal = await spa.app.inject({ method: 'GET', url: '/../../etc/passwd' });
-      expect(traversal.statusCode).toBe(200);
-      expect(traversal.body).not.toContain('root:');
-      expect(traversal.body).toContain('id="root"');
-    } finally {
-      await spa.close();
-      fs.rmSync(staticDir, { recursive: true, force: true });
-    }
-  }, 60_000);
 });
 
 describe('audit log', () => {
