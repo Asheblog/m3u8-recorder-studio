@@ -10,7 +10,7 @@ import websocket from '@fastify/websocket';
 import type { AppContext } from './context.js';
 import { AppError, toErrorBody } from './lib/errors.js';
 import { buildRbac } from './security/rbac.js';
-import { isWithin } from './security/paths.js';
+import { tryResolveWithin } from './security/paths.js';
 import authRoutes from './routes/auth.js';
 import healthRoutes from './routes/health.js';
 import taskRoutes from './routes/tasks.js';
@@ -153,27 +153,25 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
   const staticRoot =
     staticDir !== null && fs.existsSync(staticDir) ? path.resolve(staticDir) : null;
 
-  const sendSpaIndex = (reply: FastifyReply): void => {
+  const sendSpaIndex = (reply: FastifyReply): FastifyReply => {
     const indexFile = staticRoot === null ? null : path.join(staticRoot, 'index.html');
     if (indexFile !== null && fs.existsSync(indexFile)) {
-      void reply.type('text/html; charset=utf-8').send(fs.createReadStream(indexFile));
-      return;
+      // Serve through @fastify/static so Content-Type / Content-Length / ETag are set.
+      return reply.code(200).sendFile('index.html');
     }
-    void reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+    return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
   };
 
   app.setNotFoundHandler((request, reply) => {
     // `/api/*` and `/ws` never fall back to the SPA: an unknown API route must be a
     // JSON 404, not a 200 HTML page.
     if (isApiPath(request.url)) {
-      void reply.code(404).send({
+      return reply.code(404).send({
         error: { code: 'NOT_FOUND', message: `Route ${request.method} ${request.url} not found` },
       });
-      return;
     }
     if (staticRoot === null || (request.method !== 'GET' && request.method !== 'HEAD')) {
-      void reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
-      return;
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
     }
 
     const rawPath = (request.url.split('?')[0] ?? '/').trim();
@@ -181,30 +179,40 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     try {
       decoded = decodeURIComponent(rawPath);
     } catch {
-      void reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'Malformed URL' } });
-      return;
+      return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'Malformed URL' } });
     }
     // The storage tree is never served statically.
     if (decoded === '/downloads' || decoded.startsWith('/downloads/')) {
-      void reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
-      return;
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
     }
 
     const relative = decoded.replace(/^[/\\]+/, '');
-    const candidate = path.resolve(staticRoot, relative);
-    if (isWithin(staticRoot, candidate) && fs.existsSync(candidate)) {
+    // Resolve inside the static root, refusing any path that escapes it.
+    const candidate = tryResolveWithin(staticRoot, relative);
+    if (candidate !== null && fs.existsSync(candidate)) {
       try {
         const stat = fs.statSync(candidate);
         if (stat.isFile()) {
-          void reply.send(fs.createReadStream(candidate));
-          return;
+          // The storage tree and dotfiles must never be reachable over HTTP, even
+          // if a deployment happens to place them under STATIC_DIR.
+          const safeRelative = path.relative(staticRoot, candidate).split(path.sep).join('/');
+          const isDownloads = safeRelative === 'downloads' || safeRelative.startsWith('downloads/');
+          const isDotfile = safeRelative.split('/').some((segment) => segment.startsWith('.'));
+          if (isDownloads || isDotfile) {
+            return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Not found' } });
+          }
+          // Serve via @fastify/static so the correct Content-Type (plus
+          // Content-Length / ETag / Last-Modified / HEAD) is sent for .js, .css
+          // and other assets. A bare `reply.send(stream)` omits Content-Type,
+          // which makes browsers reject ES module scripts.
+          return reply.code(200).sendFile(safeRelative);
         }
       } catch {
         /* fall through to the SPA index */
       }
     }
     // SPA history fallback.
-    sendSpaIndex(reply);
+    return sendSpaIndex(reply);
   });
 
   /* ---------------------------------------------------------------------- */
