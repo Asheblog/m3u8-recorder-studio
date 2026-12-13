@@ -7,13 +7,14 @@
  */
 
 import { useState } from 'react';
-import { AlertTriangle, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, DownloadCloud, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { IptvSource } from '@m3u8-studio/shared';
 
 import {
   useAdminIptvSources,
   useDeleteIptvSource,
   useRefreshIptvSource,
+  useSeedDefaultIptvSources,
   useSystemSettings,
   useUpdateIptvSource,
   useUpdateSystemSettings,
@@ -42,6 +43,7 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
   const updateSource = useUpdateIptvSource();
   const deleteSource = useDeleteIptvSource();
   const refreshSource = useRefreshIptvSource();
+  const seedDefaults = useSeedDefaultIptvSources();
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<IptvSource | null>(null);
@@ -60,6 +62,21 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
   const openCreate = (): void => {
     setEditing(null);
     setDialogOpen(true);
+  };
+
+  /** Idempotently add the five verified built-in subscriptions. */
+  const importDefaults = (): void => {
+    void seedDefaults
+      .mutateAsync()
+      .then((result) => {
+        toast.success(
+          result.added > 0 ? `已导入 ${result.added} 个默认订阅源` : '默认订阅源已全部存在',
+          result.added > 0 ? '同步按钮可立即拉取频道' : undefined,
+        );
+      })
+      .catch((error: unknown) =>
+        toast.error('导入失败', error instanceof Error ? error.message : undefined),
+      );
   };
 
   const sync = (source: IptvSource): void => {
@@ -100,6 +117,15 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
         >
           刷新
         </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={<DownloadCloud size={12} />}
+          loading={seedDefaults.isPending}
+          onClick={importDefaults}
+        >
+          导入默认源
+        </Button>
         <Button size="sm" variant="primary" icon={<Plus size={12} />} onClick={openCreate}>
           新增订阅源
         </Button>
@@ -113,9 +139,20 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
         <Card className="items-center py-10 text-center">
           <p className="text-[12px] font-medium text-[var(--text-primary)]">还没有 IPTV 订阅源</p>
           <p className="mt-1 text-[11px] text-[var(--text-muted)]">添加一个 M3U/TXT/Xtream 源以开始</p>
-          <Button size="sm" variant="primary" className="mt-3" icon={<Plus size={12} />} onClick={openCreate}>
-            新增订阅源
-          </Button>
+          <div className="mt-3 flex items-center gap-1.5">
+            <Button size="sm" variant="primary" icon={<Plus size={12} />} onClick={openCreate}>
+              新增订阅源
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<DownloadCloud size={12} />}
+              loading={seedDefaults.isPending}
+              onClick={importDefaults}
+            >
+              导入默认源
+            </Button>
+          </div>
         </Card>
       ) : (
         <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">

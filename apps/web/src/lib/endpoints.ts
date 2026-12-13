@@ -46,6 +46,14 @@ export const endpoints = {
     detail: (id: string) => `/api/presets/${encodeURIComponent(id)}`,
   },
 
+  /** 定时录制 (scheduled recordings). */
+  schedules: {
+    list: '/api/schedules',
+    create: '/api/schedules',
+    detail: (id: string) => `/api/schedules/${encodeURIComponent(id)}`,
+    runNow: (id: string) => `/api/schedules/${encodeURIComponent(id)}/run-now`,
+  },
+
   iptv: {
     sources: '/api/iptv/sources',
     source: (id: string) => `/api/iptv/sources/${encodeURIComponent(id)}`,
@@ -90,6 +98,8 @@ export const endpoints = {
     settings: '/api/admin/settings',
     iptvSources: '/api/admin/iptv-sources',
     iptvSource: (id: string) => `/api/admin/iptv-sources/${encodeURIComponent(id)}`,
+    /** Idempotent import of the built-in subscriptions shipped with this build. */
+    iptvSeedDefaults: '/api/admin/iptv-sources/seed-defaults',
     /** Global media library across all users (admin). */
     files: '/api/admin/files',
     file: (id: string) => `/api/admin/files/${encodeURIComponent(id)}`,

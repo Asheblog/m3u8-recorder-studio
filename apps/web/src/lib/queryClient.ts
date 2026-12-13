@@ -68,8 +68,13 @@ export const queryKeys = {
     access: ['iptv', 'access'] as const,
   },
   files: {
+    all: ['files'] as const,
     list: (params: Record<string, unknown> = {}) => ['files', 'list', params] as const,
     usage: ['files', 'usage'] as const,
+  },
+  schedules: {
+    all: ['schedules'] as const,
+    list: (params: Record<string, unknown> = {}) => ['schedules', 'list', params] as const,
   },
   admin: {
     users: (params: Record<string, unknown> = {}) => ['admin', 'users', params] as const,

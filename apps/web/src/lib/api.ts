@@ -20,6 +20,7 @@ import type {
   BatchCreateTasks,
   CreateGroup,
   CreateIptvSource,
+  CreateScheduledRecording,
   CreateTask,
   CreateTaskGroup,
   CreateTaskPreset,
@@ -31,6 +32,7 @@ import type {
   LoginRequest,
   MediaFile,
   RegisterRequest,
+  ScheduledRecording,
   StorageQuota,
   StorageUsage,
   SystemSettings,
@@ -39,6 +41,7 @@ import type {
   TaskRecord,
   TaskStatus,
   UpdateGroupIptvAccess,
+  UpdateScheduledRecording,
   UpdateSystemSettings,
   UserGroup,
   UserRole,
@@ -278,8 +281,12 @@ export const tasksApi = {
     return apiClient.patch<TaskRecord>(endpoints.tasks.detail(id), patch);
   },
 
-  remove(id: string): Promise<void> {
-    return apiClient.delete<void>(endpoints.tasks.detail(id));
+  remove(id: string, opts: { deleteFiles?: boolean } = {}): Promise<void> {
+    // `deleteFiles` also wipes the produced media file and the temp segment tree;
+    // without it the finished recording stays in the media library.
+    return apiClient.delete<void>(endpoints.tasks.detail(id), {
+      ...(opts.deleteFiles === true ? { query: { deleteFiles: 'true' } } : {}),
+    });
   },
 
   stop(id: string): Promise<TaskRecord> {
@@ -605,6 +612,54 @@ export const iptvAdminApi = {
   },
   remove(id: string): Promise<void> {
     return apiClient.delete<void>(endpoints.admin.iptvSource(id));
+  },
+  /**
+   * Import the built-in subscriptions shipped with this build.
+   *
+   * Idempotent by URL, so pressing it on an existing deployment only adds the
+   * sources that are genuinely missing.
+   */
+  seedDefaults(): Promise<{ added: number; sources: IptvSource[] }> {
+    return apiClient.post<{ added: number; sources: IptvSource[] }>(
+      endpoints.admin.iptvSeedDefaults,
+      {},
+    );
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* 定时录制 (scheduled recordings)                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface RunScheduleNowResult {
+  schedule: ScheduledRecording;
+  taskId: string | null;
+  task: TaskRecord | null;
+}
+
+export const schedulesApi = {
+  list(params: { all?: boolean } = {}): Promise<ScheduledRecording[]> {
+    return apiClient.get<ScheduledRecording[]>(endpoints.schedules.list, {
+      query: params.all === true ? { all: 'true' } : undefined,
+    });
+  },
+
+  create(body: CreateScheduledRecording): Promise<ScheduledRecording> {
+    return apiClient.post<ScheduledRecording>(endpoints.schedules.create, body);
+  },
+
+  update(id: string, patch: UpdateScheduledRecording): Promise<ScheduledRecording> {
+    return apiClient.patch<ScheduledRecording>(endpoints.schedules.detail(id), patch);
+  },
+
+  remove(id: string): Promise<void> {
+    return apiClient.delete<void>(endpoints.schedules.detail(id));
+  },
+
+  runNow(id: string, durationSeconds?: number): Promise<RunScheduleNowResult> {
+    return apiClient.post<RunScheduleNowResult>(endpoints.schedules.runNow(id), {
+      ...(durationSeconds === undefined ? {} : { durationSeconds }),
+    });
   },
 };
 

@@ -22,6 +22,7 @@ import { TasksPage } from '@/pages/TasksPage';
 import { BatchPage } from '@/pages/BatchPage';
 import { IptvPage } from '@/pages/IptvPage';
 import { FilesPage } from '@/pages/FilesPage';
+import { SchedulesPage } from '@/pages/SchedulesPage';
 import { AdminPage } from '@/pages/AdminPage';
 import { LoginPage } from '@/pages/LoginPage';
 
@@ -106,6 +107,17 @@ export function App(): React.JSX.Element {
               <RequireAuth>
                 <AppShell>
                   <FilesPage />
+                </AppShell>
+              </RequireAuth>
+            }
+          />
+
+          <Route
+            path="/schedules"
+            element={
+              <RequireAuth>
+                <AppShell>
+                  <SchedulesPage />
                 </AppShell>
               </RequireAuth>
             }

@@ -138,6 +138,35 @@ export type {
 } from './schemas/iptv.js';
 
 /* -------------------------------------------------------------------------- */
+/* Scheduled recordings                                                       */
+/* -------------------------------------------------------------------------- */
+
+export {
+  CreateScheduledRecordingSchema,
+  CronExprSchema,
+  RunScheduleNowSchema,
+  ScheduleLastStatusSchema,
+  ScheduleTypeSchema,
+  ScheduledRecordingSchema,
+  TimeOfDaySchema,
+  TimezoneSchema,
+  UpdateScheduledRecordingSchema,
+  WeekdaySchema,
+} from './schemas/schedule.js';
+export type {
+  CreateScheduledRecording,
+  CronExpr,
+  RunScheduleNow,
+  ScheduleLastStatus,
+  ScheduleType,
+  ScheduledRecording,
+  TimeOfDay,
+  Timezone,
+  UpdateScheduledRecording,
+  Weekday,
+} from './schemas/schedule.js';
+
+/* -------------------------------------------------------------------------- */
 /* Files                                                                      */
 /* -------------------------------------------------------------------------- */
 

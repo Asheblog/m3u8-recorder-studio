@@ -26,6 +26,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   shell,
   Tray,
 } from 'electron';
@@ -118,6 +119,10 @@ function loadAppIcon(): Electron.NativeImage {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+/** Folders the user explicitly chose in this session's native save dialog. */
+const approvedSaveDirs = new Set<string>();
+/** Show the "minimised to tray" hint at most once per launch. */
+let trayHintShown = false;
 
 let configPath = '';
 let config: DesktopConfig = createEmptyConfig();
@@ -202,6 +207,10 @@ function allowedPathRoots(): string[] {
   const roots = [defaultDownloadDir(), app.getPath('userData')];
   const configured = config.settings.downloadDir;
   if (configured && path.isAbsolute(configured)) roots.unshift(configured);
+  // A folder the user picked in the native "Save as…" dialog for this session.
+  // Without it, "下载 → 另存为" could never write outside the default archive
+  // folder because `assertPathInsideAnyDir` would reject the target.
+  roots.push(...approvedSaveDirs);
   return roots;
 }
 
@@ -331,6 +340,7 @@ function createMainWindow(): BrowserWindow {
     if (!isQuitting && config.settings.minimizeToTray) {
       event.preventDefault();
       created.hide();
+      showTrayHintOnce();
       return;
     }
     saveGeometry();
@@ -359,6 +369,29 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+/**
+ * Tell the user (once per launch) that closing the window kept the app running.
+ *
+ * Without it a first-time user closes the window, sees it vanish and assumes the
+ * recording stopped — the opposite of the intended 常驻托盘 behaviour.
+ */
+function showTrayHintOnce(): void {
+  if (trayHintShown) return;
+  trayHintShown = true;
+  try {
+    if (!Notification.isSupported()) return;
+    const hint = new Notification({
+      title: APP_NAME,
+      body: '应用已最小化到系统托盘，录制会继续进行。点击托盘图标可随时恢复窗口。',
+      silent: true,
+    });
+    hint.on('click', showMainWindow);
+    hint.show();
+  } catch {
+    /* a missing notification service must never break window closing */
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Tray                                                                       */
 /* -------------------------------------------------------------------------- */
@@ -369,12 +402,12 @@ function createTray(): Tray {
   const created = new Tray(trayImage);
 
 
-  created.setToolTip(`${APP_NAME} — m3u8 recording studio`);
+  created.setToolTip(`${APP_NAME} — m3u8 录制工作室`);
   created.setContextMenu(
     Menu.buildFromTemplate([
-      { label: `Open ${APP_NAME}`, click: showMainWindow },
+      { label: '打开 StreamForge', click: showMainWindow },
       {
-        label: 'Check active server',
+        label: '检查当前服务器',
         click: () => {
           const active = activeServerRecord();
           if (!active) return;
@@ -382,8 +415,8 @@ function createTray(): Tray {
             allowInsecureTls: active.allowInsecureTls,
           }).then((result) => {
             const text = result.ok
-              ? `${active.name}: online, ${result.latencyMs ?? '?'} ms, v${result.version ?? '?'}`
-              : `${active.name}: ${result.error ?? 'unreachable'}`;
+              ? `${active.name}：在线，${result.latencyMs ?? '?'} ms，v${result.version ?? '?'}`
+              : `${active.name}：${result.error ?? '无法连接'}`;
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send(IPC.serverProbe, { serverId: active.id, result });
             }
@@ -393,7 +426,7 @@ function createTray(): Tray {
       },
       { type: 'separator' },
       {
-        label: 'Quit',
+        label: '退出程序',
         click: () => {
           isQuitting = true;
           app.quit();
@@ -509,6 +542,7 @@ function registerIpcHandlers(): void {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (config.settings.minimizeToTray) {
       mainWindow.hide();
+      showTrayHintOnce();
       return;
     }
     isQuitting = true;
@@ -745,6 +779,45 @@ function registerIpcHandlers(): void {
     });
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
+
+  /**
+   * Native "Save as…" for a finished recording.
+   *
+   * The renderer passes only a *suggested* name; the real path comes back from the
+   * OS dialog, and its directory is whitelisted for this session so the follow-up
+   * `download:start` may write there.
+   */
+  handle<[unknown], { saveDir: string; fileName: string } | null>(
+    IPC.dialogSaveFile,
+    async (defaultFileName) => {
+      const suggested =
+        typeof defaultFileName === 'string' && defaultFileName.trim().length > 0
+          ? defaultFileName.trim()
+          : 'recording';
+      // Never trust a path from the renderer: keep the base name only, and strip
+      // the characters Windows forbids in a file name (including control chars).
+      // eslint-disable-next-line no-control-regex -- control chars are exactly what we strip
+      const safeName = path.basename(suggested).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
+
+      const result =
+        mainWindow && !mainWindow.isDestroyed()
+          ? await dialog.showSaveDialog(mainWindow, {
+              title: '保存录制文件',
+              defaultPath: path.join(currentDownloadDir(true), safeName || 'recording'),
+              buttonLabel: '保存',
+            })
+          : await dialog.showSaveDialog({
+              title: '保存录制文件',
+              defaultPath: path.join(currentDownloadDir(true), safeName || 'recording'),
+              buttonLabel: '保存',
+            });
+      if (result.canceled || !result.filePath) return null;
+
+      const saveDir = path.dirname(result.filePath);
+      approvedSaveDirs.add(saveDir);
+      return { saveDir, fileName: path.basename(result.filePath) };
+    },
+  );
 
   handle<[], string | null>(IPC.dialogChoosePlayer, async () => {
     const filters =

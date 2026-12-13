@@ -5,6 +5,7 @@ import { closeDatabase, initDatabase, openDatabase, type DbHandle } from './db/c
 import { RecorderManager } from './engine/recorderManager.js';
 import { AuditService } from './services/audit.js';
 import { bootstrapFirstRun } from './services/bootstrap.js';
+import { ScheduleManager } from './services/scheduler.js';
 import { SettingsService } from './services/settings.js';
 import { StorageService } from './services/storage.js';
 import { TicketService } from './services/tickets.js';
@@ -58,6 +59,8 @@ export interface CreatedContext {
   close(): void;
   /** Stop the egress proxy (idempotent; also called by `close`). */
   closeSsrfProxy(): Promise<void>;
+  /** Stop the background schedule loop (idempotent). */
+  stopScheduler(): void;
 }
 
 export async function createContext(options: CreateContextOptions): Promise<CreatedContext> {
@@ -187,6 +190,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     audit,
     tickets,
     recorder,
+    scheduler: new ScheduleManager({ dbh: handle, recorder, settings, audit, log }),
     ssrfProxy,
     hub,
     log,
@@ -198,7 +202,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     await recorder.reconcileOnBoot();
   }
 
-  return { ctx, ownsDb, close: closeDb, closeSsrfProxy };
+  return { ctx, ownsDb, close: closeDb, closeSsrfProxy, stopScheduler: () => ctx.scheduler.stop() };
 }
 
 /** Close everything owned by a context (idempotent). */
@@ -217,7 +221,13 @@ export function disposeContext(owned: { close: () => void }): void {
 export async function disposeContextAsync(owned: {
   close: () => void;
   closeSsrfProxy?: () => Promise<void>;
+  stopScheduler?: () => void;
 }): Promise<void> {
+  try {
+    owned.stopScheduler?.();
+  } catch {
+    /* best effort during shutdown */
+  }
   try {
     await owned.closeSsrfProxy?.();
   } catch {

@@ -55,6 +55,10 @@ interface RunningTask {
   lastEmittedLineCount: number;
   sizePollTimer: NodeJS.Timeout | null;
   readonly liveMerge: boolean;
+  /** True when the source is a live stream (implies real-time merging). */
+  readonly isLive: boolean;
+  /** Cap for a limited live recording, in seconds; `null` = unlimited. */
+  readonly liveLimitSeconds: number | null;
   readonly closed: Promise<void>;
   closing: boolean;
   stopReason: StopReason | null;
@@ -105,6 +109,19 @@ export type EnqueueOutcome = 'started' | 'queued';
 const LOG_BUFFER_CAPACITY = 1000;
 const SIZE_POLL_INTERVAL_MS = 2000;
 const MAX_TASKS_PER_SCHEDULE_PASS = 8;
+
+/** `1.2MB/s`, `800KBps`, `3MBps` — the recorder writes both spellings. */
+const SPEED_RE = /(\d+(?:\.\d+)?)\s*([KMGT]?i?B)(?:\/s|ps)\b/i;
+/** `12.3MB / 45.6MB` — transferred / total for a finite (VOD) download. */
+const TRANSFER_RE = /(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([KMGT]?i?B)/i;
+/**
+ * Only an explicit remux/merge notice means the task really is muxing. The
+ * earlier, looser test matched the start banner (`ffmpeg` appears in the
+ * command echo) and marked every task as muxing immediately.
+ */
+const MERGE_START_RE = /\b(?:muxing\s+(?:to|into)|muxing\s+with|remuxing|merging\s+(?:to|into)|start(?:ed|ing)?\s+mux)\b/i;
+/** Minimum speed delta worth a websocket frame (~256 KiB/s). */
+const SPEED_EMIT_STEP_BYTES = 256 * 1024;
 
 export class RecorderManager {
   private readonly running = new Map<string, RunningTask>();
@@ -533,6 +550,10 @@ export class RecorderManager {
       lastEmittedLineCount: 0,
       sizePollTimer: null,
       liveMerge: args.includes('--live-real-time-merge'),
+      isLive:
+        args.includes('--live-real-time-merge') ||
+        (options.liveRecordLimit !== undefined && options.liveRealTimeMerge !== false),
+      liveLimitSeconds: parseDurationToSeconds(options.liveRecordLimit),
       closed,
       closing: false,
       stopReason: null,
@@ -639,9 +660,21 @@ export class RecorderManager {
   }
 
   /**
-   * Parse the recorder's progress output. N_m3u8DL-RE prints lines such as
-   * `Vid 1920x1080 | 12.3MB / 45.6MB (27.1%) 1.2MB/s` and
-   * `Muxing...` when it starts remuxing.
+   * Parse the recorder's progress output.
+   *
+   * Three cases have to be told apart, because reporting a live recording as
+   * "100% merging" is exactly what made the old progress bar unreadable:
+   *
+   * - **On-demand (VOD)**: the engine knows the total size, so the reported
+   *   percentage is the real download progress.
+   * - **Limited live**: no total size exists, so progress is derived from the
+   *   elapsed recording time against the configured cap.
+   * - **Unlimited live**: there is no meaningful percentage at all; progress is
+   *   pinned to 0 and the UI shows elapsed time + live size instead.
+   *
+   * `muxing` is only entered on an explicit remux/merge message: the previous
+   * `/mux|remux|ffmpeg/` test matched the recorder's own start banner and flipped
+   * the status to `muxing` within the first second of every recording.
    */
   private trackProgress(taskId: string, lines: readonly string[]): void {
     const entry = this.running.get(taskId);
@@ -659,11 +692,11 @@ export class RecorderManager {
         const value = Number.parseFloat(percent[1]);
         if (Number.isFinite(value)) progress = Math.min(100, Math.max(0, value));
       }
-      const speedMatch = /(\d+(?:\.\d+)?)\s*([KMGT]i?B)\/s/i.exec(line);
+      const speedMatch = SPEED_RE.exec(line);
       if (speedMatch?.[1] && speedMatch[2]) {
         speed = Math.round(Number.parseFloat(speedMatch[1]) * unitMultiplier(speedMatch[2]));
       }
-      const downloadedMatch = /(\d+(?:\.\d+)?)\s*([KMGT]i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([KMGT]i?B)/i.exec(line);
+      const downloadedMatch = TRANSFER_RE.exec(line);
       if (downloadedMatch) {
         downloaded = Math.round(
           Number.parseFloat(downloadedMatch[1] ?? '0') * unitMultiplier(downloadedMatch[2] ?? 'B'),
@@ -672,16 +705,24 @@ export class RecorderManager {
           Number.parseFloat(downloadedMatch[3] ?? '0') * unitMultiplier(downloadedMatch[4] ?? 'B'),
         );
       }
-      if (/mux|remux|ffmpeg/i.test(line) && /start|begin|merg/i.test(line)) {
-        sawMuxing = true;
-      }
+      if (MERGE_START_RE.test(line)) sawMuxing = true;
     }
 
     const patch: Record<string, unknown> = { updatedAt: nowIso() };
-    if (progress !== null) patch.progress = Math.round(progress);
     if (speed !== null) patch.speedBytesPerSecond = speed;
     if (downloaded !== null) patch.downloadedBytes = downloaded;
-    if (total !== null) patch.totalBytes = total;
+    if (total !== null && total > 0) patch.totalBytes = total;
+
+    // A live stream has no total size: never show the engine's fake 100%.
+    const elapsedSeconds = Math.max(0, (Date.now() - entry.startedAt) / 1000);
+    if (entry.isLive) {
+      if (entry.liveLimitSeconds !== null && entry.liveLimitSeconds > 0) {
+        progress = Math.min(100, (elapsedSeconds / entry.liveLimitSeconds) * 100);
+      } else {
+        progress = 0;
+      }
+    }
+    if (progress !== null) patch.progress = Math.round(progress);
 
     let nextStatus: TaskStatus | null = null;
     if (sawMuxing && entry.status === 'running') {
@@ -693,19 +734,35 @@ export class RecorderManager {
 
     if (Object.keys(patch).length > 1 || nextStatus !== null) {
       this.dbh.db.update(tasks).set(patch).where(eq(tasks.id, taskId)).run();
-      // Throttle WS task_update frames: only push when the integer percentage or
-      // the status actually changed (the size stream covers fine-grained updates).
+      // Throttle WS task_update frames: only push when the integer percentage,
+      // the status or the rounded speed actually changed (the size stream covers
+      // fine-grained progress).
       const lastProgress = this.lastEmittedProgress.get(taskId) ?? -1;
+      const lastSpeed = this.lastEmittedSpeed.get(taskId) ?? -1;
       const currentProgress = typeof patch.progress === 'number' ? patch.progress : lastProgress;
-      if (nextStatus !== null || currentProgress !== lastProgress) {
+      const currentSpeed = speed ?? lastSpeed;
+      const speedChanged =
+        speed !== null && Math.abs(currentSpeed - lastSpeed) >= SPEED_EMIT_STEP_BYTES;
+      if (nextStatus !== null || currentProgress !== lastProgress || speedChanged) {
         this.lastEmittedProgress.set(taskId, currentProgress);
+        if (speed !== null) this.lastEmittedSpeed.set(taskId, speed);
         this.emitTaskUpdate(taskId);
       }
     }
   }
 
   private readonly lastEmittedProgress = new Map<string, number>();
+  private readonly lastEmittedSpeed = new Map<string, number>();
 
+  /**
+   * Poll the on-disk size of a running task so the UI can show a live figure.
+   *
+   * The previous implementation only looked at `row.fileName` (the *final* muxed
+   * file), which for a live recording does not exist until the very end — hence
+   * "you only see the size after pressing stop". Now the merged output file is
+   * probed first and the temp segment directory is used as a fallback, so a
+   * figure is available from the first polling tick.
+   */
   private startSizePolling(entry: RunningTask, taskId: string): void {
     const stop = (): void => {
       if (entry.sizePollTimer) {
@@ -721,11 +778,29 @@ export class RecorderManager {
             stop();
             return;
           }
-          const fileName = row.fileName;
-          if (!fileName) return;
+
+          let size = 0;
           const dir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
-          const size = await this.deps.storage.fileSize(`${dir}/${fileName}`);
-          if (size === null) return;
+          // Measure the whole directory, not `fileName`: with a live real-time
+          // merge the engine streams into `<name>.ts` and only muxes to `.mp4`
+          // at the end, so probing the final name reads 0 for the entire run.
+          size = await this.deps.storage.directorySize(dir);
+          if (size === 0) {
+            const tempDir = this.deps.storage.userTaskTempDir(row.userId, taskId);
+            size = await this.deps.storage.directorySize(tempDir);
+          }
+          if (size <= 0) return;
+
+          const previous = row.downloadedBytes ?? 0;
+          if (size !== previous) {
+            this.dbh.db
+              .update(tasks)
+              .set({ downloadedBytes: size, updatedAt: nowIso() })
+              .where(eq(tasks.id, taskId))
+              .run();
+            this.emitTaskUpdate(taskId);
+          }
+
           this.deps.hub?.broadcastToTaskSubscribers(taskId, {
             type: 'file_size_update',
             taskId,
@@ -756,6 +831,7 @@ export class RecorderManager {
     entry.closing = true;
     if (entry.sizePollTimer) clearInterval(entry.sizePollTimer);
     this.lastEmittedProgress.delete(taskId);
+    this.lastEmittedSpeed.delete(taskId);
     try {
       await this.handleCloseInner(entry, code, signal, expectedFileName);
     } catch (error) {
@@ -1280,6 +1356,27 @@ function unitMultiplier(unit: string): number {
       return 1;
   }
 }
+
+/**
+ * Parse a live recording cap (`HH:MM:SS` or plain seconds) into seconds.
+ *
+ * Returns `null` for an absent, malformed or zero value, which the caller reads
+ * as "unlimited live recording".
+ */
+export function parseDurationToSeconds(value: string | undefined | null): number | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/^\d{1,6}$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return seconds > 0 ? seconds : null;
+  }
+  const match = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return seconds > 0 ? seconds : null;
+}
+
 
 /** `toIso` re-export keeps `mappers.ts` and this module consistent. */
 export const __internal = { toIso };

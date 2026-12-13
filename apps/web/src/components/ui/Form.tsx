@@ -232,6 +232,8 @@ export interface SwitchProps {
   disabled?: boolean;
   id?: string;
   className?: string;
+  /** Accessible name when no visible `label` is rendered. */
+  ariaLabel?: string;
 }
 
 export function Switch({
@@ -242,6 +244,7 @@ export function Switch({
   disabled = false,
   id,
   className,
+  ariaLabel,
 }: SwitchProps) {
   const generatedId = useId();
   const switchId = id ?? generatedId;
@@ -252,6 +255,7 @@ export function Switch({
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(

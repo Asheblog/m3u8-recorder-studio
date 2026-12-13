@@ -147,6 +147,14 @@ export interface LocalPlayerAvailability {
 /* Local downloads                                                            */
 /* -------------------------------------------------------------------------- */
 
+/** Result of the native "Save as…" dialog. */
+export interface SaveFileChoice {
+  /** Absolute directory the user picked. */
+  saveDir: string;
+  /** File name (may differ from the suggested one). */
+  fileName: string;
+}
+
 export interface DownloadRequest {
   /** Absolute, ticket-bearing URL returned by `GET /api/files/:id/ticket`. */
   url: string;
@@ -243,6 +251,15 @@ export interface StreamForgeDesktopBridge {
   updateSettings(patch: Partial<DesktopSettings>): Promise<DesktopSettings>;
   chooseDirectory(): Promise<string | null>;
   choosePlayerExecutable(): Promise<string | null>;
+  /**
+   * Native "Save as…" dialog for a finished recording.
+   *
+   * Returns the chosen directory and file name, or `null` when the user cancels.
+   * The chosen directory is remembered by the main process so the subsequent
+   * `downloadToLocal` may write there even though it is outside the default
+   * archive folder.
+   */
+  chooseSaveFile(defaultFileName?: string | null): Promise<SaveFileChoice | null>;
   detectLocalPlayers(): Promise<LocalPlayerAvailability>;
 
   /* -- signed download -> local archive ---------------------------------- */

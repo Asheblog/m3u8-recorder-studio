@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { and, eq, sql } from 'drizzle-orm';
 import {
   BatchCreateTasksSchema,
@@ -13,7 +15,7 @@ import {
 import { z } from 'zod';
 
 import type { AppContext } from '../context.js';
-import { tasks, taskGroups } from '../db/schema.js';
+import { mediaFiles, tasks, taskGroups } from '../db/schema.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
@@ -21,6 +23,7 @@ import { assertCustomProxyPermission, assertEgressAllowed } from '../security/eg
 import { requireUser } from '../security/rbac.js';
 import { SsrfError } from '../security/ssrf.js';
 import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
+import { sanitizeStoredFileName } from '../services/storage.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
 
 /**
@@ -548,6 +551,11 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
   fastify.delete('/:id', { preHandler: fastify.requireAuth }, async (request, reply) => {
     const user = requireUser(request);
     const { id } = request.params as { id: string };
+    // `?deleteFiles=true` additionally removes the produced media file(s) and the
+    // temporary segment tree. Without it, deleting a task only removes the task
+    // record (the finished recording stays in the media library).
+    const query = request.query as Record<string, unknown> | undefined;
+    const deleteFiles = query?.deleteFiles === 'true' || query?.deleteFiles === '1';
     const row = ctx.dbh.db
       .select()
       .from(tasks)
@@ -560,11 +568,71 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       await ctx.recorder.stopTask(id, 'delete');
     }
 
+    let deletedFiles = 0;
+    const relatedFiles = ctx.dbh.db
+      .select()
+      .from(mediaFiles)
+      .where(and(eq(mediaFiles.taskId, id), eq(mediaFiles.isDeleted, false)))
+      .all();
+
+    if (deleteFiles) {
+      for (const file of relatedFiles) {
+        ctx.tickets.revokeForFile(file.id);
+        const candidates = new Set<string>();
+        try {
+          candidates.add(ctx.storage.resolveStoredFile(file.relativePath));
+        } catch {
+          /* legacy/invalid relative path: fall back to the physical name below */
+        }
+        try {
+          candidates.add(
+            path.join(
+              ctx.storage.userTaskDownloadDir(file.userId, id),
+              sanitizeStoredFileName(file.name),
+            ),
+          );
+        } catch {
+          /* ignore */
+        }
+        for (const candidate of candidates) {
+          try {
+            await fsp.rm(candidate, { force: true });
+            deletedFiles += 1;
+          } catch {
+            /* a missing or locked file must not abort the delete */
+          }
+        }
+      }
+
+      // Sweep the whole task download directory: it can also hold leftovers such
+      // as a pre-mux `.ts` next to the final `.mp4`.
+      try {
+        await fsp.rm(ctx.storage.userTaskDownloadDir(row.userId, id), {
+          recursive: true,
+          force: true,
+        });
+      } catch {
+        /* best effort */
+      }
+
+      if (relatedFiles.length > 0) {
+        ctx.dbh.db
+          .update(mediaFiles)
+          .set({ isDeleted: true, updatedAt: nowIso() })
+          .where(and(eq(mediaFiles.taskId, id), eq(mediaFiles.isDeleted, false)))
+          .run();
+      }
+    }
+
     ctx.dbh.db.delete(tasks).where(eq(tasks.id, id)).run();
     ctx.recorder.forgetLogs(id);
     ctx.hub.dropTaskSubscriptions(id);
 
     await ctx.storage.removeDirectory(ctx.storage.userTaskTempDir(user.id, id)).catch(() => undefined);
+
+    if (deleteFiles) {
+      ctx.recorder.recalcUserUsage(user.id);
+    }
 
     ctx.audit.record({
       userId: user.id,
@@ -572,6 +640,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       action: 'task.deleted',
       targetType: 'task',
       targetId: id,
+      details: { deleteFiles, deletedFiles, mediaRecords: relatedFiles.length },
       ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
     });
 

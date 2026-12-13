@@ -37,6 +37,7 @@ export const IPC = {
   /* native dialogs */
   dialogChooseDirectory: 'dialog:choose-directory',
   dialogChoosePlayer: 'dialog:choose-player',
+  dialogSaveFile: 'dialog:save-file',
 
   /* local players */
   playersDetect: 'players:detect',

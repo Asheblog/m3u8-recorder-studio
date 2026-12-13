@@ -1,12 +1,14 @@
 import {
   MediaFileSchema,
   RecordingOptionsSchema,
+  ScheduledRecordingSchema,
   TaskGroupSchema,
   TaskPresetSchema,
   TaskRecordSchema,
   UserGroupSchema,
   type MediaFile,
   type RecordingOptions,
+  type ScheduledRecording,
   type TaskGroup,
   type TaskPreset,
   type TaskRecord,
@@ -16,6 +18,7 @@ import {
 
 import type {
   MediaFileRow,
+  ScheduledRecordingRow,
   TaskGroupRow,
   TaskPresetRow,
   TaskRow,
@@ -65,6 +68,21 @@ export function parseStringArray(raw: string | null | undefined): string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Parse a JSON number array (weekdays), ignoring anything non-numeric. */
+export function parseNumberArray(raw: string | null | undefined): number[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed
+          .map((item) => Number(item))
+          .filter((value) => Number.isInteger(value) && value >= 0 && value <= 6)
+      : [];
   } catch {
     return [];
   }
@@ -182,6 +200,38 @@ export function toTaskPreset(row: TaskPresetRow): TaskPreset {
   };
   const parsed = TaskPresetSchema.safeParse(preset);
   return parsed.success ? parsed.data : preset;
+}
+
+/** Scheduled recording row -> API payload. */
+export function toScheduledRecording(row: ScheduledRecordingRow): ScheduledRecording {
+  const record: ScheduledRecording = {
+    id: row.id,
+    userId: row.userId,
+    name: row.name,
+    description: row.description ?? null,
+    url: row.url,
+    channelId: row.channelId ?? null,
+    scheduleType: row.scheduleType,
+    runAt: row.runAt === null ? null : toIso(row.runAt),
+    timeOfDay: row.timeOfDay ?? null,
+    daysOfWeek: row.daysOfWeekJson === null ? null : parseNumberArray(row.daysOfWeekJson),
+    cronExpr: row.cronExpr ?? null,
+    timezone: row.timezone || 'Asia/Shanghai',
+    durationSeconds: Math.max(10, num(row.durationSeconds)),
+    groupId: row.groupId ?? null,
+    presetId: row.presetId ?? null,
+    options: parseOptions(row.optionsJson),
+    enabled: row.isEnabled === true,
+    nextRunAt: row.nextRunAt === null ? null : toIso(row.nextRunAt),
+    lastRunAt: row.lastRunAt === null ? null : toIso(row.lastRunAt),
+    lastTaskId: row.lastTaskId ?? null,
+    lastStatus: row.lastStatus ?? null,
+    lastError: row.lastError ?? null,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt),
+  };
+  const parsed = ScheduledRecordingSchema.safeParse(record);
+  return parsed.success ? parsed.data : record;
 }
 
 /** Authenticated request user -> `AuthUser` API payload (no password hash). */

@@ -89,8 +89,18 @@ export function FilesPage(): React.JSX.Element {
   const quotaBytes = usage.data?.quotaBytes ?? null;
   const unlimited = usage.data?.unlimited === true || quotaBytes === null;
 
-  /** Ticket + open. Both preview and download share this path. */
+  /**
+   * Ticket + open.
+   *
+   * On the desktop the "download" action must show the native save dialog instead
+   * of navigating to the ticketed URL (which just handed the file to an external
+   * browser with no control over where it landed).
+   */
   const openFile = async (file: MediaFile, inline: boolean): Promise<void> => {
+    if (!inline && isDesktop()) {
+      await syncToLocal(file);
+      return;
+    }
     const preview = inline ? window.open('about:blank', '_blank') : null;
     if (inline && preview === null) {
       toast.warning('浏览器拦截了预览窗口', '请允许弹出窗口后重试');
@@ -111,21 +121,25 @@ export function FilesPage(): React.JSX.Element {
     }
   };
 
-  /** Desktop-only: stream the file into the local archive folder. */
+  /** Desktop-only: stream the file into a location the user picks. */
   const syncToLocal = async (file: MediaFile, play = false): Promise<void> => {
     setBusyFileId(file.id);
     try {
+      // Native "Save as…" — the user chooses folder *and* file name.
+      const picked = await desktopFiles.chooseSaveFile(file.name);
+      if (picked === null) return;
       const ticket = await filesApi.ticket(file.id);
       const result = await desktopFiles.downloadToLocal({
         url: filesApi.absoluteDownloadUrl(ticket.url),
-        fileName: ticket.fileName ?? file.name,
+        fileName: picked.fileName,
         ticket: ticket.ticket,
+        saveDir: picked.saveDir,
       });
       if (result === null) return;
-      toast.success('已同步到本地', result.savedPath);
+      toast.success('已保存到本地', result.savedPath);
       if (play) await desktopFiles.openWithPlayer({ path: result.savedPath });
     } catch (error) {
-      toast.error(play ? '下载或播放失败' : '同步失败', error instanceof Error ? error.message : undefined);
+      toast.error(play ? '下载或播放失败' : '下载失败', error instanceof Error ? error.message : undefined);
     } finally {
       setBusyFileId(null);
     }

@@ -250,3 +250,33 @@
     transform: rotate(360deg);
   }
 }
+
+/**
+ * Indeterminate progress: a fixed-width highlight sweeping across the track.
+ *
+ * Used while a live recording is running (there is no total size to divide by) and
+ * while FFmpeg is muxing. Transform-only so it stays on the compositor thread.
+ */
+@keyframes sf-progress-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(320%);
+  }
+}
+
+.sf-progress-indeterminate {
+  width: 34%;
+  animation: sf-progress-slide 1.6s var(--ease-in-out, ease-in-out) infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-progress-indeterminate {
+    width: 100%;
+    animation: none;
+    opacity: 0.55;
+  }
+}
+

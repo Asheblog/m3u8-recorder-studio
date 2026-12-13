@@ -1,6 +1,7 @@
 import type { Env } from './config/env.js';
 import type { DbHandle } from './db/client.js';
 import type { RecorderManager } from './engine/recorderManager.js';
+import type { ScheduleManager } from './services/scheduler.js';
 import type { AuditService } from './services/audit.js';
 import type { SettingsService } from './services/settings.js';
 import type { StorageService } from './services/storage.js';
@@ -26,6 +27,8 @@ export interface AppContext {
   readonly audit: AuditService;
   readonly tickets: TicketService;
   readonly recorder: RecorderManager;
+  /** 定时录制 scheduler; started by the process entry point, stopped on shutdown. */
+  readonly scheduler: ScheduleManager;
   /**
    * Loopback egress filter every recording child process is forced through.
    *

@@ -1,7 +1,13 @@
 import bcrypt from 'bcryptjs';
 
 import type { DbHandle } from '../db/client.js';
-import { groupIptvAccess, taskPresets, userGroups, users } from '../db/schema.js';
+import {
+  groupIptvAccess,
+  iptvSources,
+  taskPresets,
+  userGroups,
+  users,
+} from '../db/schema.js';
 import { generateStrongPassword, newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import type { Env } from '../config/env.js';
@@ -113,6 +119,98 @@ const SYSTEM_PRESETS: ReadonlyArray<{
   },
 ];
 
+/**
+ * Built-in IPTV subscriptions shipped with the application.
+ *
+ * Every entry was verified to answer with a valid `#EXTM3U` playlist, to stay
+ * well below the 8 MB import ceiling and to parse into a non-trivial channel
+ * list. They are global (`userId: null`) so they are visible to every user the
+ * admin grants IPTV access to.
+ */
+export const DEFAULT_IPTV_SOURCES: ReadonlyArray<{
+  name: string;
+  description: string;
+  url: string;
+}> = [
+  {
+    name: 'vbskycn IPv4',
+    description: '国内 IPv4 直播源，频道精简、连通率高',
+    url: 'https://live.zbds.top/tv/iptv4.m3u',
+  },
+  {
+    name: 'Guovin IPTV',
+    description: 'Guovin/iptv-api 每日自动更新结果，频道数量大',
+    url: 'https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.m3u',
+  },
+  {
+    name: 'suxuang IPv4',
+    description: 'suxuang/myIPTV IPv4 列表，央视与卫视覆盖完整',
+    url: 'https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u',
+  },
+  {
+    name: 'iptv-org 中文 (CN)',
+    description: 'iptv-org 官方按国家归档的中国频道列表',
+    url: 'https://iptv-org.github.io/iptv/countries/cn.m3u',
+  },
+  {
+    name: 'iptv-org 华语 (zho)',
+    description: 'iptv-org 官方按语言归档的华语频道列表',
+    url: 'https://iptv-org.github.io/iptv/languages/zho.m3u',
+  },
+];
+
+/**
+ * Insert any missing built-in IPTV source (idempotent by URL).
+ *
+ * `onlyWhenEmpty` keeps first-boot provisioning from touching an existing
+ * installation that deliberately removed the defaults.
+ */
+export function ensureDefaultIptvSources(
+  dbh: DbHandle,
+  log?: (message: string) => void,
+  opts: { onlyWhenEmpty?: boolean } = {},
+): { added: number; sources: Array<typeof iptvSources.$inferSelect> } {
+  const existing = dbh.db.select().from(iptvSources).all();
+  if (opts.onlyWhenEmpty === true && existing.length > 0) {
+    return { added: 0, sources: existing };
+  }
+
+  const knownUrls = new Set(existing.map((row) => row.url).filter((url): url is string => !!url));
+  let added = 0;
+  for (const source of DEFAULT_IPTV_SOURCES) {
+    if (knownUrls.has(source.url)) continue;
+    const createdAt = nowIso();
+    dbh.db
+      .insert(iptvSources)
+      .values({
+        id: newId(),
+        userId: null,
+        name: source.name,
+        description: source.description,
+        type: 'm3u',
+        url: source.url,
+        username: null,
+        password: null,
+        customProxy: null,
+        channelCount: 0,
+        isEnabled: true,
+        // Refresh every 6 hours: these upstreams publish new lists daily.
+        syncIntervalMinutes: 360,
+        syncStatus: 'idle',
+        lastSyncedAt: null,
+        lastSyncError: null,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run();
+    knownUrls.add(source.url);
+    added += 1;
+  }
+
+  if (added > 0) log?.(`[bootstrap] seeded ${added} default IPTV source(s)`);
+  return { added, sources: dbh.db.select().from(iptvSources).all() };
+}
+
 /** Create the default groups + admin + presets when the DB is empty. */
 export async function bootstrapFirstRun(
   dbh: DbHandle,
@@ -175,6 +273,13 @@ export async function bootstrapFirstRun(
     console.log(renderAdminPasswordBanner(username, password));
   } else {
     log(`[bootstrap] initial administrator "${username}" created with INITIAL_ADMIN_PASSWORD`);
+  }
+
+  // Ship the verified public subscriptions on a brand-new installation. Tests
+  // keep a clean DB so assertions about "no sources yet" stay valid, and the
+  // admin API can seed an existing deployment on demand.
+  if (!env.isTest) {
+    ensureDefaultIptvSources(dbh, log, { onlyWhenEmpty: true });
   }
 
   return {

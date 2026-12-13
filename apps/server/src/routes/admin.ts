@@ -41,7 +41,7 @@ import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { requireAdminUser } from '../security/rbac.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
-import { hashPassword } from '../services/bootstrap.js';
+import { ensureDefaultIptvSources, hashPassword } from '../services/bootstrap.js';
 import { toAdminAuthUser, toMediaFile, toTaskRecord, toUserGroup } from '../services/mappers.js';
 import { parseStringArray } from '../services/mappers.js';
 
@@ -837,6 +837,26 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
   fastify.get('/iptv-sources', async () => {
     const rows = ctx.dbh.db.select().from(iptvSources).all();
     return rows.map(adminSourceMapper) satisfies IptvSource[];
+  });
+
+  /**
+   * Import the built-in subscriptions shipped with this build.
+   *
+   * Idempotent by URL, so an operator can press it on an existing deployment
+   * without creating duplicates — and can re-add one they removed earlier.
+   */
+  fastify.post('/iptv-sources/seed-defaults', async (request) => {
+    const admin = requireAdminUser(request);
+    const result = ensureDefaultIptvSources(ctx.dbh);
+    ctx.audit.record({
+      userId: admin.id,
+      action: 'iptv.source_created',
+      targetType: 'iptv_source',
+      targetId: null,
+      details: { added: result.added },
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+    });
+    return { added: result.added, sources: result.sources.map(adminSourceMapper) };
   });
 
   fastify.post('/iptv-sources', async (request, reply) => {

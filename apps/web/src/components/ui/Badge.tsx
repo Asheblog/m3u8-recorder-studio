@@ -75,16 +75,43 @@ export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
   cancelled: TASK_STATUS_META.cancelled.label,
 };
 
+/**
+ * Phase-specific label so `running` does not read as a generic "录制中".
+ *
+ * Users care about *what* is happening: capturing a live stream with no known end
+ * ("直播录制"), a capped window ("定时录制"), FFmpeg finalising ("封装中") or a plain
+ * playlist download ("下载中").
+ */
+export type TaskPhaseLabel = 'live-open' | 'live-limited' | 'muxing' | 'vod';
+
+const TASK_PHASE_META: Record<TaskPhaseLabel, { label: string; tone: BadgeTone }> = {
+  'live-open': { label: '直播录制', tone: 'recording' },
+  'live-limited': { label: '定时录制', tone: 'recording' },
+  muxing: { label: '封装中', tone: 'warning' },
+  vod: { label: '下载中', tone: 'info' },
+};
+
 /** Status chip for a recording task; `running`/`muxing` pulse. */
-export function TaskStatusPill({ status, className }: { status: TaskStatus; className?: string }) {
+export function TaskStatusPill({
+  status,
+  phase,
+  className,
+}: {
+  status: TaskStatus;
+  /** Only applied while the task is actually active. */
+  phase?: TaskPhaseLabel;
+  className?: string;
+}) {
+  const active = status === 'running' || status === 'muxing';
+  const phaseMeta = phase !== undefined && active ? TASK_PHASE_META[phase] : null;
   const meta = TASK_STATUS_META[status];
   return (
-    <Badge tone={meta.tone} className={className}>
+    <Badge tone={phaseMeta?.tone ?? meta.tone} className={className}>
       <span
         className={cn('h-1.5 w-1.5 rounded-full bg-current', meta.animate && 'sf-recording-dot')}
         aria-hidden
       />
-      {meta.label}
+      {phaseMeta?.label ?? meta.label}
     </Badge>
   );
 }
@@ -105,6 +132,11 @@ export interface ProgressBarProps {
   showValue?: boolean;
   className?: string;
   animated?: boolean;
+  /**
+   * Unknown duration. Renders a sweeping highlight instead of a fill width —
+   * correct for an unlimited live recording and for the FFmpeg muxing phase.
+   */
+  indeterminate?: boolean;
 }
 
 const FILL_CLASSES: Record<NonNullable<ProgressBarProps['tone']>, string> = {
@@ -122,6 +154,7 @@ export function ProgressBar({
   showValue = false,
   className,
   animated = false,
+  indeterminate = false,
 }: ProgressBarProps) {
   const percent = clampPercent(value);
   return (
@@ -129,14 +162,17 @@ export function ProgressBar({
       {label !== undefined || showValue ? (
         <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
           <span className="truncate">{label}</span>
-          {showValue ? <span className="tabular-nums">{Math.round(percent)}%</span> : null}
+          {showValue && !indeterminate ? (
+            <span className="tabular-nums">{Math.round(percent)}%</span>
+          ) : null}
         </div>
       ) : null}
       <div
         role="progressbar"
-        aria-valuenow={Math.round(percent)}
+        aria-valuenow={indeterminate ? undefined : Math.round(percent)}
         aria-valuemin={0}
         aria-valuemax={100}
+        aria-label={indeterminate ? (typeof label === 'string' ? label : '进行中') : undefined}
         className="w-full overflow-hidden rounded-[var(--radius-pill)] bg-[var(--status-neutral-soft)]"
         style={{ height: size }}
       >
@@ -145,8 +181,9 @@ export function ProgressBar({
             'h-full rounded-[var(--radius-pill)] transition-[width] duration-300 ease-[var(--ease-out)]',
             FILL_CLASSES[tone],
             animated && 'sf-shimmer',
+            indeterminate && 'sf-progress-indeterminate',
           )}
-          style={{ width: `${percent}%` }}
+          style={indeterminate ? undefined : { width: `${percent}%` }}
         />
       </div>
     </div>

@@ -9,7 +9,7 @@
  * views can never disagree about what "remaining time" or "speed" means.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -28,9 +28,10 @@ import type { TaskRecord, TaskStatus } from '@m3u8-studio/shared';
 import { cn, formatBytes, formatDateTime, formatSpeed, taskDisplayTitle, clampPercent, truncateMiddle, maskUrl } from '@/lib/utils';
 import { Badge, ProgressBar, TaskStatusPill } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
+import { ConfirmDialog } from '@/components/ui/Overlay';
 import { toast } from '@/stores/uiStore';
 import { useDeleteTask, useRetryTask, useStopTask } from '@/hooks/queries';
-import { getFileSizeLabel } from '@/lib/wsBridge';
+import { getFileSizeLabel, onFileSizeUpdate } from '@/lib/wsBridge';
 import { isDesktop, desktopFiles } from '@/lib/desktopBridge';
 import { filesApi } from '@/lib/api';
 
@@ -49,6 +50,85 @@ export interface TaskRowModel {
   canRetry: boolean;
   canStop: boolean;
   canDelete: boolean;
+}
+
+/**
+ * What the row is actually doing, from the user's point of view.
+ *
+ * The recorder emits no reliable percentage for a live stream, so the old UI
+ * showed either a fake `100%` or a bar stuck at 0. Four explicit phases replace
+ * that guesswork:
+ *
+ * - `live-open`  unlimited live capture — elapsed time + growing file size;
+ * - `live-limited` capped live capture — real percentage from the cap;
+ * - `muxing`     FFmpeg is finalising the container;
+ * - `vod`        ordinary playlist download with a known total.
+ */
+export type TaskPhase = 'live-open' | 'live-limited' | 'muxing' | 'vod';
+
+export function taskPhase(task: TaskRecord): TaskPhase {
+  if (task.status === 'muxing') return 'muxing';
+  const limit = task.options.liveRecordLimit;
+  const hasLimit = limit !== undefined && limit !== null && limit !== '';
+  // `liveRealTimeMerge` must be *explicitly* true: an ordinary VOD task leaves it
+  // undefined, and treating "not false" as live would hide its real percentage.
+  const live = task.options.liveRealTimeMerge === true || hasLimit;
+  if (!live) return 'vod';
+  if (!hasLimit) {
+    return task.status === 'running' ? 'live-open' : 'vod';
+  }
+  return 'live-limited';
+}
+
+/** Parse `HH:MM:SS` or plain seconds into seconds; `null` when unbounded. */
+export function parseLimitSeconds(limit: string | undefined): number | null {
+  if (limit === undefined || limit.trim().length === 0) return null;
+  const trimmed = limit.trim();
+  if (/^\d{1,6}$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return seconds > 0 ? seconds : null;
+  }
+  const match = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(trimmed);
+  if (match === null) return null;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return seconds > 0 ? seconds : null;
+}
+
+/** `75` -> `01:15`, `3725` -> `1:02:05`. */
+export function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(secs)}` : `${pad(minutes)}:${pad(secs)}`;
+}
+
+/**
+ * One short line that explains the row's phase in plain language.
+ *
+ * This is the part users actually read: "已录 02:31 · 实时合并，停止即保存" answers
+ * "is anything happening?" far better than a percentage ever could for a live
+ * stream with no known end.
+ */
+export function phaseHint(task: TaskRecord, model: TaskRowModel, nowMs: number): string {
+  const phase = taskPhase(task);
+  if (phase === 'muxing') {
+    return 'FFmpeg 封装中，请稍候';
+  }
+  if (phase === 'live-open') {
+    const elapsed = formatElapsed((nowMs - Date.parse(task.startedAt ?? task.createdAt)) / 1000);
+    return `已录 ${elapsed} · 实时合并，停止即保存`;
+  }
+  if (phase === 'live-limited') {
+    const limit = parseLimitSeconds(task.options.liveRecordLimit);
+    const elapsed = Math.max(0, (nowMs - Date.parse(task.startedAt ?? task.createdAt)) / 1000);
+    if (limit === null) return `已录 ${formatElapsed(elapsed)}`;
+    const remaining = Math.max(0, limit - elapsed);
+    return `已录 ${formatElapsed(elapsed)} / ${formatElapsed(limit)} · 剩 ${formatElapsed(remaining)}`;
+  }
+  if (model.isActive) return `剩余 ${formatEta(model.etaSeconds)}`;
+  return formatDateTime(task.finishedAt ?? task.createdAt);
 }
 
 function estimateEta(task: TaskRecord): number | null {
@@ -103,6 +183,9 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
   const retryTask = useRetryTask();
   const deleteTask = useDeleteTask();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  /** `true` = also delete the produced file + temp segments from disk. */
+  const [deleteFiles, setDeleteFiles] = useState(true);
   const { task } = model;
 
   const stop = async (): Promise<void> => {
@@ -125,14 +208,18 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
 
   const remove = async (): Promise<void> => {
     try {
-      await deleteTask.mutateAsync(task.id);
-      toast.success('任务已删除', model.title);
+      await deleteTask.mutateAsync({ id: task.id, deleteFiles });
+      toast.success(
+        deleteFiles ? '任务与录制文件已删除' : '任务已删除（文件保留）',
+        model.title,
+      );
+      setConfirmOpen(false);
     } catch (error) {
       toast.error('删除失败', error instanceof Error ? error.message : undefined);
     }
   };
 
-  /** Desktop enhancement: pull the finished file straight to the local archive. */
+  /** Ask the OS where to save, then stream the ticketed file there. */
   const downloadLocal = async (): Promise<void> => {
     if (task.fileName === null || task.fileName === undefined) {
       toast.warning('暂无可下载文件', '任务尚未产出文件');
@@ -145,11 +232,15 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
         toast.warning('未找到对应文件', task.fileName);
         return;
       }
+      // Native "Save as…" first: the user picks the folder *and* the name.
+      const picked = await desktopFiles.chooseSaveFile(match.name);
+      if (picked === null) return;
       const ticket = await filesApi.ticket(match.id);
       const result = await desktopFiles.downloadToLocal({
         url: filesApi.absoluteDownloadUrl(ticket.url),
-        fileName: ticket.fileName ?? match.name,
+        fileName: picked.fileName,
         ticket: ticket.ticket,
+        saveDir: picked.saveDir,
       });
       if (result !== null) toast.success('已保存到本地', result.savedPath);
     } catch (error) {
@@ -166,10 +257,20 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
     }
   };
 
-  /** Open (preview) or download the finished file for a completed task. */
+  /**
+   * Preview (inline) or download the finished file.
+   *
+   * In the desktop client a plain download must use the native save dialog instead
+   * of `window.location.assign`, which used to bounce the file to an external
+   * browser with no way to choose where it landed.
+   */
   const openFile = async (inline: boolean): Promise<void> => {
     if (task.fileName === null || task.fileName === undefined) {
       toast.warning('暂无可播放文件', '任务尚未产出文件');
+      return;
+    }
+    if (!inline && isDesktop()) {
+      await downloadLocal();
       return;
     }
     const preview = inline ? window.open('about:blank', '_blank') : null;
@@ -195,6 +296,39 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
       toast.error('获取下载凭证失败', error instanceof Error ? error.message : undefined);
     }
   };
+
+  const deleteDialog = (
+    <ConfirmDialog
+      open={confirmOpen}
+      title="删除任务"
+      tone="danger"
+      confirmLabel={deleteFiles ? '删除任务与文件' : '仅删除任务'}
+      loading={deleteTask.isPending}
+      message={
+        <div className="flex flex-col gap-2">
+          <p>
+            将从任务列表移除「{model.title}」。
+          </p>
+          <label className="flex cursor-pointer items-start gap-2 rounded-[var(--radius-sm)] bg-[var(--status-neutral-soft)] p-2 text-[12px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={deleteFiles}
+              onChange={(event) => setDeleteFiles(event.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 accent-[var(--status-recording)]"
+            />
+            <span>
+              同时物理删除对应录制文件与临时分片
+              <span className="mt-0.5 block text-[11px] text-[var(--text-muted)]">
+                勾选后会从磁盘永久删除，且无法恢复；取消勾选仅移除任务记录。
+              </span>
+            </span>
+          </label>
+        </div>
+      }
+      onConfirm={() => void remove()}
+      onCancel={() => setConfirmOpen(false)}
+    />
+  );
 
   if (compact) {
     // Mobile: a single overflow menu, plus the primary "logs" action.
@@ -225,7 +359,7 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
                   { label: '下载', icon: <Download size={12} />, action: () => openFile(false), hidden: task.status !== 'completed' },
                   { label: '下载到本地', icon: <FileVideo size={12} />, action: downloadLocal, hidden: !isDesktop() },
                   { label: '重新排队', icon: <RotateCcw size={12} />, action: retry, hidden: !model.canRetry },
-                  { label: '删除任务', icon: <Trash2 size={12} />, action: remove, hidden: !model.canDelete, danger: true },
+                  { label: '删除任务', icon: <Trash2 size={12} />, action: () => setConfirmOpen(true), hidden: !model.canDelete, danger: true },
                 ]
                   .filter((item) => !item.hidden)
                   .map((item) => (
@@ -251,6 +385,7 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
             </>
           ) : null}
         </div>
+        {deleteDialog}
       </div>
     );
   }
@@ -294,12 +429,13 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
           label="删除任务"
           size="sm"
           disabled={deleteTask.isPending}
-          onClick={() => void remove()}
+          onClick={() => setConfirmOpen(true)}
           className="hover:text-[var(--status-recording)]"
         >
           <Trash2 size={13} />
         </IconButton>
       ) : null}
+      {deleteDialog}
     </div>
   );
 }
@@ -347,7 +483,31 @@ function sortTasks(tasks: TaskRecord[], sort: SortState): TaskRecord[] {
 
 export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }: TaskListProps) {
   const [sort, setSort] = useState<SortState>({ key: 'createdAt', dir: 'desc' });
-  const rows = useMemo(() => sortTasks(tasks, sort).map((task) => buildTaskRowModel(task)), [tasks, sort]);
+  const [liveSizes, setLiveSizes] = useState<Record<string, string>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Live output size pushed over the socket (`file_size_update`).
+  useEffect(() => onFileSizeUpdate((taskId, formattedSize) => {
+    setLiveSizes((current) => (current[taskId] === formattedSize ? current : { ...current, [taskId]: formattedSize }));
+  }), []);
+
+  const hasActive = useMemo(
+    () => tasks.some((task) => task.status === 'running' || task.status === 'muxing'),
+    [tasks],
+  );
+
+  // One tick per second is enough for an `MM:SS` elapsed readout and costs nothing
+  // when no recording is running.
+  useEffect(() => {
+    if (!hasActive) return undefined;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActive]);
+
+  const rows = useMemo(
+    () => sortTasks(tasks, sort).map((task) => buildTaskRowModel(task, liveSizes[task.id])),
+    [tasks, sort, liveSizes],
+  );
 
   const toggleSort = (key: TaskSortKey): void => {
     setSort((current) =>
@@ -461,13 +621,14 @@ export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }
                     </button>
                   </td>
                   <td className="px-2 py-2 align-middle">
-                    <TaskStatusPill status={task.status} />
+                    <TaskStatusPill status={task.status} phase={taskPhase(task)} />
                   </td>
                   <td className="px-2 py-2 align-middle">
                     <div className="flex items-center gap-1.5">
                       <ProgressBar
                         value={model.progress}
                         size={5}
+                        indeterminate={taskPhase(task) === 'live-open' || taskPhase(task) === 'muxing'}
                         tone={
                           task.status === 'failed'
                             ? 'recording'
@@ -475,13 +636,19 @@ export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }
                               ? 'success'
                               : task.status === 'muxing'
                                 ? 'warning'
-                                : 'accent'
+                                : taskPhase(task) === 'live-open' || taskPhase(task) === 'live-limited'
+                                  ? 'recording'
+                                  : 'accent'
                         }
                         animated={model.isActive}
                         className="flex-1"
                       />
-                      <span className="w-[34px] shrink-0 text-right text-[10px] tabular-nums text-[var(--text-muted)]">
-                        {Math.round(model.progress)}%
+                      <span className="w-[46px] shrink-0 text-right text-[10px] tabular-nums text-[var(--text-muted)]">
+                        {taskPhase(task) === 'live-open'
+                          ? formatElapsed((nowMs - Date.parse(task.startedAt ?? task.createdAt)) / 1000)
+                          : taskPhase(task) === 'muxing'
+                            ? '封装'
+                            : `${Math.round(model.progress)}%`}
                       </span>
                     </div>
                   </td>
@@ -495,7 +662,7 @@ export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }
                       {model.sizeLabel}
                     </span>
                     <span className="block text-[10px] tabular-nums text-[var(--text-muted)]">
-                      {model.isActive ? `剩余 ${formatEta(model.etaSeconds)}` : formatDateTime(task.finishedAt ?? task.createdAt)}
+                      {phaseHint(task, model, nowMs)}
                     </span>
                   </td>
                   <td className="px-2 py-2 align-middle">
@@ -530,25 +697,34 @@ export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }
                     {model.maskedUrl}
                   </span>
                 </button>
-                <TaskStatusPill status={task.status} />
+                <TaskStatusPill status={task.status} phase={taskPhase(task)} />
               </div>
 
               <div className="mt-2 flex items-center gap-2">
                 <ProgressBar
                   value={model.progress}
                   size={5}
+                  indeterminate={taskPhase(task) === 'live-open' || taskPhase(task) === 'muxing'}
                   tone={
                     task.status === 'failed'
                       ? 'recording'
                       : task.status === 'completed'
                         ? 'success'
-                        : 'accent'
+                        : task.status === 'muxing'
+                          ? 'warning'
+                          : taskPhase(task) === 'live-open' || taskPhase(task) === 'live-limited'
+                            ? 'recording'
+                            : 'accent'
                   }
                   animated={model.isActive}
                   className="flex-1"
                 />
-                <span className="w-[34px] shrink-0 text-right text-[10px] tabular-nums text-[var(--text-muted)]">
-                  {Math.round(model.progress)}%
+                <span className="w-[46px] shrink-0 text-right text-[10px] tabular-nums text-[var(--text-muted)]">
+                  {taskPhase(task) === 'live-open'
+                    ? formatElapsed((nowMs - Date.parse(task.startedAt ?? task.createdAt)) / 1000)
+                    : taskPhase(task) === 'muxing'
+                      ? '封装'
+                      : `${Math.round(model.progress)}%`}
                 </span>
               </div>
 
@@ -557,12 +733,8 @@ export function TaskList({ tasks, loading = false, onOpenLogs, onFocusComposer }
                   <span className="tabular-nums">{model.sizeLabel}</span>
                   <span aria-hidden>·</span>
                   <span className="tabular-nums">{formatSpeed(task.speedBytesPerSecond)}</span>
-                  {model.isActive ? (
-                    <>
-                      <span aria-hidden>·</span>
-                      <span className="tabular-nums">剩余 {formatEta(model.etaSeconds)}</span>
-                    </>
-                  ) : null}
+                  <span aria-hidden>·</span>
+                  <span className="tabular-nums">{phaseHint(task, model, nowMs)}</span>
                 </div>
                 <RowActions model={model} onOpenLogs={onOpenLogs} compact />
               </div>

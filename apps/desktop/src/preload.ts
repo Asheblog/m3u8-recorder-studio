@@ -25,6 +25,7 @@ import type {
   HealthProbeResult,
   LocalPlayerAvailability,
   PlayerKind,
+  SaveFileChoice,
   ServerUrlValidation,
   StreamForgeDesktopBridge,
   WindowStateEvent,
@@ -88,6 +89,8 @@ const bridge: StreamForgeDesktopBridge = {
   chooseDirectory: () => ipcRenderer.invoke(IPC.dialogChooseDirectory) as Promise<string | null>,
   choosePlayerExecutable: () =>
     ipcRenderer.invoke(IPC.dialogChoosePlayer) as Promise<string | null>,
+  chooseSaveFile: (defaultFileName) =>
+    ipcRenderer.invoke(IPC.dialogSaveFile, defaultFileName ?? null) as Promise<SaveFileChoice | null>,
   detectLocalPlayers: () =>
     ipcRenderer.invoke(IPC.playersDetect) as Promise<LocalPlayerAvailability>,
 

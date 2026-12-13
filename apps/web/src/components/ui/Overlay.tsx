@@ -43,12 +43,34 @@ function unlockScroll(): void {
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/**
+ * Elements that make sense as the *initial* focus target when a dialog opens.
+ *
+ * Deliberately narrower than {@link FOCUSABLE}: jumping straight into the first
+ * button (which is usually the header "close" button) is hostile to keyboard and
+ * screen-reader users, so form fields and explicit `autofocus` win.
+ */
+const INITIAL_FOCUS =
+  '[autofocus], input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled])';
+
 function useDialogBehaviour(
   containerRef: RefObject<HTMLElement | null>,
   open: boolean,
   onClose: () => void,
   closeOnEscape = true,
 ): void {
+  /**
+   * Keep the latest `onClose` in a ref instead of a dependency.
+   *
+   * Callers pass inline arrow functions, so `onClose` is a brand-new closure on
+   * every parent render. When it sat in this effect's dependency array, every
+   * keystroke produced a new closure → the effect re-ran → the 20 ms focus timer
+   * fired again → focus jumped out of the input to the first focusable element
+   * (the header close button). This ref is what makes typing in a dialog safe.
+   */
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return undefined;
 
@@ -60,14 +82,21 @@ function useDialogBehaviour(
     const focusTimer = window.setTimeout(() => {
       const container = containerRef.current;
       if (container === null) return;
-      const first = container.querySelector<HTMLElement>(FOCUSABLE);
-      (first ?? container).focus();
+      // Never steal focus from something already inside the dialog: that is what
+      // used to yank the caret out of the field the user was typing in.
+      if (document.activeElement !== null && container.contains(document.activeElement)) {
+        return;
+      }
+      const target =
+        container.querySelector<HTMLElement>(INITIAL_FOCUS) ??
+        container.querySelector<HTMLElement>(FOCUSABLE);
+      (target ?? container).focus();
     }, 20);
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && closeOnEscape) {
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -101,7 +130,7 @@ function useDialogBehaviour(
       unlockScroll();
       previouslyFocused?.focus?.();
     };
-  }, [open, onClose, closeOnEscape, containerRef]);
+  }, [open, closeOnEscape, containerRef]);
 }
 
 /* -------------------------------------------------------------------------- */

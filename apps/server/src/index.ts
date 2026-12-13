@@ -39,6 +39,9 @@ async function main(): Promise<void> {
     deadline.unref?.();
 
     try {
+      // Stop the schedule loop first: it must not enqueue a task while the
+      // recorder is being torn down.
+      owned?.ctx.scheduler.stop();
       // `app.close()` runs the `onClose` hook: recorder trees are killed first,
       // then the recording egress proxy is stopped.
       if (app) await app.close();
@@ -84,6 +87,11 @@ async function main(): Promise<void> {
             `(private/LAN targets ${owned.ctx.settings.get().iptvAllowPrivateProxy ? 'ALLOWED' : 'blocked'})`,
     );
     log(`[server] WebSocket endpoint: ws://${env.host}:${env.port}/ws?token=<accessToken>`);
+
+    // Start the 定时录制 loop only after the HTTP listener is up: a trigger that
+    // enqueues a task must find a fully initialised context.
+    owned.ctx.scheduler.start();
+    log('[server] scheduled-recording loop started (15 s tick)');
   } catch (error) {
     if (error instanceof FatalConfigError) {
       // `loadEnv` already printed the full remediation banner.

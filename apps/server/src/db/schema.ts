@@ -380,6 +380,47 @@ export const taskPresets = sqliteTable(
 );
 
 /* -------------------------------------------------------------------------- */
+/* Scheduled recordings                                                       */
+/* -------------------------------------------------------------------------- */
+
+export const scheduledRecordings = sqliteTable(
+  'scheduled_recordings',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    description: text('description'),
+    url: text('url').notNull(),
+    channelId: text('channel_id'),
+    scheduleType: text('schedule_type', { enum: ['once', 'daily', 'weekly', 'cron'] }).notNull(),
+    runAt: text('run_at'),
+    timeOfDay: text('time_of_day'),
+    /** JSON array of weekdays (0 = Sunday); only used by `weekly`. */
+    daysOfWeekJson: text('days_of_week_json'),
+    cronExpr: text('cron_expr'),
+    timezone: text('timezone').notNull().default('Asia/Shanghai'),
+    durationSeconds: integer('duration_seconds').notNull().default(3600),
+    groupId: text('group_id').references(() => taskGroups.id, { onDelete: 'set null' }),
+    presetId: text('preset_id').references(() => taskPresets.id, { onDelete: 'set null' }),
+    optionsJson: text('options_json').notNull().default('{}'),
+    isEnabled: integer('is_enabled', { mode: 'boolean' }).notNull().default(true),
+    nextRunAt: text('next_run_at'),
+    lastRunAt: text('last_run_at'),
+    lastTaskId: text('last_task_id'),
+    lastStatus: text('last_status', { enum: ['queued', 'success', 'failed', 'skipped'] }),
+    lastError: text('last_error'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => ({
+    userIdx: index('scheduled_recordings_user_idx').on(table.userId),
+    dueIdx: index('scheduled_recordings_due_idx').on(table.isEnabled, table.nextRunAt),
+  }),
+);
+
+/* -------------------------------------------------------------------------- */
 /* Convenience row types                                                      */
 /* -------------------------------------------------------------------------- */
 
@@ -396,6 +437,7 @@ export type IptvChannelRow = typeof iptvChannels.$inferSelect;
 export type SystemSettingsRow = typeof systemSettings.$inferSelect;
 export type AuditLogRow = typeof auditLogs.$inferSelect;
 export type TaskPresetRow = typeof taskPresets.$inferSelect;
+export type ScheduledRecordingRow = typeof scheduledRecordings.$inferSelect;
 
 /** `sql` is re-exported so callers do not need a second drizzle import. */
 export { sql };

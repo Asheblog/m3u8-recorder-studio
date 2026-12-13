@@ -123,4 +123,59 @@ describe('LogRingBuffer', () => {
     logs.appendChunk('a\r\nb\r\n');
     expect(logs.toArray()).toEqual(['a', 'b']);
   });
+
+  /*
+   * Spectre.Console (N_m3u8DL-RE) repaints its progress block by moving the cursor
+   * up and erasing it — with no newline involved. Before `expand()` existed that
+   * glued an entire repaint cycle into one giant line, which is exactly the
+   * "terminal never wraps" bug users reported.
+   */
+  it('turns cursor-move/erase sequences into separate lines', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('Vid 1280x720 10.0MB\u001b[1A\u001b[2KVid 1280x720 20.0MB\n');
+    expect(logs.toArray()).toEqual(['Vid 1280x720 10.0MB', 'Vid 1280x720 20.0MB']);
+  });
+
+  it('keeps SGR colour codes stripped rather than splitting on them', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('\u001b[32mVid\u001b[0m 1280x720 5.0MB\n');
+    expect(logs.toArray()).toEqual(['Vid 1280x720 5.0MB']);
+  });
+
+  it('splits glued Vid/Aud/Sub progress blocks', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk(
+      'Vid 1920x1080 | 12.3MB/45.6MB (27.1%) 1.2MBpsAud 128kbps 1.2MB/45.6MB 1.2MBps\n',
+    );
+    expect(logs.toArray()).toEqual([
+      'Vid 1920x1080 | 12.3MB/45.6MB (27.1%) 1.2MBps',
+      'Aud 128kbps 1.2MB/45.6MB 1.2MBps',
+    ]);
+  });
+
+  it('splits a Waiting block glued to the Vid block', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('Waiting 100% -         Vid 1920x1080 1.5MBps\n');
+    expect(logs.toArray()).toEqual(['Waiting 100% -', 'Vid 1920x1080 1.5MBps']);
+  });
+
+  it('drops consecutive duplicate progress frames', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('Vid 50% 1.0MBps\nVid 50% 1.0MBps\nVid 60% 1.0MBps\n');
+    expect(logs.toArray()).toEqual(['Vid 50% 1.0MBps', 'Vid 60% 1.0MBps']);
+  });
+
+  it('never collapses a deliberately repeated ordinary log line', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('retrying segment 12\nretrying segment 12\n');
+    expect(logs.toArray()).toEqual(['retrying segment 12', 'retrying segment 12']);
+  });
+
+  it('resets duplicate tracking on clear()', () => {
+    const logs = new LogRingBuffer({ capacity: 20 });
+    logs.appendChunk('Vid 50% 1.0MBps\n');
+    logs.clear();
+    logs.appendChunk('Vid 50% 1.0MBps\n');
+    expect(logs.toArray()).toEqual(['Vid 50% 1.0MBps']);
+  });
 });

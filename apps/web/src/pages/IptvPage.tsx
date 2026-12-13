@@ -18,6 +18,7 @@ import { Link } from 'react-router-dom';
 import {
   ChevronLeft,
   ChevronRight,
+  CalendarClock,
   CirclePlay,
   Layers,
   MonitorPlay,
@@ -52,6 +53,10 @@ import { ConfirmDialog } from '@/components/ui/Overlay';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { HlsPlayer } from '@/components/iptv/HlsPlayer';
 import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
+import {
+  ScheduleDialog,
+  type ScheduleChannelSeed,
+} from '@/components/schedules/ScheduleDialog';
 
 const PAGE_SIZE = 60;
 const HOVER_ACTION = 'pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100';
@@ -284,6 +289,8 @@ export function IptvPage(): React.JSX.Element {
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [editingSource, setEditingSource] = useState<IptvSource | null>(null);
   const [deletingSource, setDeletingSource] = useState<IptvSource | null>(null);
+  const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
+  const [scheduleSeed, setScheduleSeed] = useState<ScheduleChannelSeed | null>(null);
 
   // A 403 from `/iptv/sources` means the whole IPTV feature is disabled.
   const iptvDisabled =
@@ -587,6 +594,21 @@ export function IptvPage(): React.JSX.Element {
                   >
                     录制此频道
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<CalendarClock size={12} />}
+                    onClick={() => {
+                      setScheduleSeed({
+                        name: selectedChannel.name,
+                        url: selectedChannel.url,
+                        channelId: selectedChannel.id,
+                      });
+                      setScheduleDialogOpen(true);
+                    }}
+                  >
+                    定时录制
+                  </Button>
                   {isDesktop() ? (
                     <Button
                       size="sm"
@@ -843,6 +865,15 @@ export function IptvPage(): React.JSX.Element {
             .catch((error: Error) => toast.error('删除订阅源失败', error.message));
         }}
         onCancel={() => setDeletingSource(null)}
+      />
+
+      <ScheduleDialog
+        open={scheduleDialogOpen}
+        onClose={() => {
+          setScheduleDialogOpen(false);
+          setScheduleSeed(null);
+        }}
+        initial={scheduleSeed}
       />
     </div>
   );

@@ -263,6 +263,43 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX task_presets_user_idx ON task_presets(user_id);
     `,
   },
+  {
+    name: '002-scheduled-recordings',
+    sql: /* sql */ `
+      /* --------------------------- scheduled recordings ------------------------- */
+      CREATE TABLE scheduled_recordings (
+        id                  TEXT PRIMARY KEY,
+        user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name                TEXT NOT NULL,
+        description         TEXT,
+        url                 TEXT NOT NULL,
+        channel_id          TEXT,
+        schedule_type       TEXT NOT NULL
+                            CHECK (schedule_type IN ('once','daily','weekly','cron')),
+        run_at              TEXT,
+        time_of_day         TEXT,
+        days_of_week_json   TEXT,
+        cron_expr           TEXT,
+        timezone            TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        duration_seconds    INTEGER NOT NULL DEFAULT 3600,
+        group_id            TEXT REFERENCES task_groups(id) ON DELETE SET NULL,
+        preset_id           TEXT REFERENCES task_presets(id) ON DELETE SET NULL,
+        options_json        TEXT NOT NULL DEFAULT '{}',
+        is_enabled          INTEGER NOT NULL DEFAULT 1,
+        next_run_at         TEXT,
+        last_run_at         TEXT,
+        last_task_id        TEXT,
+        last_status         TEXT
+                            CHECK (last_status IS NULL OR last_status IN ('queued','success','failed','skipped')),
+        last_error          TEXT,
+        created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE INDEX scheduled_recordings_user_idx ON scheduled_recordings(user_id);
+      CREATE INDEX scheduled_recordings_due_idx
+        ON scheduled_recordings(is_enabled, next_run_at);
+    `,
+  },
 ];
 
 export interface MigrationResult {

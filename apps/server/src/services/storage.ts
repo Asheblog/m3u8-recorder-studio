@@ -71,12 +71,21 @@ export class StorageService {
     return resolveWithin(this.layout.downloadsDir, ...normalised.split('/'));
   }
 
-  /** Relative storage path for a freshly created file. */
+  /**
+   * Relative storage path for a freshly created file.
+   *
+   * The *file name* segment keeps every character the recorder actually wrote
+   * (spaces, parentheses, CJK) — only characters that are genuinely invalid in a
+   * path segment are replaced. Sanitising with {@link sanitizeSegment} here used
+   * to rewrite `ABN China (720p).ts` into `ABN_China__720p_.ts`, so the DB row
+   * pointed at a path that never existed on disk and every download of such a
+   * file failed with `File is no longer on disk`.
+   */
   relativePathFor(userId: string, taskId: string, fileName: string): string {
     return path.posix.join(
       sanitizeSegment(userId),
       sanitizeSegment(taskId),
-      sanitizeSegment(fileName),
+      sanitizeStoredFileName(fileName),
     );
   }
 
@@ -330,6 +339,30 @@ export class StorageService {
 export function sanitizeSegment(value: string): string {
   const cleaned = String(value).replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_');
   return cleaned.length === 0 ? '_' : cleaned.slice(0, 128);
+}
+
+/**
+ * Make an arbitrary file name safe to use as **one** path segment while keeping
+ * it recognisable.
+ *
+ * Unlike {@link sanitizeSegment} (which is for opaque ids), this deliberately
+ * preserves Unicode, spaces, parentheses and dots: those are the names the
+ * recorder produces for real channels (`CCTV-1 综合 (1080p).ts`) and rewriting
+ * them would break the download path. Only characters that can change the
+ * meaning of a path are replaced.
+ */
+export function sanitizeStoredFileName(value: string): string {
+  const base = String(value).split(/[\\/]/).pop() ?? '';
+  const cleaned = base
+    // eslint-disable-next-line no-control-regex -- NUL and other control chars are invalid in paths
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/^[.\s]+/, '')
+    .trim();
+  if (cleaned.length === 0 || cleaned === '.' || cleaned === '..') return 'recording';
+  // Windows refuses trailing dots/spaces; trim them so the same path works there.
+  const trimmed = cleaned.replace(/[.\s]+$/, '');
+  const result = trimmed.length === 0 ? 'recording' : trimmed;
+  return result.length > 240 ? result.slice(0, 240) : result;
 }
 
 /** Best-effort MIME type from an extension. */

@@ -23,17 +23,20 @@ import type {
   AuthUser,
   BatchCreateTasks,
   CreateGroup,
+  CreateScheduledRecording,
   CreateTask,
   CreateTaskPreset,
   GroupIptvAccess,
   IptvChannel,
   IptvSource,
   MediaFile,
+  ScheduledRecording,
   SystemSettings,
   TaskGroup,
   TaskPreset,
   TaskRecord,
   UpdateGroupIptvAccess,
+  UpdateScheduledRecording,
   UpdateSystemSettings,
   UserGroup,
 } from '@m3u8-studio/shared';
@@ -46,6 +49,7 @@ import {
   iptvApi,
   iptvAdminApi,
   presetsApi,
+  schedulesApi,
   taskGroupsApi,
   tasksApi,
   type AdminFileListParams,
@@ -56,6 +60,7 @@ import {
   type CleanTempResult,
   type FileListParams,
   type IptvAccess,
+  type RunScheduleNowResult,
   type TaskListParams,
   type TaskLogsResponse,
   type TaskStats,
@@ -164,17 +169,28 @@ export function useRetryTask(): UseMutationResult<TaskRecord, Error, string> {
   });
 }
 
-export function useDeleteTask(): UseMutationResult<void, Error, string> {
+export function useDeleteTask(): UseMutationResult<
+  void,
+  Error,
+  string | { id: string; deleteFiles?: boolean }
+> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => tasksApi.remove(id),
-    onSuccess: (_result, id) => {
+    mutationFn: (input: string | { id: string; deleteFiles?: boolean }) => {
+      const id = typeof input === 'string' ? input : input.id;
+      const deleteFiles = typeof input === 'string' ? false : input.deleteFiles === true;
+      return tasksApi.remove(id, { deleteFiles });
+    },
+    onSuccess: (_result, input) => {
+      const id = typeof input === 'string' ? input : input.id;
       forgetTaskCache(id);
       queryClient.removeQueries({ queryKey: queryKeys.tasks.detail(id) });
       queryClient.removeQueries({ queryKey: queryKeys.tasks.logs(id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.stats });
       void queryClient.invalidateQueries({ queryKey: queryKeys.auth.quota });
+      // A physical delete also changes the media library.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.all });
     },
   });
 }
@@ -469,6 +485,19 @@ export function useDeleteIptvSource(): UseMutationResult<void, Error, string> {
   });
 }
 
+/** Import the built-in subscriptions shipped with this build (idempotent). */
+export function useSeedDefaultIptvSources(): UseMutationResult<
+  { added: number; sources: IptvSource[] },
+  Error,
+  void
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => iptvAdminApi.seedDefaults(),
+    onSuccess: () => invalidateIptvAll(queryClient),
+  });
+}
+
 export function useIptvAccess(): UseQueryResult<IptvAccess> {
   return useQuery({
     queryKey: queryKeys.iptv.access,
@@ -752,6 +781,80 @@ export function useUpdateSystemSettings(): UseMutationResult<
       void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.access });
       void queryClient.invalidateQueries({ queryKey: ['iptv', 'channels'] });
       void queryClient.invalidateQueries({ queryKey: ['iptv', 'groups'] });
+    },
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* 定时录制 (scheduled recordings)                                            */
+/* -------------------------------------------------------------------------- */
+
+export function useSchedules(
+  params: { all?: boolean } = {},
+): UseQueryResult<ScheduledRecording[]> {
+  const all = params.all === true;
+  return useQuery({
+    queryKey: queryKeys.schedules.list({ all }),
+    queryFn: () => schedulesApi.list({ all }),
+    // The scheduler advances `nextRunAt` server-side; a short stale time keeps the
+    // "下次执行" column honest without a dedicated push frame.
+    staleTime: 10_000,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useCreateSchedule(): UseMutationResult<
+  ScheduledRecording,
+  Error,
+  CreateScheduledRecording
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateScheduledRecording) => schedulesApi.create(body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all });
+    },
+  });
+}
+
+export function useUpdateSchedule(): UseMutationResult<
+  ScheduledRecording,
+  Error,
+  { id: string; patch: UpdateScheduledRecording }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: UpdateScheduledRecording }) =>
+      schedulesApi.update(id, patch),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all });
+    },
+  });
+}
+
+export function useDeleteSchedule(): UseMutationResult<void, Error, string> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => schedulesApi.remove(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all });
+    },
+  });
+}
+
+export function useRunScheduleNow(): UseMutationResult<
+  RunScheduleNowResult,
+  Error,
+  { id: string; durationSeconds?: number }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, durationSeconds }: { id: string; durationSeconds?: number }) =>
+      schedulesApi.runNow(id, durationSeconds),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.stats });
     },
   });
 }

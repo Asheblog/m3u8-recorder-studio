@@ -27,6 +27,7 @@ import type {
   HealthProbeResult,
   LocalPlayerAvailability,
   PlayerKind,
+  SaveFileChoice,
   ServerUrlValidation,
   StreamForgeDesktopBridge,
   WindowStateEvent,
@@ -479,6 +480,22 @@ export function onDesktopSettingsChange(
 
 export const desktopFiles = {
   /**
+   * Ask the OS for a target location (native "Save as…" dialog).
+   *
+   * Returns `null` in a plain browser, on cancel, and when the bridge predates
+   * this method — callers should fall back to a normal browser download.
+   */
+  async chooseSaveFile(defaultFileName?: string | null): Promise<SaveFileChoice | null> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.chooseSaveFile !== 'function') return null;
+    try {
+      return await bridge.chooseSaveFile(defaultFileName ?? null);
+    } catch {
+      return null;
+    }
+  },
+
+  /**
    * Stream a ticketed download to the local archive folder.
    *
    * The main process performs the request itself — the ticket URL from
@@ -613,6 +630,7 @@ export type {
   HealthProbeResult,
   LocalPlayerAvailability,
   PlayerKind,
+  SaveFileChoice,
   ServerUrlValidation,
   StreamForgeDesktopBridge,
   WindowStateEvent,

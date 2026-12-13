@@ -5,6 +5,7 @@
 
 import type { LucideIcon } from 'lucide-react';
 import {
+  CalendarClock,
   FolderDown,
   LayoutDashboard,
   Radio,
@@ -58,6 +59,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
     icon: FolderDown,
     mobile: true,
     description: '成品文件与存储配额',
+  },
+  {
+    to: '/schedules',
+    label: '定时录制',
+    shortLabel: '定时',
+    icon: CalendarClock,
+    description: '按时间表自动录制直播频道',
   },
   {
     to: '/admin',

@@ -18,6 +18,7 @@ import fileRoutes from './routes/files.js';
 import iptvRoutes from './routes/iptv.js';
 import adminRoutes from './routes/admin.js';
 import presetRoutes, { taskGroupAliasRoutes } from './routes/presets.js';
+import scheduleRoutes from './routes/schedules.js';
 
 /**
  * Fastify application factory.
@@ -243,6 +244,7 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
   await app.register(presetRoutes, { prefix: `${API_PREFIX}/presets`, ctx });
   await app.register(fileRoutes, { prefix: `${API_PREFIX}/files`, ctx });
   await app.register(iptvRoutes, { prefix: `${API_PREFIX}/iptv`, ctx });
+  await app.register(scheduleRoutes, { prefix: `${API_PREFIX}/schedules`, ctx });
   await app.register(adminRoutes, { prefix: `${API_PREFIX}/admin`, ctx });
 
   // Static assets are served from the root, after the API routes so an API path
