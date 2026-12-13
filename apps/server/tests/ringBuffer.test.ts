@@ -191,4 +191,70 @@ describe('LogRingBuffer', () => {
     logs.appendChunk('Vid 50% 1.0MBps\n');
     expect(logs.toArray()).toEqual(['Vid 50% 1.0MBps']);
   });
+
+  /*
+   * The cases below are verbatim captures from a production container recording a
+   * real IPTV channel. `N_m3u8DL-RE` writes its INFO/WARN lines and its live
+   * progress frames into the same physical line, so a strict `^...$` matcher on
+   * `WARN : Live stream found` never fired — which is what left `isLive: false` and
+   * turned a manual stop into "cancelled" with no file.
+   */
+  it('splits glued INFO/WARN sentences off a previous line', () => {
+    const logs = new LogRingBuffer({ capacity: 40 });
+    logs.appendChunk(
+      '13:01:36.153 INFO : Vid Kbps | 20 Segments | ~01m20s' +
+        '13:01:36.153 WARN : Live stream found' +
+        '13:01:36.154 INFO : Selected streams:\n',
+    );
+    expect(logs.toArray()).toEqual([
+      '13:01:36.153 INFO : Vid Kbps | 20 Segments | ~01m20s',
+      '13:01:36.153 WARN : Live stream found',
+      '13:01:36.154 INFO : Selected streams:',
+    ]);
+  });
+
+  it('splits a live progress frame glued onto a WARN line', () => {
+    const logs = new LogRingBuffer({ capacity: 40 });
+    logs.appendChunk(
+      '13:01:36.154 WARN : set refresh interval to 28 seconds' +
+        'Vid Kbps 00m00s/01m00s 0/15 Recording   0% -\n',
+    );
+    expect(logs.toArray()).toEqual([
+      '13:01:36.154 WARN : set refresh interval to 28 seconds',
+      'Vid Kbps 00m00s/01m00s 0/15 Recording   0% -',
+    ]);
+  });
+
+  it('separates a progress frame, an INFO line and another frame', () => {
+    const logs = new LogRingBuffer({ capacity: 40 });
+    logs.appendChunk(
+      'Vid Kbps 00m00s/01m00s 0/15 Recording   0% 175.37KBps' +
+        '13:01:37.572 WARN : Reading media info...' +
+        'Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps\n',
+    );
+    expect(logs.toArray()).toEqual([
+      'Vid Kbps 00m00s/01m00s 0/15 Recording   0% 175.37KBps',
+      '13:01:37.572 WARN : Reading media info...',
+      'Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps',
+    ]);
+  });
+
+  it('splits a progress frame glued onto an INFO codec line', () => {
+    const logs = new LogRingBuffer({ capacity: 40 });
+    logs.appendChunk(
+      '13:01:37.761 INFO : [0x100]: Video, h264 (High), 1280x720, 30 fps' +
+        'Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps\n',
+    );
+    const lines = logs.toArray();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe('13:01:37.761 INFO : [0x100]: Video, h264 (High), 1280x720, 30 fps');
+    expect(lines[1]).toBe('Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps');
+  });
+
+  it('never splits a VOD frame that merely contains a title', () => {
+    const logs = new LogRingBuffer({ capacity: 40 });
+    // `Vid Kbps | 20 Segments` has no `NNmNNs/` counter, so it must stay intact.
+    logs.appendChunk('13:01:36.153 INFO : Vid Kbps | 20 Segments | ~01m20s\n');
+    expect(logs.toArray()).toEqual(['13:01:36.153 INFO : Vid Kbps | 20 Segments | ~01m20s']);
+  });
 });

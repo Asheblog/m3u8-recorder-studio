@@ -826,7 +826,17 @@ export function useUpdateSchedule(): UseMutationResult<
   return useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: UpdateScheduledRecording }) =>
       schedulesApi.update(id, patch),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      // Write the server's answer straight into the list cache: a pause/enable click
+      // must flip the switch immediately, and waiting for the invalidation refetch
+      // left the badge showing the old value for a moment.
+      queryClient.setQueriesData<ScheduledRecording[]>(
+        { queryKey: queryKeys.schedules.all },
+        (current) => {
+          if (!Array.isArray(current)) return current;
+          return current.map((row) => (row.id === updated.id ? updated : row));
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: queryKeys.schedules.all });
     },
   });

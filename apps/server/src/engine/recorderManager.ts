@@ -120,7 +120,7 @@ const TRANSFER_RE = /(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([K
  * command echo) and marked every task as muxing immediately.
  */
 const MERGE_START_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+Muxing to\s/;
-const LIVE_START_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+Live stream found\s*$/;
+const LIVE_START_RE = /\bWARN\s*:\s+(?:Live stream found|set refresh interval to \d+ seconds)\b/;
 /** Minimum speed delta worth a websocket frame (~256 KiB/s). */
 const SPEED_EMIT_STEP_BYTES = 256 * 1024;
 
@@ -850,7 +850,11 @@ export class RecorderManager {
     // A concurrent delete can take priority while the output probe is pending.
     const reason = entry.stopReason;
     if (reason !== null) {
-      if ((reason === 'user' || reason === 'admin') && entry.liveStartedAt !== null && entry.liveMerge && produced !== undefined) {
+      if ((reason === 'user' || reason === 'admin') && entry.liveMerge && produced !== undefined) {
+        // A manual stop of a real-time-merged capture keeps the playable file. The
+        // `liveStartedAt` flag is deliberately not required any more: it is derived
+        // from a single startup log line, and losing a finished recording because
+        // that line was truncated would be unacceptable.
         this.finalizeProducedFile(taskId, row, produced);
       } else if (!this.disposed) {
         this.finishTask(taskId, row.userId, 'cancelled', {

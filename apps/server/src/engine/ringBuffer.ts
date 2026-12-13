@@ -106,6 +106,29 @@ const PROGRESS_LINE_RE = /^\s*(?:[│┃]\s*)?(?:Recording|Waiting|Vid|Aud|Sub)\
 // eslint-disable-next-line no-control-regex -- terminal cursor movement and repaint boundaries
 const LINE_BOUNDARY = /\r\n|\r|\n|\u001b\[[0-9;]*[ABCDEFGHJKSTf]/;
 
+/**
+ * A `HH:MM:SS.mmm LEVEL :` prefix, e.g. `13:01:37.572 WARN : Reading media info...`.
+ *
+ * `N_m3u8DL-RE` writes these with its own line breaks, but the progress renderer
+ * sometimes emits the next one on the same physical line as a `Recording`/`Vid`
+ * frame, which glued an INFO/WARN sentence onto a progress bar. Splitting before the
+ * timestamp keeps every message on its own line.
+ */
+const LOG_PREFIX_BOUNDARY = /(?<=\S)(?=\d{2}:\d{2}:\d{2}\.\d{3}\s+(?:TRACE|DBUG|INFO|WARN|ERRO|FATL)\s*:)/g;
+
+/**
+ * A live progress header glued onto the previous line, e.g.
+ *
+ * ```
+ * 13:01:36.154 WARN : set refresh interval to 28 secondsVid Kbps 00m00s/01m00s 0/15 Recording 0% -
+ * ```
+ *
+ * The `\d{2}m\d{2}s/` part is what makes this specific to the live renderer: a
+ * VOD frame reads `Vid 1280x720 | 1.0MB / 9.9MB (10.0%)`, which never matches, so
+ * this boundary cannot split an ordinary download into pieces.
+ */
+const LIVE_PROGRESS_BOUNDARY = /(?<=\S)(?=(?:Vid|Aud|Sub)\s+\S+\s+\d{2}m\d{2}s\/)/g;
+
 /** Bounded log of complete lines; incomplete text and ANSI escapes wait for the next chunk. */
 export class LogRingBuffer {
   private readonly ring: RingBuffer<string>;
@@ -175,11 +198,15 @@ export class LogRingBuffer {
       // eslint-disable-next-line no-control-regex -- ANSI stripping is the point
       const withoutAnsi = raw.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
       for (const chunk of withoutAnsi.split(PROGRESS_BOUNDARY)) {
-        const line = this.sanitise(chunk);
-        if (line === null || (line === this.lastLine && PROGRESS_LINE_RE.test(line))) continue;
-        this.lastLine = line;
-        this.ring.push(line);
-        produced.push(line);
+        for (const piece of chunk.split(LOG_PREFIX_BOUNDARY)) {
+          for (const segment of piece.split(LIVE_PROGRESS_BOUNDARY)) {
+            const line = this.sanitise(segment);
+            if (line === null || (line === this.lastLine && PROGRESS_LINE_RE.test(line))) continue;
+            this.lastLine = line;
+            this.ring.push(line);
+            produced.push(line);
+          }
+        }
       }
     }
     return produced;

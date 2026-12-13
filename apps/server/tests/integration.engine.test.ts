@@ -60,6 +60,67 @@ describe('recording progress', () => {
     }
   }, 15_000);
 
+  it('detects a live stream whose log lines are physically glued together', async () => {
+    // End-to-end regression for the production capture: the recorder writes
+    // `...~01m20s13:01:36.153 WARN : Live stream found13:01:36.154 INFO : ...` and
+    // `...28 secondsVid Kbps 00m00s/01m00s 0/15 Recording 0% -` on one physical line.
+    // Before the ring buffer split those, `isLive` stayed false and a manual stop
+    // produced `cancelled` with no file.
+    const running = await createHarness({ gluedLiveRecorder: true });
+    try {
+      const session = await login(running.app, 'admin', running.adminPassword);
+      const { recorder, storage } = running.owned.ctx;
+      const { task } = recorder.enqueue({
+        userId: session.userId,
+        url: 'https://93.184.215.14/live-stream.m3u8',
+        options: { liveRealTimeMerge: true },
+      });
+      const getTask = async () =>
+        (
+          await running.app.inject({
+            method: 'GET',
+            url: '/api/tasks/' + task.id,
+            headers: auth(session.accessToken),
+          })
+        ).json<{ isLive: boolean; status: string; progress: number; downloadedBytes: number }>();
+
+      await waitFor(async () => (await getTask()).isLive === true, 10_000);
+      const live = await getTask();
+      expect(live.status).toBe('running');
+      expect(live.progress).toBe(0);
+
+      // Segments land in the temp tree while the engine merges in real time.
+      const tempDir = storage.userTaskTempDir(session.userId, task.id);
+      fs.writeFileSync(tempDir + '/segment.ts', Buffer.alloc(8192));
+      await waitFor(async () => (await getTask()).downloadedBytes >= 4096, 10_000);
+
+      // A manual stop of a real-time-merged capture must keep the file.
+      const stopped = await running.app.inject({
+        method: 'POST',
+        url: `/api/tasks/${task.id}/stop`,
+        headers: auth(session.accessToken),
+      });
+      expect(stopped.statusCode).toBe(200);
+      await waitFor(async () => {
+        const state = (await getTask()).status;
+        return state === 'completed' || state === 'cancelled' || state === 'failed';
+      }, 15_000);
+
+      const final = await getTask();
+      expect(final.status).toBe('completed');
+
+      const files = await running.app.inject({
+        method: 'GET',
+        url: '/api/files',
+        headers: auth(session.accessToken),
+      });
+      const produced = files.json<Array<{ taskId: string | null }>>().find((f) => f.taskId === task.id);
+      expect(produced).toBeDefined();
+    } finally {
+      await running.close();
+    }
+  }, 40_000);
+
   it('does not overwrite the final byte count when an in-flight live size scan finishes after stop', async () => {
     const running = await createHarness({ hangingRecorder: true });
     try {
