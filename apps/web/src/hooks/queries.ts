@@ -9,7 +9,7 @@
  *     same mutation can be silent in a batch loop and loud in a single action.
  */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import {
   useMutation,
   useQuery,
@@ -70,6 +70,7 @@ import {
 } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { forgetTaskCache } from '@/lib/wsBridge';
+import { useAuthStore } from '@/stores/authStore';
 
 /* -------------------------------------------------------------------------- */
 /* Tasks                                                                     */
@@ -452,13 +453,27 @@ export function useIptvChannelGroups(
 export function useIptvHealthCheckStatus(
   options: { enabled?: boolean } = {},
 ): UseQueryResult<{ job: IptvHealthCheckJob | null }> {
-  return useQuery({
-    queryKey: queryKeys.iptv.healthCheck,
-    queryFn: () => iptvApi.getHealthCheck(),
-    enabled: options.enabled ?? true,
+  const queryClient = useQueryClient();
+  const userId = useAuthStore((state) => state.user?.id ?? null);
+  const enabled = options.enabled ?? true;
+  const result = useQuery({
+    queryKey: queryKeys.iptv.healthCheck(userId),
+    queryFn: ({ signal }) => iptvApi.getHealthCheck(signal),
+    enabled,
     staleTime: 0,
     refetchInterval: (query) => (query.state.data?.job?.status === 'running' ? 1_000 : false),
   });
+  const id = result.data?.job?.id;
+  const status = result.data?.job?.status;
+  const excluded = result.data?.job?.excluded ?? 0;
+  useEffect(() => {
+    // Counts and badges are in separate queries; refresh after persisted
+    // exclusions or any terminal snapshot (including partial results).
+    if (enabled && id !== undefined && (excluded > 0 || status !== 'running')) {
+      invalidateIptvAll(queryClient);
+    }
+  }, [queryClient, enabled, id, status, excluded]);
+  return result;
 }
 
 /** Start a sweep. `excludeUnavailable` defaults to `true` on the server. */
@@ -468,25 +483,29 @@ export function useStartIptvHealthCheck(): UseMutationResult<
   Partial<StartIptvHealthCheck>
 > {
   const queryClient = useQueryClient();
+  const userId = useAuthStore((state) => state.user?.id ?? null);
   return useMutation({
     mutationFn: (body: Partial<StartIptvHealthCheck>) => iptvApi.startHealthCheck(body),
-    onSuccess: (job) => {
-      // Seed the poll key immediately so the banner appears without a round-trip.
-      queryClient.setQueryData(queryKeys.iptv.healthCheck, { job });
-      invalidateIptvAll(queryClient);
-    },
+    onSuccess: (job) => setIptvHealthCheckJob(queryClient, userId, job),
   });
 }
 
 export function useCancelIptvHealthCheck(): UseMutationResult<IptvHealthCheckJob, Error, string> {
   const queryClient = useQueryClient();
+  const userId = useAuthStore((state) => state.user?.id ?? null);
   return useMutation({
     mutationFn: (jobId: string) => iptvApi.cancelHealthCheck(jobId),
-    onSuccess: (job) => {
-      queryClient.setQueryData(queryKeys.iptv.healthCheck, { job });
-      invalidateIptvAll(queryClient);
-    },
+    onSuccess: (job) => setIptvHealthCheckJob(queryClient, userId, job),
   });
+}
+
+async function setIptvHealthCheckJob(
+  queryClient: ReturnType<typeof useQueryClient>, userId: string | null, job: IptvHealthCheckJob,
+): Promise<void> {
+  const queryKey = queryKeys.iptv.healthCheck(userId);
+  // A poll started before the mutation must not overwrite the newer snapshot.
+  await queryClient.cancelQueries({ queryKey, exact: true });
+  queryClient.setQueryData(queryKey, { job });
 }
 
 /** Undo an exclusion pass for one source. */

@@ -15,7 +15,8 @@
  *   2. pick the asset that matches the install kind (NSIS vs portable)
  *   3. compare semver against `app.getVersion()`
  *   4. stream the `.exe` to disk, hashing while it streams
- *   5. verify SHA-256, then launch the installer detached
+ *   5. verify SHA-256, then either launch the NSIS installer detached (quit on
+ *      spawn) or, for a portable build, reveal the new `.exe` for the user to run
  *
  * ## Hardening
  *
@@ -26,8 +27,8 @@
  *   file instead of leaving a half-written installer next to the app.
  * - The final path is re-validated with `assertPathInsideDir`, so a hostile asset
  *   name (`..\\..\\Windows\\System32\\x.exe`) cannot escape the updates folder.
- * - The installer is spawned with `shell: false` and **without** `/S`: this repo
- *   builds a non-oneClick NSIS installer, and a silent run would finish without
+ * - The NSIS installer is spawned with `shell: false` and **without** `/S`: this
+ *   repo builds a non-oneClick installer, and a silent run would finish without
  *   relaunching StreamForge. Interactive launch lets the wizard's Finish page
  *   start the new version.
  */
@@ -133,6 +134,8 @@ export interface DesktopUpdaterOptions {
   readonly emitState?: (state: DesktopUpdateState) => void;
   /** Test hook: replaces `spawn(downloadedPath, …)`. */
   readonly launchInstaller?: (filePath: string) => Promise<void>;
+  /** Select the downloaded portable executable in Explorer. */
+  readonly revealInstaller: (filePath: string) => void;
   /** Quit the app so the installer can replace the executable. */
   readonly quitApp: () => void;
   /** Progress throttle for `emitState` while downloading. */
@@ -904,6 +907,13 @@ export class DesktopUpdater {
     if (!existsSync(installerPath)) {
       this.setState({ status: 'available', downloadedPath: null, downloadedBytes: 0, percent: null });
       throw new Error('The downloaded installer disappeared from disk. Please download it again.');
+    }
+
+    // The portable app would race the old instance for the single-instance lock.
+    // Reveal the verified file so the user can start it after quitting this app.
+    if (this.options.installKind === 'portable') {
+      this.options.revealInstaller(installerPath);
+      return;
     }
 
     const launch = this.options.launchInstaller ?? ((filePath: string) => spawnDetached(filePath));

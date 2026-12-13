@@ -52,7 +52,6 @@ export interface UpdateStoreState {
 }
 
 export interface UpdateStoreActions {
-  setState: (state: DesktopUpdateState | null) => void;
   openDialog: () => void;
   closeDialog: () => void;
   skipVersion: (version: string) => void;
@@ -68,8 +67,6 @@ export const useUpdateStore = create<UpdateStoreState & UpdateStoreActions>((set
   skippedVersion: readSkippedVersion(),
   promptedVersion: null,
   busy: false,
-
-  setState: (state) => set({ state }),
 
   openDialog: () => set({ dialogOpen: true }),
 
@@ -115,7 +112,7 @@ export const useUpdateStore = create<UpdateStoreState & UpdateStoreActions>((set
       const next = await desktopUpdater.download();
       if (next !== null) set({ state: next });
       if (next?.status === 'downloaded') {
-        toast.success('更新已下载', `v${next.latestVersion ?? ''} · 可立即安装`);
+        toast.success('更新已下载', `v${next.latestVersion ?? ''} · 新版本已就绪`);
       } else if (next?.status === 'error') {
         toast.error('下载更新失败', next.error ?? undefined);
       }
@@ -132,9 +129,15 @@ export const useUpdateStore = create<UpdateStoreState & UpdateStoreActions>((set
   },
 
   installNow: async () => {
-    const ok = await desktopUpdater.install();
-    if (!ok) {
-      toast.error('无法启动安装程序', '请稍后重试，或前往发布页手动下载');
+    if (get().busy) return;
+    const portable = get().state?.installKind === 'portable';
+    set({ busy: true });
+    try {
+      if (!(await desktopUpdater.install())) {
+        toast.error(portable ? '无法打开更新文件夹' : '无法启动安装程序', '请稍后重试，或前往发布页手动下载');
+      }
+    } finally {
+      set({ busy: false });
     }
   },
 }));
@@ -163,8 +166,6 @@ export function __resetUpdateStoreForTests(): void {
 export function connectDesktopUpdater(): () => void {
   if (!desktopUpdater.isSupported()) return () => undefined;
 
-  const { setState } = useUpdateStore.getState();
-
   const apply = (next: DesktopUpdateState | null): void => {
     if (next === null) return;
     useUpdateStore.setState({ state: next });
@@ -180,11 +181,19 @@ export function connectDesktopUpdater(): () => void {
     useUpdateStore.setState({ promptedVersion: latest, dialogOpen: true });
   };
 
-  void desktopUpdater.getState().then(apply);
-  const unsubscribe = desktopUpdater.onStateChange(apply);
+  let connected = true;
+  let receivedEvent = false;
+  const unsubscribe = desktopUpdater.onStateChange((next) => {
+    receivedEvent = true;
+    apply(next);
+  });
+  void desktopUpdater.getState().then((next) => {
+    if (connected && !receivedEvent) apply(next);
+  });
 
   return () => {
+    connected = false;
     unsubscribe();
-    setState(null);
+    useUpdateStore.setState({ state: null, dialogOpen: false });
   };
 }

@@ -448,8 +448,9 @@ export const iptvApi = {
   },
 
   /** Latest sweep for this account (`job: null` before the first one). */
-  getHealthCheck(): Promise<{ job: IptvHealthCheckJob | null }> {
+  getHealthCheck(signal?: AbortSignal): Promise<{ job: IptvHealthCheckJob | null }> {
     return apiClient.get<{ job: IptvHealthCheckJob | null }>(endpoints.iptv.healthCheck, {
+      signal,
       timeoutMs: 15_000,
     });
   },

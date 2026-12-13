@@ -252,6 +252,7 @@ describe('DesktopUpdater (loopback HTTP)', () => {
       releaseApiUrl: `${base}/release`,
       allowLoopbackForTests: true,
       quitApp: () => {},
+      revealInstaller: vi.fn(),
       progressIntervalMs: 10,
       ...overrides,
     });
@@ -330,6 +331,95 @@ describe('DesktopUpdater (loopback HTTP)', () => {
     expect(quitApp).toHaveBeenCalledTimes(1);
   });
 
+  it('waits for the installer to spawn before quitting the app', async () => {
+    // The install must not quit until the new process is actually up: quitting
+    // first would let the installer relaunch into a half-released single-instance
+    // lock. This pins the await ordering across the NSIS path.
+    const events: string[] = [];
+    let finishSpawn!: () => void;
+    const updater = makeUpdater({
+      launchInstaller: () =>
+        new Promise<void>((resolve) => {
+          finishSpawn = () => {
+            events.push('spawned');
+            resolve();
+          };
+        }),
+      quitApp: () => {
+        events.push('quit');
+      },
+    });
+
+    await updater.checkForUpdates();
+    const downloaded = await updater.downloadUpdate();
+    expect(downloaded.status).toBe('downloaded');
+
+    const installing = updater.installUpdate();
+    await Promise.resolve();
+    expect(events).toEqual([]);
+
+    finishSpawn();
+    await installing;
+    expect(events).toEqual(['spawned', 'quit']);
+  });
+
+  it('portable: stages and reveals the new exe without relaunching this instance', async () => {
+    // A portable build is a standalone .exe the user runs directly. Relaunching it
+    // from inside the running instance races the single-instance lock (the new
+    // portable starts while this one is still shutting down, sees the lock held,
+    // and self-quits), leaving the app dead. So the portable path must NOT launch
+    // the new exe or quit; it reveals the downloaded file and lets the user start
+    // it once this instance is closed.
+    scenario.release = {
+      tag_name: 'v2.2.0',
+      name: 'StreamForge 2.2.0',
+      body: 'notes',
+      html_url: 'https://github.com/Asheblog/m3u8-recorder-studio/releases/tag/v2.2.0',
+      published_at: '2026-02-01T00:00:00Z',
+      draft: false,
+      prerelease: false,
+      assets: [
+        {
+          name: 'StreamForge-2.2.0-x64-portable.exe',
+          browser_download_url: `${base}/download/StreamForge-2.2.0-x64-portable.exe`,
+          size: goodBuffer.length,
+        },
+        { name: 'SHA256SUMS.txt', browser_download_url: `${base}/SHA256SUMS.txt` },
+      ],
+    };
+    scenario.checksums = `${goodHash}  StreamForge-2.2.0-x64-portable.exe\n`;
+
+    const portableDir = mkdtempSync(path.join(os.tmpdir(), 'sf-portable-'));
+    const launched: string[] = [];
+    const revealed: string[] = [];
+    const quitApp = vi.fn();
+    const updater = makeUpdater({
+      installKind: 'portable',
+      portableDir,
+      launchInstaller: async (filePath: string) => {
+        launched.push(filePath);
+      },
+      revealInstaller: (filePath) => {
+        revealed.push(filePath);
+      },
+      quitApp,
+    });
+
+    try {
+      await updater.checkForUpdates();
+      const downloaded = await updater.downloadUpdate();
+      expect(downloaded.status).toBe('downloaded');
+      expect(downloaded.downloadedPath?.startsWith(path.resolve(portableDir))).toBe(true);
+
+      await updater.installUpdate();
+      expect(launched).toHaveLength(0);
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(revealed).toEqual([downloaded.downloadedPath]);
+    } finally {
+      rmSync(portableDir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses to install before a download has completed', async () => {
     const updater = makeUpdater();
     await updater.checkForUpdates();
@@ -337,14 +427,7 @@ describe('DesktopUpdater (loopback HTTP)', () => {
   });
 
   it('surfaces an error when the release server returns 404', async () => {
-    const updater = new DesktopUpdater({
-      currentVersion: '2.1.0',
-      installKind: 'nsis',
-      updatesDir,
-      releaseApiUrl: `${base}/missing`,
-      allowLoopbackForTests: true,
-      quitApp: () => {},
-    });
+    const updater = makeUpdater({ releaseApiUrl: `${base}/missing` });
     const state = await updater.checkForUpdates();
     expect(state.status).toBe('error');
     expect(state.error).toMatch(/404|No published release/i);

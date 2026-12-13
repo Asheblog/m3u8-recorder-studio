@@ -705,8 +705,8 @@ function LocalSettingsTab() {
             <Switch
               checked={settings.autoCheckUpdates !== false}
               onChange={(checked) => void patch({ autoCheckUpdates: checked })}
-              label="启动时自动检查更新"
-              description="启动客户端时在后台检测最新版本，发现新版本会自动提示升级"
+              label="自动检查更新"
+              description="启动后及运行期间定期检查，发现新版本会提示升级"
             />
           </div>
         </div>

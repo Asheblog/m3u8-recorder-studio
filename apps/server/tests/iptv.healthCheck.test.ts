@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { probeStreamUrl } from '../src/services/iptvHealthChecker.js';
+import { IptvHealthChecker, probeStreamUrl } from '../src/services/iptvHealthChecker.js';
 import * as ssrf from '../src/security/ssrf.js';
 import { SsrfError } from '../src/security/ssrf.js';
 
@@ -185,10 +185,20 @@ describe('probeStreamUrl', () => {
     expect(textResult.error).toMatch(/HLS|#EXTM3U|content type/i);
   });
 
+  it('does not treat reaching the byte cap as evidence of media', async () => {
+    const url = 'https://cdn.example/notice.txt';
+    const { fetchFn } = fakeFetch({
+      [url]: response('Gateway unavailable. '.repeat(1000), {
+        contentType: 'application/octet-stream', finalUrl: url, truncated: true,
+      }),
+    });
+    expect((await probeStreamUrl(url, { allowPrivate: false, timeoutMs: 3000, fetchFn })).online).toBe(false);
+  });
+
   it('classifies a policy block and a DNS failure as hard host failures', async () => {
     const blocked = fakeFetch({
       'https://cdn.example/private.m3u8': new SsrfError(
-        'https://cdn.example',
+        'cdn.example',
         'private 10/8',
         'policy',
       ),
@@ -226,6 +236,13 @@ describe('probeStreamUrl', () => {
     expect(result.online).toBe(false);
     expect(result.hardFailure).toBe('connect');
     expect(result.error).toMatch(/refused/i);
+  });
+
+  it('does not attribute a redirect-target lookup failure to the original host', async () => {
+    const url = 'https://cdn.example/live/redirect';
+    const { fetchFn } = fakeFetch({ [url]: new SsrfError('other.example', 'DNS lookup failed', 'dns') });
+    const result = await probeStreamUrl(url, { allowPrivate: false, timeoutMs: 3000, fetchFn });
+    expect(result).toMatchObject({ online: false, hardFailure: null });
   });
 });
 
@@ -309,6 +326,83 @@ describe('availability sweep over HTTP', () => {
     return Number(row.n);
   };
 
+  it('keeps a slow active sweep addressable when the finished job history fills', () => {
+    const { dbh, settings } = harness.owned.ctx;
+    const checker = new IptvHealthChecker({
+      dbh, settings,
+      fetchFn: (_url, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+      }),
+    });
+    const viewer = { userId: 'test-admin', isAdmin: true };
+    const params = { ...viewer, sourceId: null, sourceName: null, excludeUnavailable: true, timeoutMs: 1000, concurrency: 1 };
+    const active = checker.start({ ...params, channels: [{
+      id: 'slow-channel', sourceId: 'slow-source', name: 'Slow',
+      url: 'https://slow.example/live', proxyUrl: null,
+    }] });
+    try {
+      const firstFinished = checker.start({ ...params, channels: [] });
+      for (let index = 0; index < 20; index += 1) checker.start({ ...params, channels: [] });
+
+      expect(checker.getJob(firstFinished.id, viewer)).toBeNull();
+      expect(checker.getJob(active.id, viewer)?.status).toBe('running');
+      expect(checker.isSourceChecking('slow-source')).toBe(true);
+      expect(checker.cancel(active.id, viewer).status).toBe('cancelled');
+    } finally {
+      checker.stopAll();
+    }
+  });
+
+  it('reports a rolled-back SQLite batch as failed, without counting an exclusion', async () => {
+    const deadUrl = 'https://write-failure.example/dead.m3u8';
+    const { sourceId, channelIds: [channelId] } = seedChannels('write failure', [{ name: 'Dead', url: deadUrl }]);
+    const sqlite = harness.owned.ctx.dbh.sqlite;
+    sqlite.exec('CREATE TEMP TRIGGER test_health_write_failure BEFORE UPDATE OF health_status ON iptv_channels ' +
+      "BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue(response('gone', { status: 404, finalUrl: deadUrl }));
+    try {
+      const started = await harness.app.inject({ method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken), payload: { sourceId } });
+      expect(started.statusCode).toBe(202);
+      expect(await waitForJob()).toMatchObject({ status: 'failed', checked: 1, offline: 1, excluded: 0 });
+      const row = sqlite.prepare('SELECT health_status FROM iptv_channels WHERE id = ?').get(channelId);
+      expect(row).toEqual({ health_status: 'unknown' });
+      expect(enabledCount(sourceId)).toBe(1);
+    } finally {
+      spy.mockRestore();
+      sqlite.exec('DROP TRIGGER test_health_write_failure');
+    }
+  });
+
+  it('preserves unchanged exclusions on refresh and resets them when the stream changes', async () => {
+    const { sourceId } = seedChannels('persist health', []);
+    let streamUrl = 'https://persist.example/dead.m3u8';
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockImplementation(async (url) =>
+      url === 'https://sources.example/playlist.m3u'
+        ? response('#EXTM3U\n#EXTINF:-1 tvg-id="persist",Dead\n' + streamUrl + '\n', { finalUrl: url })
+        : response('gone', { status: 404, finalUrl: url }),
+    );
+    const refresh = () => harness.app.inject({ method: 'POST', url: '/api/iptv/sources/' + sourceId + '/refresh', headers: auth(adminToken) });
+
+    try {
+      expect((await refresh()).statusCode).toBe(200);
+      const started = await harness.app.inject({ method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken), payload: { sourceId } });
+      expect(started.statusCode).toBe(202);
+      expect(await waitForJob()).toMatchObject({ status: 'completed', excluded: 1 });
+
+      const unchanged = await refresh();
+      expect(unchanged.statusCode).toBe(200);
+      expect(unchanged.json()).toMatchObject({ channelCount: 0, disabledChannelCount: 1 });
+      expect(enabledCount(sourceId)).toBe(0);
+
+      streamUrl = 'https://persist.example/replacement.m3u8';
+      const changed = await refresh();
+      expect(changed.json()).toMatchObject({ channelCount: 1, disabledChannelCount: 0 });
+      expect(enabledCount(sourceId)).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('excludes the dead channel, keeps the live one and updates the source counters', async () => {
     const liveUrl = 'https://live.example/good.m3u8';
     const deadUrl = 'https://live.example/dead.m3u8';
@@ -356,6 +450,13 @@ describe('availability sweep over HTTP', () => {
         .find((entry) => entry.id === ids.sourceId);
       expect(row?.channelCount).toBe(1);
       expect(row?.disabledChannelCount).toBe(1);
+
+      const recheck = await harness.app.inject({
+        method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken),
+        payload: { sourceId: ids.sourceId, includeDisabled: true },
+      });
+      expect(recheck.statusCode).toBe(202);
+      expect(await waitForJob()).toMatchObject({ status: 'completed', offline: 1, excluded: 0 });
 
       const channels = await harness.app.inject({
         method: 'GET',

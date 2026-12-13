@@ -28,6 +28,7 @@ import { Button, IconButton } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Switch } from '@/components/ui/Form';
 import { ConfirmDialog } from '@/components/ui/Overlay';
+import { IptvHealthCheckBanner } from '@/components/iptv/IptvHealthCheckBanner';
 import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
 import { toast } from '@/stores/uiStore';
 
@@ -174,14 +175,8 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
         </Button>
       </div>
 
-      {checking && activeJob !== null ? (
-        <Card className="flex-row items-center gap-2 border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] py-2">
-          <ShieldCheck size={14} className="shrink-0 text-[var(--accent-primary)]" />
-          <p className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-primary)]">
-            正在验证「{activeJob.sourceName ?? '全部订阅源'}」：{activeJob.checked} / {activeJob.total}
-            （可用 {activeJob.online}，已排除 {activeJob.excluded}）
-          </p>
-        </Card>
+      {iptvEnabled && activeJob !== null ? (
+        <IptvHealthCheckBanner job={activeJob} />
       ) : null}
 
       {sources.isPending ? (
@@ -279,7 +274,7 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
                         <IconButton
                           label="快速验证可用性"
                           size="sm"
-                          disabled={!iptvEnabled || !source.isEnabled || checking === true}
+                          disabled={!iptvEnabled || !source.isEnabled || checking || startHealthCheck.isPending}
                           onClick={() => verify(source)}
                         >
                           <ShieldCheck size={12} />

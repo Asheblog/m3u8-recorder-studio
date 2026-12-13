@@ -317,7 +317,7 @@ describe('ServerDrawer — 客户端更新', () => {
     const { updateSettings } = installBridge();
     await openLocalSettings();
 
-    const autoCheck = await screen.findByRole('switch', { name: '启动时自动检查更新' });
+    const autoCheck = await screen.findByRole('switch', { name: '自动检查更新' });
     expect(autoCheck).toHaveAttribute('aria-checked', 'true');
 
     await interact(() => fireEvent.click(autoCheck));

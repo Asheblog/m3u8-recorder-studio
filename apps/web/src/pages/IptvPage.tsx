@@ -30,7 +30,6 @@ import { toast } from '@/stores/uiStore';
 import { ApiError } from '@/lib/apiClient';
 import { iptvApi } from '@/lib/api';
 import {
-  useCancelIptvHealthCheck,
   useDeleteIptvSource,
   useIptvAccess,
   useIptvChannelGroups,
@@ -53,6 +52,7 @@ import { Checkbox, Input, Select } from '@/components/ui/Form';
 import { ConfirmDialog } from '@/components/ui/Overlay';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { HlsPlayer } from '@/components/iptv/HlsPlayer';
+import { IptvHealthCheckBanner } from '@/components/iptv/IptvHealthCheckBanner';
 import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
 import {
   ScheduleDialog,
@@ -324,7 +324,6 @@ export function IptvPage(): React.JSX.Element {
   const deleteSource = useDeleteIptvSource();
   const updateSettings = useUpdateSystemSettings();
   const startHealthCheck = useStartIptvHealthCheck();
-  const cancelHealthCheck = useCancelIptvHealthCheck();
   const restoreChannels = useRestoreIptvSourceChannels();
 
   const [sourceId, setSourceId] = useState<string | null>(null);
@@ -340,7 +339,6 @@ export function IptvPage(): React.JSX.Element {
   const [deletingSource, setDeletingSource] = useState<IptvSource | null>(null);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [scheduleSeed, setScheduleSeed] = useState<ScheduleChannelSeed | null>(null);
-  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
 
   // A 403 from `/iptv/sources` means the whole IPTV feature is disabled.
   const iptvDisabled =
@@ -415,35 +413,6 @@ export function IptvPage(): React.JSX.Element {
         toast.error('恢复失败', error instanceof Error ? error.message : undefined);
       });
   };
-
-  // Excluded channels must leave the grid as soon as they are written, so refresh
-  // the list while the sweep makes progress and once more when it ends.
-  const excludedCount = activeJob?.excluded ?? 0;
-  const jobStatus = activeJob?.status ?? null;
-  const refetchChannels = channels.refetch;
-  const refetchGroups = channelGroups.refetch;
-  const refetchSources = sources.refetch;
-  useEffect(() => {
-    if (excludedCount === 0 && jobStatus !== 'completed') return;
-    void refetchChannels();
-    void refetchGroups();
-    void refetchSources();
-  }, [excludedCount, jobStatus, refetchChannels, refetchGroups, refetchSources]);
-
-  const announcedJobId = useMemo(() => ({ value: null as string | null }), []);
-  useEffect(() => {
-    if (activeJob === null) return;
-    if (activeJob.status !== 'completed' && activeJob.status !== 'cancelled') return;
-    if (activeJob.checked === 0) return;
-    if (announcedJobId.value === activeJob.id) return;
-    announcedJobId.value = activeJob.id;
-    toast.success(
-      activeJob.status === 'completed' ? '频道验证完成' : '已停止验证',
-      `可用 ${activeJob.online} 个 · 不可用 ${activeJob.offline} 个${
-        activeJob.excluded > 0 ? ` · 已排除 ${activeJob.excluded} 个` : ''
-      }`,
-    );
-  }, [activeJob, announcedJobId]);
 
   const channelList = channels.data ?? [];
   const totalChannels = channelGroups.data?.total ?? channelList.length;
@@ -526,7 +495,6 @@ export function IptvPage(): React.JSX.Element {
 
   const totalChecked = checked.size;
   const allVisibleChecked = channelList.length > 0 && channelList.every((channel) => checked.has(channel.id));
-  const showJobBanner = activeJob !== null && (checking || activeJob.id !== dismissedJobId);
   const scopedSource = sourceId === null ? null : visibleSources.find((source) => source.id === sourceId) ?? null;
 
   return (
@@ -768,71 +736,7 @@ export function IptvPage(): React.JSX.Element {
 
           {/* Channel browser ---------------------------------------- */}
           <Card className="order-3 flex min-w-0 flex-col lg:order-3 xl:order-2">
-            {/* Availability sweep banner ----------------------------- */}
-            {showJobBanner && activeJob !== null ? (
-              <div
-                className={cn(
-                  'mb-2 rounded-[var(--radius-md)] border px-2.5 py-2',
-                  checking
-                    ? 'border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]',
-                )}
-                role="status"
-              >
-                <div className="flex items-center gap-1.5">
-                  <ShieldCheck
-                    size={12}
-                    className={checking ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'}
-                  />
-                  <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-[var(--text-primary)]">
-                    {checking ? '正在验证频道可用性' : activeJob.status === 'cancelled' ? '验证已停止' : '验证完成'}
-                    <span className="ml-1 font-normal text-[var(--text-muted)]">
-                      · {activeJob.sourceName ?? '全部订阅源'}
-                    </span>
-                  </p>
-                  {checking ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      loading={cancelHealthCheck.isPending}
-                      onClick={() => {
-                        void cancelHealthCheck
-                          .mutateAsync(activeJob.id)
-                          .catch((error: unknown) =>
-                            toast.error('停止失败', error instanceof Error ? error.message : undefined),
-                          );
-                      }}
-                    >
-                      停止验证
-                    </Button>
-                  ) : (
-                    <IconButton
-                      label="收起验证结果"
-                      size="sm"
-                      onClick={() => setDismissedJobId(activeJob.id)}
-                    >
-                      <X size={11} />
-                    </IconButton>
-                  )}
-                </div>
-
-                <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--status-neutral-soft)]">
-                  <div
-                    className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-300"
-                    style={{
-                      width: `${activeJob.total === 0 ? 0 : Math.min(100, Math.round((activeJob.checked / activeJob.total) * 100))}%`,
-                    }}
-                  />
-                </div>
-
-                <p className="mt-1 text-[10px] tabular-nums text-[var(--text-muted)]">
-                  {activeJob.checked} / {activeJob.total} · 可用 {activeJob.online}
-                  {activeJob.excluded > 0 ? ` · 已排除 ${activeJob.excluded}` : ''}
-                  {activeJob.offline > activeJob.excluded ? ` · 不可用 ${activeJob.offline}` : ''}
-                  {activeJob.error !== null ? ` · ${activeJob.error}` : ''}
-                </p>
-              </div>
-            ) : null}
+            {activeJob !== null ? <IptvHealthCheckBanner job={activeJob} className="mb-2" /> : null}
 
             {/* Filters ---------------------------------------------- */}
             <div className="flex flex-col gap-1.5">

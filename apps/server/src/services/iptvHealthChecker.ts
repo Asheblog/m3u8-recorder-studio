@@ -106,8 +106,8 @@ function looksLikeErrorDocument(body: Buffer, contentType: string): boolean {
  */
 function looksLikeMediaContainer(body: Buffer): boolean {
   if (body.byteLength < 4) return false;
-  // MPEG-TS: the sync byte.
-  if (body[0] === 0x47) return true;
+  // MPEG-TS: the sync byte repeats at the next 188-byte packet boundary.
+  if (body[0] === 0x47 && body[188] === 0x47) return true;
   // FLV
   if (body.subarray(0, 3).toString('latin1') === 'FLV') return true;
   // ISO-BMFF (MP4 / fMP4 / M4S): `ftyp` at offset 4.
@@ -129,11 +129,7 @@ function isMediaContentType(contentType: string): boolean {
   return (
     type.startsWith('video/') ||
     type.startsWith('audio/') ||
-    type === 'application/octet-stream' ||
-    type === 'binary/octet-stream' ||
-    type === 'application/mp2t' ||
-    type === 'application/vnd.apple.mpegurl' ||
-    type === 'application/x-mpegurl'
+    type === 'application/mp2t'
   );
 }
 
@@ -153,11 +149,14 @@ function firstPlaylistUri(playlist: string): string | null {
   return null;
 }
 
-function classifyError(error: unknown): { message: string; hardFailure: StreamProbeHardFailure | null } {
+function classifyError(error: unknown, url: string): { message: string; hardFailure: StreamProbeHardFailure | null } {
   if (error instanceof SsrfError) {
-    if (error.category === 'dns') return { message: 'DNS lookup failed', hardFailure: 'dns' };
+    // Host validation names the rejected host; URL-specific policy failures or
+    // a failed CDN redirect must not condemn the original hostname's siblings.
+    const sameHost = URL.canParse(url) && new URL(url).hostname.replace(/^\[|\]$/g, '') === error.target;
+    if (error.category === 'dns') return { message: 'DNS lookup failed', hardFailure: sameHost ? 'dns' : null };
     if (error.category === 'policy') {
-      return { message: `Blocked: ${error.reason}`.slice(0, 200), hardFailure: 'ssrf' };
+      return { message: `Blocked: ${error.reason}`.slice(0, 200), hardFailure: sameHost ? 'ssrf' : null };
     }
     return { message: 'Invalid stream URL', hardFailure: null };
   }
@@ -186,7 +185,7 @@ function classifyError(error: unknown): { message: string; hardFailure: StreamPr
   const message = error instanceof Error ? error.message : String(error);
   if (/timed? ?out|timeout/i.test(message)) return { message: 'Timed out', hardFailure: 'connect' };
   if (/socket hang up/i.test(message)) return { message: 'Connection closed', hardFailure: 'connect' };
-  return { message: message.slice(0, 200) || 'Probe failed', hardFailure: null };
+  return { message: 'Probe failed', hardFailure: null };
 }
 
 const offline = (
@@ -220,7 +219,7 @@ export async function probeStreamUrl(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   } catch (error) {
-    const classified = classifyError(error);
+    const classified = classifyError(error, url);
     return offline(classified.message, classified.hardFailure);
   }
 
@@ -312,11 +311,7 @@ export async function probeStreamUrl(
 
   /* -- raw / progressive stream ------------------------------------------- */
 
-  if (
-    !response.truncated &&
-    !isMediaContentType(contentType) &&
-    !looksLikeMediaContainer(response.body)
-  ) {
+  if (!isMediaContentType(contentType) && !looksLikeMediaContainer(response.body)) {
     return offline(
       `Unexpected content type "${baseContentType(contentType) || 'none'}"`,
       null,
@@ -434,6 +429,7 @@ export interface IptvHealthCheckerOptions {
 export class IptvHealthChecker {
   private readonly jobs = new Map<string, JobState>();
   private readonly order: string[] = [];
+  private readonly finishedJobs: string[] = [];
   private readonly log: (message: string) => void;
   private readonly fetchFn: typeof safeFetch | undefined;
 
@@ -489,9 +485,7 @@ export class IptvHealthChecker {
     for (const job of this.jobs.values()) {
       if (job.status !== 'running') continue;
       job.controller.abort();
-      job.status = 'cancelled';
-      job.finishedAt = nowIso();
-      this.flush(job);
+      this.finish(job, 'cancelled');
     }
   }
 
@@ -535,7 +529,8 @@ export class IptvHealthChecker {
       lastFlushedAt: Date.now(),
     };
 
-    this.remember(job);
+    this.jobs.set(job.id, job);
+    this.order.push(job.id);
     this.log(
       `[iptv-health] job ${job.id} started: ${job.total} channel(s) / ${items.length} unique stream(s)`,
     );
@@ -546,13 +541,7 @@ export class IptvHealthChecker {
     }
 
     // Fire and forget: the HTTP handler answers 202 with the initial snapshot.
-    void this.run(job, items, params).catch((error: unknown) => {
-      job.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-      job.status = 'failed';
-      job.finishedAt = nowIso();
-      this.flush(job);
-      this.log(`[iptv-health] job ${job.id} failed: ${job.error}`);
-    });
+    void this.run(job, items, params).catch(() => this.fail(job, 'Could not finish the channel health check'));
 
     return this.toSnapshot(job);
   }
@@ -612,7 +601,7 @@ export class IptvHealthChecker {
           // `probeStreamUrl` already maps everything it throws, so this is a
           // last-resort guard (e.g. an aborted signal escaping a custom fetch).
           if (job.controller.signal.aborted) return;
-          result = offline(classifyError(error).message);
+          result = offline(classifyError(error, item.url).message);
         }
 
         this.updateBreaker(breakers, item.hostKey, result);
@@ -668,11 +657,9 @@ export class IptvHealthChecker {
   private record(job: JobState, item: WorkItem, result: StreamProbeResult): void {
     if (job.status !== 'running') return;
 
-    const disabled = job.excludeUnavailable && !result.online;
     job.checked += item.channelIds.length;
     if (result.online) job.online += item.channelIds.length;
     else job.offline += item.channelIds.length;
-    if (disabled) job.excluded += item.channelIds.length;
 
     job.pending.push({
       channelIds: item.channelIds,
@@ -682,30 +669,50 @@ export class IptvHealthChecker {
     });
 
     if (job.pending.length >= FLUSH_EVERY || Date.now() - job.lastFlushedAt >= FLUSH_INTERVAL_MS) {
-      this.flush(job);
+      this.persist(job);
     }
   }
 
   private finish(job: JobState, status: 'completed' | 'cancelled'): void {
+    if (!this.persist(job)) return;
     job.status = status;
     job.finishedAt = nowIso();
-    this.flush(job);
+    this.retainFinished(job);
     this.log(
       `[iptv-health] job ${job.id} ${status}: ${job.online} online / ${job.offline} offline ` +
         `(${job.excluded} excluded) of ${job.total}`,
     );
   }
 
+  private fail(job: JobState, message: string): void {
+    if (job.status !== 'running') return;
+    job.controller.abort();
+    job.pending = [];
+    job.error = message;
+    job.status = 'failed';
+    job.finishedAt = nowIso();
+    this.retainFinished(job);
+    this.log(`[iptv-health] job ${job.id} failed: ${message}`);
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Persistence                                                            */
   /* ---------------------------------------------------------------------- */
 
-  private flush(job: JobState): void {
-    if (job.pending.length === 0) return;
-    const rows = job.pending;
-    job.pending = [];
-    job.lastFlushedAt = Date.now();
+  private persist(job: JobState): boolean {
+    if (job.pending.length === 0) return true;
+    try {
+      job.excluded += this.flush(job);
+      job.pending = [];
+      job.lastFlushedAt = Date.now();
+      return true;
+    } catch {
+      this.fail(job, 'Could not save channel health results');
+      return false;
+    }
+  }
 
+  private flush(job: JobState): number {
     const checkedAt = nowIso();
     const updateChannel = this.options.dbh.sqlite.prepare(
       `UPDATE iptv_channels
@@ -714,13 +721,14 @@ export class IptvHealthChecker {
               last_checked_at = @checkedAt,
               last_check_error = @lastCheckError,
               is_enabled = CASE
-                WHEN @exclude = 0 THEN is_enabled
-                WHEN @healthStatus = 'offline' THEN 0
-                WHEN @healthStatus = 'online' THEN 1
+                WHEN @exclude = 1 AND @healthStatus = 'online' THEN 1
                 ELSE is_enabled
               END,
               updated_at = @checkedAt
         WHERE id = @id`,
+    );
+    const excludeChannel = this.options.dbh.sqlite.prepare(
+      'UPDATE iptv_channels SET is_enabled = 0 WHERE id = ? AND is_enabled = 1',
     );
     const recountSource = this.options.dbh.sqlite.prepare(
       `UPDATE iptv_sources
@@ -733,7 +741,8 @@ export class IptvHealthChecker {
     );
 
     const apply = this.options.dbh.sqlite.transaction(() => {
-      for (const row of rows) {
+      let excluded = 0;
+      for (const row of job.pending) {
         for (const channelId of row.channelIds) {
           updateChannel.run({
             id: channelId,
@@ -743,37 +752,30 @@ export class IptvHealthChecker {
             lastCheckError: row.error,
             exclude: job.excludeUnavailable ? 1 : 0,
           });
+          if (job.excludeUnavailable && !row.online) {
+            excluded += excludeChannel.run(channelId).changes;
+          }
         }
       }
       for (const sourceId of job.sourceIds) {
         recountSource.run({ sourceId, checkedAt });
       }
+      return excluded;
     });
 
-    try {
-      apply();
-    } catch (error) {
-      // A failed batch must never kill the run: the in-memory counters stay
-      // authoritative for the UI and the next flush retries.
-      this.log(
-        `[iptv-health] job ${job.id} failed to persist a batch: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
+    return apply();
   }
 
   /* ---------------------------------------------------------------------- */
   /* Snapshot / retention                                                   */
   /* ---------------------------------------------------------------------- */
 
-  private remember(job: JobState): void {
-    this.jobs.set(job.id, job);
-    this.order.push(job.id);
-    while (this.order.length > MAX_RETAINED_JOBS) {
-      const evicted = this.order.shift();
-      if (evicted !== undefined) this.jobs.delete(evicted);
-    }
+  private retainFinished(job: JobState): void {
+    this.finishedJobs.push(job.id);
+    if (this.finishedJobs.length <= MAX_RETAINED_JOBS) return;
+    const evicted = this.finishedJobs.shift()!;
+    this.jobs.delete(evicted);
+    this.order.splice(this.order.indexOf(evicted), 1);
   }
 
   private toSnapshot(job: JobState): IptvHealthCheckJob {

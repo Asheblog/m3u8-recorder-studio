@@ -620,12 +620,20 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         );
       }
 
-      // Replace the channel set atomically.
+      // Keep health results only when the channel still points at the same stream.
       phase = 'persist';
       const replace = ctx.dbh.sqlite.transaction(() => {
+        const previous = ctx.dbh.db.select().from(iptvChannels)
+          .where(eq(iptvChannels.sourceId, id)).all();
+        const byExternalId = new Map(previous.map((channel) => [channel.externalId, channel]));
         ctx.dbh.db.delete(iptvChannels).where(eq(iptvChannels.sourceId, id)).run();
         let sortOrder = 0;
+        let enabledCount = 0;
         for (const channel of parsed) {
+          const old = byExternalId.get(channel.externalId);
+          const health = old?.url === channel.url ? old : undefined;
+          const isEnabled = health?.isEnabled ?? true;
+          if (isEnabled) enabledCount += 1;
           ctx.dbh.db
             .insert(iptvChannels)
             .values({
@@ -638,7 +646,13 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
               groupTitle: channel.groupTitle,
               tvgId: channel.tvgId,
               category: null,
-              isEnabled: true,
+              isEnabled,
+              ...(health === undefined ? {} : {
+                healthStatus: health.healthStatus,
+                latencyMs: health.latencyMs,
+                lastCheckedAt: health.lastCheckedAt,
+                lastCheckError: health.lastCheckError,
+              }),
               sortOrder,
               createdAt: updatedAt,
               updatedAt,
@@ -649,7 +663,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         ctx.dbh.db
           .update(iptvSources)
           .set({
-            channelCount: parsed.length,
+            channelCount: enabledCount,
             syncStatus: 'success',
             lastSyncedAt: updatedAt,
             lastSyncError: null,
@@ -662,7 +676,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
       const refreshed = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
       if (!refreshed) throw new AppError('NOT_FOUND', 'IPTV source not found');
-      return toIptvSource(refreshed, true);
+      return toIptvSource(refreshed, true, parsed.length - refreshed.channelCount);
     } catch (error) {
       const blocked = error instanceof SsrfError;
       const code = blocked ? 'SSRF_BLOCKED' : error instanceof AppError ? error.code : 'UPSTREAM_ERROR';
@@ -747,8 +761,10 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     const manageableIds = new Set(manageable.map((row) => row.id));
     // A sync deletes and re-inserts every channel row, which would orphan the ids
     // this sweep is about to write. Refuse instead of racing it.
-    const syncing = manageable.find((row) => syncingSources.has(row.id));
-    if (syncing !== undefined && (sourceId === undefined || sourceId === syncing.id)) {
+    const syncing = manageable.find((row) =>
+      (sourceId === undefined || sourceId === row.id) && syncingSources.has(row.id),
+    );
+    if (syncing !== undefined) {
       throw new AppError(
         'CONFLICT',
         `Source "${syncing.name}" is syncing; verify it once the sync finishes`,
@@ -885,6 +901,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
                 SET is_enabled = 1,
                     health_status = 'unknown',
                     latency_ms = NULL,
+                    last_checked_at = NULL,
                     last_check_error = NULL,
                     updated_at = @updatedAt
               WHERE source_id = @sourceId AND is_enabled = 0`,

@@ -115,6 +115,22 @@ afterEach(() => {
 });
 
 describe('UpdateDialog — proactive prompt', () => {
+  it('keeps the newest broadcast when the initial IPC snapshot arrives late', async () => {
+    let resolveSnapshot!: (state: DesktopUpdateState) => void;
+    const snapshot = new Promise<DesktopUpdateState>((resolve) => { resolveSnapshot = resolve; });
+    const handles = installUpdaterBridge(AVAILABLE, { getUpdateState: () => snapshot });
+    render(<UpdateDialog />);
+    stopUpdater = await connect();
+
+    await act(async () => {
+      handles.broadcast({ ...AVAILABLE, status: 'downloading', percent: 42 });
+      resolveSnapshot(AVAILABLE);
+    });
+
+    expect(useUpdateStore.getState().state?.status).toBe('downloading');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
   it('opens by itself when a newer version is discovered', async () => {
     installUpdaterBridge(AVAILABLE);
     render(<UpdateDialog />);
@@ -154,6 +170,45 @@ describe('UpdateDialog — proactive prompt', () => {
 });
 
 describe('UpdateDialog — actions reach the main process', () => {
+  it('reveals a portable update and tells the user how to exit the old version', async () => {
+    const handles = installUpdaterBridge({ ...AVAILABLE, status: 'downloaded', installKind: 'portable' });
+    render(<UpdateDialog />);
+    stopUpdater = await connect();
+
+    fireEvent.click(await screen.findByRole('button', { name: '打开所在文件夹' }));
+
+    expect(screen.queryByRole('button', { name: '立即安装并重启' })).not.toBeInTheDocument();
+    expect(screen.getByText(/从系统托盘选择「退出程序」/)).toBeInTheDocument();
+    await waitFor(() => expect(handles.installUpdate).toHaveBeenCalledOnce());
+  });
+
+  it('no longer offers a download after retrying a check that finds no update', async () => {
+    const failed: DesktopUpdateState = { ...AVAILABLE, status: 'error', assetName: null };
+    installUpdaterBridge(failed, {
+      checkForUpdates: async () => ({ ...failed, status: 'up-to-date', latestVersion: null }),
+    });
+    render(<UpdateDialog />);
+    stopUpdater = await connect();
+    act(() => useUpdateStore.getState().openDialog());
+    fireEvent.click(screen.getByRole('button', { name: '重新检查' }));
+
+    expect(await screen.findByRole('heading', { name: '已是最新版本' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '立即在线升级' })).not.toBeInTheDocument();
+  });
+
+  it('does not launch the installer twice while the first request is pending', async () => {
+    let finishInstall!: () => void;
+    const installUpdate = vi.fn(() => new Promise<void>((resolve) => { finishInstall = resolve; }));
+    installUpdaterBridge({ ...AVAILABLE, status: 'downloaded' }, { installUpdate });
+    render(<UpdateDialog />);
+    stopUpdater = await connect();
+    const button = screen.getByRole('button', { name: '立即安装并重启' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await act(async () => finishInstall());
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+  });
+
   it('starts the download when 立即在线升级 is clicked', async () => {
     const handles = installUpdaterBridge(AVAILABLE);
     render(<UpdateDialog />);

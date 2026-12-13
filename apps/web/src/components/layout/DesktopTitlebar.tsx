@@ -140,7 +140,7 @@ export function DesktopTitlebar({ onOpenServerDrawer }: DesktopTitlebarProps): R
               {updateState.status === 'downloading'
                 ? `下载更新 ${updateState.percent ?? 0}%`
                 : updateState.status === 'downloaded'
-                  ? `点击安装 v${updateState.latestVersion ?? ''}`
+                  ? `新版本已就绪 v${updateState.latestVersion ?? ''}`
                   : `发现新版本 v${updateState.latestVersion ?? ''}`}
             </span>
           </button>

@@ -1037,6 +1037,7 @@ function bootstrap(): void {
         if (!window.isDestroyed()) window.webContents.send(IPC.updateStateChanged, state);
       }
     },
+    revealInstaller: (filePath) => shell.showItemInFolder(filePath),
     quitApp: () => {
       // The installer replaces this executable, so a minimise-to-tray close would
       // deadlock the upgrade: quit for real.

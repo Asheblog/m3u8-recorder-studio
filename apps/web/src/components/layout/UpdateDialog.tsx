@@ -7,16 +7,17 @@
  * first time a newer version appears, so an update is never silently ignored.
  */
 
-import { ArrowRight, Download, ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Download, ExternalLink, FolderOpen, RefreshCw, ShieldCheck } from 'lucide-react';
 
 import { cn, formatBytes, formatDateTime } from '@/lib/utils';
 import { desktopFiles } from '@/lib/desktopBridge';
 import { useUpdateStore } from '@/stores/updateStore';
+import type { DesktopUpdateState } from '@/types/desktop';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Overlay';
 
-const STATUS_TITLE: Record<string, string> = {
+const STATUS_TITLE: Record<DesktopUpdateState['status'], string> = {
   idle: '检查更新',
   checking: '正在检查更新…',
   'up-to-date': '已是最新版本',
@@ -45,6 +46,7 @@ export function UpdateDialog(): React.JSX.Element {
   const downloaded = state.downloadedBytes;
   const total = state.totalBytes;
   const releaseUrl = state.releaseUrl;
+  const portable = state.installKind === 'portable';
 
   const footer =
     status === 'downloading' ? (
@@ -59,10 +61,15 @@ export function UpdateDialog(): React.JSX.Element {
     ) : status === 'downloaded' ? (
       <>
         <Button variant="ghost" onClick={close}>
-          稍后安装
+          稍后升级
         </Button>
-        <Button variant="primary" icon={<ShieldCheck size={13} />} onClick={() => void installNow()}>
-          立即安装并重启
+        <Button
+          variant="primary"
+          icon={portable ? <FolderOpen size={13} /> : <ShieldCheck size={13} />}
+          loading={busy}
+          onClick={() => void installNow()}
+        >
+          {portable ? '打开所在文件夹' : '立即安装并重启'}
         </Button>
       </>
     ) : status === 'error' ? (
@@ -88,7 +95,7 @@ export function UpdateDialog(): React.JSX.Element {
           {state.assetName === null ? '重新检查' : '重试下载'}
         </Button>
       </>
-    ) : (
+    ) : status === 'available' ? (
       <>
         {latest !== null ? (
           <Button variant="ghost" onClick={() => skip(latest)}>
@@ -116,20 +123,31 @@ export function UpdateDialog(): React.JSX.Element {
           立即在线升级
         </Button>
       </>
+    ) : (
+      <>
+        <Button variant="ghost" onClick={close}>
+          关闭
+        </Button>
+        {status === 'idle' || status === 'checking' ? (
+          <Button variant="primary" loading={busy || status === 'checking'} onClick={() => void checkNow({ manual: true })}>
+            检查更新
+          </Button>
+        ) : null}
+      </>
     );
 
   return (
     <Modal
       open={open}
       onClose={close}
-      title={STATUS_TITLE[status] ?? '更新'}
+      title={STATUS_TITLE[status]}
       description={
         latest === null
           ? `当前版本 v${state.currentVersion}`
           : `当前版本 v${state.currentVersion} → 最新版本 v${latest}`
       }
       size="md"
-      footer={footer}
+      footer={<div className="flex min-w-0 flex-wrap justify-end gap-2">{footer}</div>}
     >
       <div className="flex flex-col gap-3">
         {/* Version strip ------------------------------------------------ */}
@@ -142,7 +160,7 @@ export function UpdateDialog(): React.JSX.Element {
             {latest === null ? '—' : `v${latest}`}
           </span>
           <span className="ml-auto flex items-center gap-1">
-            <Badge tone="neutral">{state.installKind === 'portable' ? '便携版' : '安装版'}</Badge>
+            <Badge tone="neutral">{portable ? '便携版' : '安装版'}</Badge>
             {state.publishedAt !== null ? (
               <span className="text-[10px] text-[var(--text-muted)]">{formatDateTime(state.publishedAt)}</span>
             ) : null}
@@ -196,8 +214,8 @@ export function UpdateDialog(): React.JSX.Element {
 
         {/* Footnote ----------------------------------------------------- */}
         <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
-          {state.installKind === 'portable'
-            ? '便携版会下载新的可执行文件并放在当前程序旁边；升级后请用新文件启动。'
+          {portable
+            ? '便携版下载到当前程序旁边。打开所在文件夹后，从系统托盘选择「退出程序」，再双击新文件启动。'
             : '安装程序会下载到本机并校验 SHA-256；点击「立即安装并重启」后客户端会退出并完成升级。'}
           {' '}录制任务在服务器上继续运行，不受客户端升级影响。
         </p>
