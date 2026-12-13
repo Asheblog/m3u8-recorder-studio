@@ -43,17 +43,21 @@ describe('parseM3uPlaylist', () => {
     ]);
   });
 
-  it('deduplicates an exact duplicate row (same tvg-id and same URL)', () => {
+  it('gives each copy of a repeated M3U row a unique ID', () => {
     const content = join(
       '#EXTM3U',
       '#EXTINF:-1 tvg-id="dup",镜像频道',
       'http://a.example/same.m3u8',
       '#EXTINF:-1 tvg-id="dup",镜像频道',
       'http://a.example/same.m3u8',
+      '#EXTINF:-1 tvg-id="dup",镜像频道',
+      'http://a.example/same.m3u8',
+      '#EXTINF:-1 tvg-id="dup",镜像频道',
+      'http://a.example/same.m3u8',
     );
     const channels = parseM3uPlaylist(content);
-    expect(channels).toHaveLength(2);
-    expect(new Set(channels.map((channel) => channel.externalId)).size).toBe(2);
+    expect(channels).toHaveLength(4);
+    expect(new Set(channels.map((channel) => channel.externalId)).size).toBe(4);
   });
 
   it('normalises empty attributes to null instead of empty strings', () => {
@@ -102,6 +106,19 @@ describe('parseM3uPlaylist', () => {
     expect(channel!.name).toBe('Channel 1, HD');
   });
 
+  it('does not interpret text in the display name as metadata', () => {
+    const channels = parseM3uPlaylist(join(
+      '#EXTM3U',
+      '#EXTINF:-1,频道演示 tvg-id="demo", group-title="示例"',
+      'http://a.example/demo.m3u8',
+    ));
+    expect(channels).toMatchObject([{
+      name: '频道演示 tvg-id="demo", group-title="示例"',
+      tvgId: null,
+      groupTitle: null,
+    }]);
+  });
+
   it('uses #EXTGRP to populate groupTitle whether placed before or after #EXTINF', () => {
     const content = join(
       '#EXTM3U',
@@ -140,15 +157,28 @@ describe('parseTxtPlaylist', () => {
     expect(channels.map((channel) => channel.groupTitle)).toEqual(['央视', '央视', '卫视']);
   });
 
-  it('deduplicates repeated stream URLs', () => {
+  it('keeps the first row for a repeated stream URL across groups', () => {
     const content = join(
       '央视,#genre#',
       'CCTV-1,http://a.example/cctv1.m3u8',
+      '备用,#genre#',
       'CCTV-1 备用,http://a.example/cctv1.m3u8',
+      'CCTV-2,http://a.example/cctv2.m3u8',
     );
-    const channels = parseTxtPlaylist(content);
-    expect(channels).toHaveLength(2);
-    expect(new Set(channels.map((channel) => channel.externalId)).size).toBe(2);
+    expect(parseTxtPlaylist(content)).toMatchObject([
+      { name: 'CCTV-1', groupTitle: '央视', url: 'http://a.example/cctv1.m3u8' },
+      { name: 'CCTV-2', groupTitle: '备用', url: 'http://a.example/cctv2.m3u8' },
+    ]);
+  });
+
+  it('preserves commas in TXT group names, display names and stream URLs', () => {
+    const content = join(
+      '国际,新闻,#genre#',
+      '新闻, HD, https://a.example/live?variants=sd,hd',
+    );
+    expect(parseTxtPlaylist(content)).toMatchObject([
+      { name: '新闻, HD', groupTitle: '国际,新闻', url: 'https://a.example/live?variants=sd,hd' },
+    ]);
   });
 });
 
@@ -223,6 +253,38 @@ describe('IPTV refresh integration (duplicate tvg-id playlist)', () => {
       expect(channels.statusCode).toBe(200);
       expect(channels.json<unknown[]>().length).toBe(6);
     } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('logs a refresh failure using only safe diagnostic fields', async () => {
+    const source = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/iptv-sources',
+      headers: auth(adminToken),
+      payload: { name: 'warning fixture', type: 'm3u', url: 'https://a.example/playlist.m3u' },
+    });
+    expect(source.statusCode).toBe(201);
+    const { id } = source.json<{ id: string }>();
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockRejectedValue(
+      new ssrf.SsrfError('private upstream detail', 'DNS lookup failed', 'dns'),
+    );
+    const warn = vi.spyOn(harness.app.log, 'warn');
+    try {
+      const refreshed = await harness.app.inject({
+        method: 'POST',
+        url: '/api/iptv/sources/' + id + '/refresh',
+        headers: auth(adminToken),
+      });
+
+      expect(refreshed.statusCode).toBe(400);
+      expect(refreshed.json().error).toMatchObject({ code: 'SSRF_BLOCKED' });
+      expect(warn).toHaveBeenCalledWith(
+        { sourceId: id, sourceType: 'm3u', phase: 'fetch', code: 'SSRF_BLOCKED', ssrfCategory: 'dns' },
+        'IPTV source refresh failed',
+      );
+    } finally {
+      warn.mockRestore();
       fetch.mockRestore();
     }
   });
