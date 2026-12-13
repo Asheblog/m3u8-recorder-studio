@@ -11,12 +11,13 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Maximize2, Minimize2, Minus, Server, X } from 'lucide-react';
+import { ArrowUpCircle, Download, Maximize2, Minimize2, Minus, Server, X } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 import { desktopWindow, isDesktop } from '@/lib/desktopBridge';
 import { getRuntimeServer, onRuntimeServerChange, type RuntimeServer } from '@/lib/runtimeConfig';
 import { useWsConnection } from '@/hooks/useWsConnection';
+import { useUpdateStore } from '@/stores/updateStore';
 
 import { ThemeToggle } from '@/components/ThemeToggle';
 
@@ -46,6 +47,8 @@ export function DesktopTitlebar({ onOpenServerDrawer }: DesktopTitlebarProps): R
   const [isMaximized, setIsMaximized] = useState(false);
   const [server, setServer] = useState<RuntimeServer>(() => getRuntimeServer());
   const { status, latencyMs } = useWsConnection();
+  const updateState = useUpdateStore((s) => s.state);
+  const openUpdateDialog = useUpdateStore((s) => s.openDialog);
 
   useEffect(() => {
     if (!desktop) return undefined;
@@ -113,6 +116,36 @@ export function DesktopTitlebar({ onOpenServerDrawer }: DesktopTitlebarProps): R
 
       {/* Right cluster ------------------------------------------------ */}
       <div className="ml-auto flex items-center gap-1.5">
+        {updateState !== null &&
+        (updateState.status === 'available' ||
+          updateState.status === 'downloading' ||
+          updateState.status === 'downloaded') ? (
+          <button
+            type="button"
+            onClick={openUpdateDialog}
+            title="点击查看更新详情并在线升级"
+            className={cn(
+              'sf-app-no-drag inline-flex h-[22px] items-center gap-1 rounded-[var(--radius-pill)] border px-2 text-[10px] font-medium transition-colors',
+              updateState.status === 'downloaded'
+                ? 'border-[var(--status-success)]/40 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                : 'border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]',
+            )}
+          >
+            {updateState.status === 'downloading' ? (
+              <Download size={10} className="shrink-0" aria-hidden />
+            ) : (
+              <ArrowUpCircle size={10} className="shrink-0" aria-hidden />
+            )}
+            <span className="truncate tabular-nums">
+              {updateState.status === 'downloading'
+                ? `下载更新 ${updateState.percent ?? 0}%`
+                : updateState.status === 'downloaded'
+                  ? `点击安装 v${updateState.latestVersion ?? ''}`
+                  : `发现新版本 v${updateState.latestVersion ?? ''}`}
+            </span>
+          </button>
+        ) : null}
+
         <div className="sf-app-no-drag">
           <ThemeToggle variant="icon" />
         </div>

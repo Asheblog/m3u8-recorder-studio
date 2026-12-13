@@ -54,6 +54,7 @@ import {
   probeAllowsInsecureTls,
 } from './tlsPolicy.js';
 import { DownloadManager, type DownloadProgressEvent } from './downloader.js';
+import { DesktopUpdater, detectInstallKind, type DesktopUpdateState } from './updater.js';
 import { detectLocalPlayers, openWithLocalPlayer } from './player.js';
 import { assertPathInsideAnyDir, sanitizeFileName } from './paths.js';
 import { isAllowedNavigation } from './navigation.js';
@@ -128,6 +129,11 @@ let configPath = '';
 let config: DesktopConfig = createEmptyConfig();
 let vault: TokenVault | null = null;
 let downloads: DownloadManager | null = null;
+let updater: DesktopUpdater | null = null;
+/** One-shot "check on launch" timer. */
+let startupUpdateTimer: NodeJS.Timeout | null = null;
+/** Periodic in-tray re-check (6 h); `unref`ed so it never blocks exit. */
+let periodicUpdateTimer: NodeJS.Timeout | null = null;
 
 /* -------------------------------------------------------------------------- */
 /* Config helpers                                                             */
@@ -150,6 +156,76 @@ function requireVault(): TokenVault {
 function requireDownloads(): DownloadManager {
   if (!downloads) throw new Error('The download manager is not ready yet.');
   return downloads;
+}
+
+function requireUpdater(): DesktopUpdater {
+  if (!updater) throw new Error('The updater is not ready yet.');
+  return updater;
+}
+
+/**
+ * Check for a newer build and pull the user in front of the UI when one exists.
+ *
+ * Shared by the tray item and the automatic check: a desktop client that found an
+ * update while minimised must not silently wait for the next launch.
+ */
+async function checkForUpdatesAndPrompt(): Promise<DesktopUpdateState | null> {
+  const current = updater;
+  if (!current) return null;
+  const state = await current.checkForUpdates();
+  if (state.status !== 'available' && state.status !== 'downloaded') return state;
+
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+    showMainWindow();
+    return state;
+  }
+
+  try {
+    if (Notification.isSupported()) {
+      const hint = new Notification({
+        title: `${APP_NAME} ${state.latestVersion ?? ''} 可用`,
+        body: '点击查看更新并在线升级，当前录制任务不受影响。',
+      });
+      hint.on('click', showMainWindow);
+      hint.show();
+      return state;
+    }
+  } catch {
+    /* a missing notification service must not swallow the update state */
+  }
+  showMainWindow();
+  return state;
+}
+
+/** Schedule the launch + 6-hourly checks, honouring the user's setting. */
+function scheduleUpdateChecks(): void {
+  if (startupUpdateTimer === null && app.isPackaged && config.settings.autoCheckUpdates) {
+    startupUpdateTimer = setTimeout(() => {
+      startupUpdateTimer = null;
+      if (!config.settings.autoCheckUpdates) return;
+      void checkForUpdatesAndPrompt();
+    }, 4_000);
+    startupUpdateTimer.unref?.();
+  }
+
+  if (periodicUpdateTimer === null && app.isPackaged) {
+    periodicUpdateTimer = setInterval(() => {
+      if (!config.settings.autoCheckUpdates) return;
+      void updater?.checkForUpdates();
+    }, 6 * 60 * 60 * 1000);
+    periodicUpdateTimer.unref?.();
+  }
+}
+
+function stopUpdateChecks(): void {
+  if (startupUpdateTimer !== null) {
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
+  if (periodicUpdateTimer !== null) {
+    clearInterval(periodicUpdateTimer);
+    periodicUpdateTimer = null;
+  }
 }
 
 function findServer(id: string): ServerProfileRecord {
@@ -282,6 +358,7 @@ function createMainWindow(): BrowserWindow {
     if (windowState.maximized) created.maximize();
     created.show();
     emitWindowState();
+    scheduleUpdateChecks();
   });
 
   // No popups, no in-app navigation away from the bundle.
@@ -418,6 +495,12 @@ function createTray(): Tray {
             }
             created.setToolTip(`${APP_NAME} — ${text}`);
           });
+        },
+      },
+      {
+        label: '检查更新…',
+        click: () => {
+          void checkForUpdatesAndPrompt();
         },
       },
       { type: 'separator' },
@@ -895,6 +978,18 @@ function registerIpcHandlers(): void {
     shell.showItemInFolder(path.resolve(value));
   });
 
+  /* -- self-update ------------------------------------------------------- */
+
+  handle<[], DesktopUpdateState>(IPC.updateGetState, () => requireUpdater().getState());
+
+  handle<[], DesktopUpdateState>(IPC.updateCheck, () => requireUpdater().checkForUpdates());
+
+  handle<[], DesktopUpdateState>(IPC.updateDownload, () => requireUpdater().downloadUpdate());
+
+  handle<[], boolean>(IPC.updateCancelDownload, () => requireUpdater().cancelDownload());
+
+  handle<[], void>(IPC.updateInstall, () => requireUpdater().installUpdate());
+
   handle<[unknown], void>(IPC.shellOpenExternal, async (url) => {
     const value = requireString(url, 'url', 4096);
 
@@ -928,6 +1023,27 @@ function bootstrap(): void {
 
   // Apply the persisted "launch at login" preference once per launch.
   app.setLoginItemSettings({ openAtLogin: config.settings.launchAtLogin, openAsHidden: true });
+
+  updater = new DesktopUpdater({
+    currentVersion: app.getVersion(),
+    installKind: detectInstallKind(),
+    // NSIS builds stage the installer under userData; the portable build must
+    // land the new `.exe` next to the running one so shortcuts keep working.
+    updatesDir: path.join(app.getPath('userData'), 'updates'),
+    portableDir: process.env.PORTABLE_EXECUTABLE_DIR || undefined,
+    log: (message) => console.log(message),
+    emitState: (state) => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send(IPC.updateStateChanged, state);
+      }
+    },
+    quitApp: () => {
+      // The installer replaces this executable, so a minimise-to-tray close would
+      // deadlock the upgrade: quit for real.
+      isQuitting = true;
+      app.quit();
+    },
+  });
 
   vault = new TokenVault(app.getPath('userData'));
   vault.prune(config.servers.map((server) => server.id));
@@ -1031,6 +1147,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     isQuitting = true;
     downloads?.cancelAll();
+    stopUpdateChecks();
+    updater?.cancelDownload();
     tray?.destroy();
     tray = null;
   });

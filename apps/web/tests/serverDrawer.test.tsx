@@ -19,6 +19,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ServerDrawer } from '@/components/layout/ServerDrawer';
 import { __resetDesktopBridgeForTests } from '@/lib/desktopBridge';
 import { __resetUiForTests, useUiStore } from '@/stores/uiStore';
+import { __resetUpdateStoreForTests } from '@/stores/updateStore';
 import type { DesktopServerProfile, DesktopSettings, StreamForgeDesktopBridge } from '@/types/desktop';
 
 const PROFILE: DesktopServerProfile = {
@@ -42,11 +43,14 @@ const SETTINGS: DesktopSettings = {
   autoSyncDownloads: false,
   minimizeToTray: true,
   launchAtLogin: false,
+  autoCheckUpdates: true,
 };
 
 function installBridge(initial: DesktopSettings = SETTINGS): {
   updateSettings: ReturnType<typeof vi.fn>;
   addServer: ReturnType<typeof vi.fn>;
+  checkForUpdates: ReturnType<typeof vi.fn>;
+  getUpdateState: ReturnType<typeof vi.fn>;
 } {
   let current = { ...initial };
   const updateSettings = vi.fn(async (patch: Partial<DesktopSettings>) => {
@@ -54,6 +58,8 @@ function installBridge(initial: DesktopSettings = SETTINGS): {
     return current;
   });
   const addServer = vi.fn(async () => PROFILE);
+  const getUpdateState = vi.fn(async () => null);
+  const checkForUpdates = vi.fn(async () => null);
 
   const bridge = {
     isDesktop: true as const,
@@ -101,10 +107,16 @@ function installBridge(initial: DesktopSettings = SETTINGS): {
     openWithLocalPlayer: vi.fn(async () => undefined),
     revealInFolder: vi.fn(async () => undefined),
     openExternal: vi.fn(async () => undefined),
+    getUpdateState,
+    checkForUpdates,
+    downloadUpdate: vi.fn(async () => null),
+    cancelUpdateDownload: vi.fn(async () => true),
+    installUpdate: vi.fn(async () => undefined),
+    onUpdateStateChange: vi.fn(() => () => undefined),
   } as unknown as StreamForgeDesktopBridge;
 
   window.streamForgeDesktop = bridge;
-  return { updateSettings, addServer };
+  return { updateSettings, addServer, checkForUpdates, getUpdateState };
 }
 
 function renderDrawer(): void {
@@ -126,6 +138,7 @@ async function openLocalSettings(): Promise<void> {
 beforeEach(() => {
   __resetUiForTests();
   __resetDesktopBridgeForTests();
+  __resetUpdateStoreForTests();
 });
 
 afterEach(() => {
@@ -134,6 +147,7 @@ afterEach(() => {
   cleanup();
   delete window.streamForgeDesktop;
   __resetDesktopBridgeForTests();
+  __resetUpdateStoreForTests();
   __resetUiForTests();
 });
 
@@ -278,5 +292,36 @@ describe('ServerDrawer — 允许自签名 HTTPS 证书', () => {
       baseUrl: 'https://nas.local:5001',
       allowInsecureTls: true,
     });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Self-update section                                                        */
+/* -------------------------------------------------------------------------- */
+
+describe('ServerDrawer — 客户端更新', () => {
+  it('renders the update section and checks for updates on demand', async () => {
+    const { checkForUpdates } = installBridge();
+    await openLocalSettings();
+
+    await waitFor(() => expect(screen.getByText('客户端更新')).toBeInTheDocument());
+    // `updateState` is still null, so the section shows the running build version.
+    expect(screen.getByText('StreamForge v0.1.0')).toBeInTheDocument();
+
+    await interact(() => fireEvent.click(screen.getByRole('button', { name: '检查更新' })));
+
+    await waitFor(() => expect(checkForUpdates).toHaveBeenCalledTimes(1));
+  });
+
+  it('persists the auto-check switch through desktopSettings.update', async () => {
+    const { updateSettings } = installBridge();
+    await openLocalSettings();
+
+    const autoCheck = await screen.findByRole('switch', { name: '启动时自动检查更新' });
+    expect(autoCheck).toHaveAttribute('aria-checked', 'true');
+
+    await interact(() => fireEvent.click(autoCheck));
+
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ autoCheckUpdates: false }));
   });
 });

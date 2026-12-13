@@ -16,8 +16,10 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpCircle,
   Check,
   CircleAlert,
+  Download,
   FolderOpen,
   HardDriveDownload,
   Loader2,
@@ -33,6 +35,7 @@ import { cn } from '@/lib/utils';
 import {
   desktopServers,
   desktopSettings,
+  desktopUpdater,
   isDesktop,
   refreshDesktopBootstrap,
   type DesktopServerProfile,
@@ -43,6 +46,7 @@ import {
 } from '@/lib/desktopBridge';
 import { getRuntimeServer, onRuntimeServerChange } from '@/lib/runtimeConfig';
 import { useUiStore, toast } from '@/stores/uiStore';
+import { useUpdateStore } from '@/stores/updateStore';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Checkbox, Field, Input, Select, Switch } from '@/components/ui/Form';
@@ -442,6 +446,12 @@ function LocalSettingsTab() {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
 
+  const updateState = useUpdateStore((s) => s.state);
+  const updateBusy = useUpdateStore((s) => s.busy);
+  const openUpdateDialog = useUpdateStore((s) => s.openDialog);
+  const checkForUpdates = useUpdateStore((s) => s.checkNow);
+  const updaterSupported = desktopUpdater.isSupported();
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -635,6 +645,72 @@ function LocalSettingsTab() {
           />
         </div>
       </div>
+
+      {updaterSupported ? (
+        <div>
+          <SectionTitle>客户端更新</SectionTitle>
+          <div className="flex flex-col gap-2.5">
+            <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[12px] font-medium text-[var(--text-primary)]">
+                  StreamForge v{updateState?.currentVersion ?? window.streamForgeDesktop?.version ?? '—'}
+                </p>
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  {updateState?.installKind === 'portable' ? '便携版' : '安装版'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
+                {updateState === null
+                  ? '可在线检测并安装新版本'
+                  : updateState.status === 'up-to-date'
+                    ? '已是最新版本'
+                    : updateState.status === 'available'
+                      ? `发现新版本 v${updateState.latestVersion ?? ''}，可在线升级`
+                      : updateState.status === 'downloading'
+                        ? `正在下载更新 ${updateState.percent ?? 0}%`
+                        : updateState.status === 'downloaded'
+                          ? `新版本 v${updateState.latestVersion ?? ''} 已就绪`
+                          : updateState.status === 'checking'
+                            ? '正在检查更新…'
+                            : '上次检查更新未完成，可重试'}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {updateState !== null &&
+              (updateState.status === 'available' ||
+                updateState.status === 'downloading' ||
+                updateState.status === 'downloaded') ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<ArrowUpCircle size={12} />}
+                  onClick={openUpdateDialog}
+                >
+                  查看更新
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<Download size={12} />}
+                  loading={updateBusy || updateState?.status === 'checking'}
+                  onClick={() => void checkForUpdates({ manual: true })}
+                >
+                  检查更新
+                </Button>
+              )}
+            </div>
+
+            <Switch
+              checked={settings.autoCheckUpdates !== false}
+              onChange={(checked) => void patch({ autoCheckUpdates: checked })}
+              label="启动时自动检查更新"
+              description="启动客户端时在后台检测最新版本，发现新版本会自动提示升级"
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -668,7 +744,11 @@ export function ServerDrawer(): React.JSX.Element {
             <HardDriveDownload size={11} />
             StreamForge Studio
           </span>
-          <span>{desktop ? 'Windows 客户端' : 'Web 控制台'}</span>
+          <span>
+            {desktop
+              ? `Windows 客户端 · v${window.streamForgeDesktop?.version ?? '—'}`
+              : 'Web 控制台'}
+          </span>
         </div>
       }
     >

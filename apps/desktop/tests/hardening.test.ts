@@ -313,10 +313,11 @@ describe('desktop process-spawn hardening', () => {
   const srcDir = path.join(__dirname, '..', 'src');
 
   it('never enables a shell in player.ts or main.ts', () => {
-    for (const file of ['player.ts', 'main.ts', 'downloader.ts']) {
+    for (const file of ['player.ts', 'main.ts', 'downloader.ts', 'updater.ts']) {
       const source = readFileSync(path.join(srcDir, file), 'utf8');
       expect(source, file).not.toMatch(/shell:\s*true/);
-      expect(source, file).not.toMatch(/execSync|exec\(|spawnSync/);
+      // Catch child_process `exec`/`execSync`/`spawnSync`, but not RegExp.exec().
+      expect(source, file).not.toMatch(/execSync|(?<!\.)\bexec\(|spawnSync/);
     }
   });
 

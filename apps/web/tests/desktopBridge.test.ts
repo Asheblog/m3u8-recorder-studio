@@ -16,12 +16,14 @@ import {
   desktopFiles,
   desktopServers,
   desktopSettings,
+  desktopUpdater,
   isDesktop,
   onDesktopSettingsChange,
 } from '@/lib/desktopBridge';
 import type {
   DesktopServerProfile,
   DesktopSettings,
+  DesktopUpdateState,
   StreamForgeDesktopBridge,
 } from '@/types/desktop';
 
@@ -32,6 +34,7 @@ const SETTINGS: DesktopSettings = {
   autoSyncDownloads: false,
   minimizeToTray: true,
   launchAtLogin: false,
+  autoCheckUpdates: true,
 };
 
 const PROFILE: DesktopServerProfile = {
@@ -94,6 +97,12 @@ function installBridge(overrides: Partial<StreamForgeDesktopBridge> = {}): {
     openWithLocalPlayer: vi.fn(async () => undefined),
     revealInFolder: vi.fn(async () => undefined),
     openExternal: vi.fn(async () => undefined),
+    getUpdateState: vi.fn(),
+    checkForUpdates: vi.fn(),
+    downloadUpdate: vi.fn(),
+    cancelUpdateDownload: vi.fn(),
+    installUpdate: vi.fn(),
+    onUpdateStateChange: vi.fn(() => () => undefined),
     ...overrides,
   } as unknown as StreamForgeDesktopBridge;
 
@@ -199,5 +208,102 @@ describe('desktopServers — optional TLS escape hatch', () => {
     await desktopServers.update('srv-1', { allowInsecureTls: false });
 
     expect(updateServer).toHaveBeenCalledWith('srv-1', { allowInsecureTls: false });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Self-update bridge                                                         */
+/* -------------------------------------------------------------------------- */
+
+const UPDATE_STATE: DesktopUpdateState = {
+  status: 'available',
+  currentVersion: '0.1.0',
+  installKind: 'nsis',
+  latestVersion: '2.3.0',
+  releaseName: 'StreamForge 2.3.0',
+  releaseNotes: 'notes',
+  releaseUrl: 'https://github.com/x/y/releases/tag/v2.3.0',
+  publishedAt: '2026-01-01T00:00:00Z',
+  assetName: 'StreamForge-Setup-2.3.0-x64.exe',
+  totalBytes: 100,
+  downloadedBytes: 0,
+  percent: null,
+  downloadedPath: null,
+  error: null,
+  lastCheckedAt: '2026-01-01T00:00:00Z',
+};
+
+describe('desktopUpdater', () => {
+  it('reports unsupported (and stays a hard no-op) without a bridge', async () => {
+    expect(desktopUpdater.isSupported()).toBe(false);
+    await expect(desktopUpdater.getState()).resolves.toBeNull();
+    await expect(desktopUpdater.check()).resolves.toBeNull();
+    await expect(desktopUpdater.download()).resolves.toBeNull();
+    await expect(desktopUpdater.cancelDownload()).resolves.toBe(false);
+    await expect(desktopUpdater.install()).resolves.toBe(false);
+    expect(() => desktopUpdater.onStateChange(() => undefined)()).not.toThrow();
+  });
+
+  it('is unsupported against an older main process with no updater methods', () => {
+    // Simulate a pre-updater preload: the updater keys are simply absent.
+    const legacy = {
+      isDesktop: true as const,
+      version: '0.1.0',
+    } as unknown as StreamForgeDesktopBridge;
+    window.streamForgeDesktop = legacy;
+    expect(desktopUpdater.isSupported()).toBe(false);
+  });
+
+  it('forwards each method to the bridge when supported', async () => {
+    const checkForUpdates = vi.fn(async () => UPDATE_STATE);
+    const getUpdateState = vi.fn(async () => UPDATE_STATE);
+    const downloadUpdate = vi.fn(async () => UPDATE_STATE);
+    const cancelUpdateDownload = vi.fn(async () => true);
+    const installUpdate = vi.fn(async () => undefined);
+    installBridge({
+      checkForUpdates,
+      getUpdateState,
+      downloadUpdate,
+      cancelUpdateDownload,
+      installUpdate,
+    } as never);
+
+    expect(desktopUpdater.isSupported()).toBe(true);
+    await expect(desktopUpdater.getState()).resolves.toBe(UPDATE_STATE);
+    await expect(desktopUpdater.check()).resolves.toBe(UPDATE_STATE);
+    await expect(desktopUpdater.download()).resolves.toBe(UPDATE_STATE);
+    await expect(desktopUpdater.cancelDownload()).resolves.toBe(true);
+    await expect(desktopUpdater.install()).resolves.toBe(true);
+    expect(checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('swallows a bridge rejection so a broken updater never crashes the UI', async () => {
+    installBridge({
+      checkForUpdates: vi.fn(async () => {
+        throw new Error('ipc boom');
+      }),
+      installUpdate: vi.fn(async () => {
+        throw new Error('install boom');
+      }),
+      downloadUpdate: vi.fn(async () => {
+        throw new Error('download boom');
+      }),
+    } as never);
+
+    await expect(desktopUpdater.check()).resolves.toBeNull();
+    await expect(desktopUpdater.download()).resolves.toBeNull();
+    await expect(desktopUpdater.install()).resolves.toBe(false);
+  });
+
+  it('subscribes to state changes and forwards the unsubscribe', () => {
+    const unsubscribe = vi.fn();
+    const onUpdateStateChange = vi.fn(() => unsubscribe);
+    installBridge({ onUpdateStateChange } as never);
+
+    const stop = desktopUpdater.onStateChange(() => undefined);
+    expect(onUpdateStateChange).toHaveBeenCalledTimes(1);
+    stop();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 });

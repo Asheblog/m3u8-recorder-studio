@@ -28,9 +28,11 @@ import type {
   CreateTaskPreset,
   GroupIptvAccess,
   IptvChannel,
+  IptvHealthCheckJob,
   IptvSource,
   MediaFile,
   ScheduledRecording,
+  StartIptvHealthCheck,
   SystemSettings,
   TaskGroup,
   TaskPreset,
@@ -436,6 +438,67 @@ export function useIptvChannelGroups(
     enabled: options.enabled ?? true,
     staleTime: 20_000,
     placeholderData: (previous) => previous,
+  });
+}
+
+/* ---- Availability checks (快速验源) --------------------------------------- */
+
+/**
+ * Poll the active availability sweep.
+ *
+ * Polling only runs while a job is `running`: a finished job is a static
+ * snapshot, so re-fetching it every second would be pure noise.
+ */
+export function useIptvHealthCheckStatus(
+  options: { enabled?: boolean } = {},
+): UseQueryResult<{ job: IptvHealthCheckJob | null }> {
+  return useQuery({
+    queryKey: queryKeys.iptv.healthCheck,
+    queryFn: () => iptvApi.getHealthCheck(),
+    enabled: options.enabled ?? true,
+    staleTime: 0,
+    refetchInterval: (query) => (query.state.data?.job?.status === 'running' ? 1_000 : false),
+  });
+}
+
+/** Start a sweep. `excludeUnavailable` defaults to `true` on the server. */
+export function useStartIptvHealthCheck(): UseMutationResult<
+  IptvHealthCheckJob,
+  Error,
+  Partial<StartIptvHealthCheck>
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Partial<StartIptvHealthCheck>) => iptvApi.startHealthCheck(body),
+    onSuccess: (job) => {
+      // Seed the poll key immediately so the banner appears without a round-trip.
+      queryClient.setQueryData(queryKeys.iptv.healthCheck, { job });
+      invalidateIptvAll(queryClient);
+    },
+  });
+}
+
+export function useCancelIptvHealthCheck(): UseMutationResult<IptvHealthCheckJob, Error, string> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (jobId: string) => iptvApi.cancelHealthCheck(jobId),
+    onSuccess: (job) => {
+      queryClient.setQueryData(queryKeys.iptv.healthCheck, { job });
+      invalidateIptvAll(queryClient);
+    },
+  });
+}
+
+/** Undo an exclusion pass for one source. */
+export function useRestoreIptvSourceChannels(): UseMutationResult<
+  { restored: number; source: IptvSource },
+  Error,
+  string
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => iptvApi.restoreSourceChannels(id),
+    onSuccess: () => invalidateIptvAll(queryClient),
   });
 }
 

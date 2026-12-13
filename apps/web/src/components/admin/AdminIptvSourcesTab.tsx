@@ -7,14 +7,17 @@
  */
 
 import { useState } from 'react';
-import { AlertTriangle, DownloadCloud, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, DownloadCloud, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
 import type { IptvSource } from '@m3u8-studio/shared';
 
 import {
   useAdminIptvSources,
   useDeleteIptvSource,
+  useIptvHealthCheckStatus,
   useRefreshIptvSource,
+  useRestoreIptvSourceChannels,
   useSeedDefaultIptvSources,
+  useStartIptvHealthCheck,
   useSystemSettings,
   useUpdateIptvSource,
   useUpdateSystemSettings,
@@ -44,6 +47,11 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
   const deleteSource = useDeleteIptvSource();
   const refreshSource = useRefreshIptvSource();
   const seedDefaults = useSeedDefaultIptvSources();
+  const startHealthCheck = useStartIptvHealthCheck();
+  const restoreChannels = useRestoreIptvSourceChannels();
+  const healthCheck = useIptvHealthCheckStatus({ enabled: settings.data?.iptvEnabled !== false });
+  const activeJob = healthCheck.data?.job ?? null;
+  const checking = activeJob?.status === 'running';
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<IptvSource | null>(null);
@@ -86,6 +94,31 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
       .catch((error: unknown) => toast.error('同步失败', error instanceof Error ? error.message : undefined));
   };
 
+  /** Fast availability sweep; dead channels are disabled as it progresses. */
+  const verify = (source: IptvSource | null): void => {
+    void startHealthCheck
+      .mutateAsync({
+        ...(source === null ? {} : { sourceId: source.id }),
+        excludeUnavailable: true,
+      })
+      .then((job) => toast.success('开始验证频道可用性', `${job.total} 个频道`))
+      .catch((error: unknown) =>
+        toast.error('无法开始验证', error instanceof Error ? error.message : undefined),
+      );
+  };
+
+  const restore = (source: IptvSource): void => {
+    void restoreChannels
+      .mutateAsync(source.id)
+      .then((result) =>
+        toast.success(
+          result.restored > 0 ? `已恢复 ${result.restored} 个频道` : '没有需要恢复的频道',
+          source.name,
+        ),
+      )
+      .catch((error: unknown) => toast.error('恢复失败', error instanceof Error ? error.message : undefined));
+  };
+
   return (
     <div className="flex flex-col gap-2">
       {!iptvEnabled ? (
@@ -120,6 +153,16 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
         <Button
           size="sm"
           variant="secondary"
+          icon={<ShieldCheck size={12} />}
+          loading={startHealthCheck.isPending}
+          disabled={!iptvEnabled || list.length === 0 || checking === true}
+          onClick={() => verify(null)}
+        >
+          全部快速验源
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
           icon={<DownloadCloud size={12} />}
           loading={seedDefaults.isPending}
           onClick={importDefaults}
@@ -130,6 +173,16 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
           新增订阅源
         </Button>
       </div>
+
+      {checking && activeJob !== null ? (
+        <Card className="flex-row items-center gap-2 border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] py-2">
+          <ShieldCheck size={14} className="shrink-0 text-[var(--accent-primary)]" />
+          <p className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-primary)]">
+            正在验证「{activeJob.sourceName ?? '全部订阅源'}」：{activeJob.checked} / {activeJob.total}
+            （可用 {activeJob.online}，已排除 {activeJob.excluded}）
+          </p>
+        </Card>
+      ) : null}
 
       {sources.isPending ? (
         <p className="py-6 text-center text-[11px] text-[var(--text-muted)]">正在加载订阅源…</p>
@@ -190,7 +243,12 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
                       <Badge tone="neutral">{(source.type ?? 'm3u').toUpperCase()}</Badge>
                     </td>
                     <td className="px-2 py-2 text-[11px] tabular-nums text-[var(--text-secondary)]">
-                      {source.channelCount ?? 0}
+                      <div>{source.channelCount ?? 0}</div>
+                      {(source.disabledChannelCount ?? 0) > 0 ? (
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          已排除 {source.disabledChannelCount}
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-2 py-2">
                       <div className="flex flex-col gap-0.5">
@@ -218,7 +276,25 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
                     </td>
                     <td className="px-2 py-2">
                       <div className="flex items-center justify-end gap-0.5">
-                        <IconButton label="立即同步" size="sm" disabled={!iptvEnabled || !source.isEnabled || refreshSource.isPending} onClick={() => sync(source)}>
+                        <IconButton
+                          label="快速验证可用性"
+                          size="sm"
+                          disabled={!iptvEnabled || !source.isEnabled || checking === true}
+                          onClick={() => verify(source)}
+                        >
+                          <ShieldCheck size={12} />
+                        </IconButton>
+                        {(source.disabledChannelCount ?? 0) > 0 ? (
+                          <IconButton
+                            label={`恢复已排除的 ${source.disabledChannelCount} 个频道`}
+                            size="sm"
+                            disabled={!iptvEnabled || checking === true || restoreChannels.isPending}
+                            onClick={() => restore(source)}
+                          >
+                            <RotateCcw size={12} />
+                          </IconButton>
+                        ) : null}
+                        <IconButton label="立即同步" size="sm" disabled={!iptvEnabled || !source.isEnabled || refreshSource.isPending || checking === true} onClick={() => sync(source)}>
                           <RefreshCw size={12} />
                         </IconButton>
                         <IconButton label="编辑订阅源" size="sm" onClick={() => { setEditing(source); setDialogOpen(true); }}>

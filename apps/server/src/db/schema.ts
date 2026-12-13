@@ -296,6 +296,15 @@ export const iptvChannels = sqliteTable(
     category: text('category'),
     isEnabled: integer('is_enabled', { mode: 'boolean' }).notNull().default(true),
     sortOrder: integer('sort_order').notNull().default(0),
+    /** `unknown` until an availability check has actually probed the stream. */
+    healthStatus: text('health_status', { enum: ['unknown', 'online', 'offline'] })
+      .notNull()
+      .default('unknown'),
+    /** Round-trip time of the last successful probe, milliseconds. */
+    latencyMs: integer('latency_ms'),
+    lastCheckedAt: text('last_checked_at'),
+    /** Short, non-sensitive rejection reason (`HTTP 404`, `DNS lookup failed`). */
+    lastCheckError: text('last_check_error'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -306,6 +315,10 @@ export const iptvChannels = sqliteTable(
       table.externalId,
     ),
     nameIdx: index('iptv_channels_name_idx').on(table.name),
+    sourceEnabledIdx: index('iptv_channels_source_enabled_idx').on(
+      table.sourceId,
+      table.isEnabled,
+    ),
   }),
 );
 

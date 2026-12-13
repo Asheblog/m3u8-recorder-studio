@@ -17,6 +17,25 @@ export type IptvSourceType = z.infer<typeof IptvSourceTypeSchema>;
 export const IptvSyncStatusSchema = z.enum(['idle', 'syncing', 'success', 'failed']);
 export type IptvSyncStatus = z.infer<typeof IptvSyncStatusSchema>;
 
+/**
+ * Last recorded reachability of a channel's stream.
+ *
+ * `unknown` is the state every freshly imported channel starts in: a playlist
+ * import never touches the network per channel, so only an explicit health check
+ * may claim a channel is playable (or not).
+ */
+export const IptvChannelHealthStatusSchema = z.enum(['unknown', 'online', 'offline']);
+export type IptvChannelHealthStatus = z.infer<typeof IptvChannelHealthStatusSchema>;
+
+/** Lifecycle of a batch availability check. */
+export const IptvHealthCheckStatusSchema = z.enum([
+  'running',
+  'completed',
+  'cancelled',
+  'failed',
+]);
+export type IptvHealthCheckStatus = z.infer<typeof IptvHealthCheckStatusSchema>;
+
 const IptvProxyUrlSchema = HttpUrlSchema.refine((value) => {
   try {
     const url = new URL(value);
@@ -47,6 +66,14 @@ export const IptvSourceSchema = z
     customProxy: z.string().max(512).nullable().optional(),
     /** Whether http(s)-only or proxies are required; enforced server side. */
     channelCount: z.number().int().nonnegative().optional(),
+    /**
+     * Channels hidden because a health check found them unreachable.
+     *
+     * Kept separate from `channelCount` so the UI can offer "restore excluded"
+     * without a second request, and so an operator can see how much of a source
+     * is dead rather than watching the count silently shrink.
+     */
+    disabledChannelCount: z.number().int().nonnegative().optional(),
     isEnabled: z.boolean(),
     syncIntervalMinutes: z.number().int().min(0).max(1440).optional(),
     syncStatus: IptvSyncStatusSchema.optional(),
@@ -119,11 +146,60 @@ export const IptvChannelSchema = z
     category: z.string().max(64).nullable().optional(),
     isEnabled: z.boolean(),
     sortOrder: z.number().int().nonnegative().optional(),
+    /** Result of the most recent availability check; `unknown` before the first one. */
+    healthStatus: IptvChannelHealthStatusSchema.optional(),
+    /** Round-trip time of the successful probe, milliseconds. */
+    latencyMs: z.number().int().nonnegative().nullable().optional(),
+    lastCheckedAt: IsoDateTimeSchema.nullable().optional(),
+    /** Short, non-sensitive reason a probe was rejected (e.g. `HTTP 404`). */
+    lastCheckError: z.string().max(500).nullable().optional(),
     createdAt: IsoDateTimeSchema.optional(),
     updatedAt: IsoDateTimeSchema.optional(),
   })
   .strict();
 export type IptvChannel = z.infer<typeof IptvChannelSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Availability check                                                         */
+/* -------------------------------------------------------------------------- */
+
+export const StartIptvHealthCheckSchema = z
+  .object({
+    /** Verify one source; omit to verify every source the caller may manage. */
+    sourceId: IdSchema.optional(),
+    /** Verify an explicit selection instead of a whole source. */
+    channelIds: z.array(IdSchema).min(1).max(500).optional(),
+    /** Disable channels that fail the probe (the "排除掉不可用的" default). */
+    excludeUnavailable: z.boolean().default(true),
+    /** Re-check channels that a previous run already disabled. */
+    includeDisabled: z.boolean().default(false),
+    /** Per-probe deadline; kept short so a full source finishes quickly. */
+    timeoutMs: z.number().int().min(1000).max(15_000).default(3500),
+    concurrency: z.number().int().min(1).max(48).default(24),
+  })
+  .strict();
+export type StartIptvHealthCheck = z.infer<typeof StartIptvHealthCheckSchema>;
+
+export const IptvHealthCheckJobSchema = z
+  .object({
+    id: IdSchema,
+    /** `null` when the job spans several sources ("verify everything"). */
+    sourceId: IdSchema.nullable(),
+    sourceName: z.string().max(128).nullable(),
+    status: IptvHealthCheckStatusSchema,
+    excludeUnavailable: z.boolean(),
+    total: z.number().int().nonnegative(),
+    checked: z.number().int().nonnegative(),
+    online: z.number().int().nonnegative(),
+    offline: z.number().int().nonnegative(),
+    /** Channels actually disabled by this run (0 when exclusion is off). */
+    excluded: z.number().int().nonnegative(),
+    startedAt: IsoDateTimeSchema,
+    finishedAt: IsoDateTimeSchema.nullable(),
+    error: z.string().max(500).nullable(),
+  })
+  .strict();
+export type IptvHealthCheckJob = z.infer<typeof IptvHealthCheckJobSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Per-group access control                                                    */

@@ -134,6 +134,42 @@ export interface DesktopSettings {
   /** Close button hides to the system tray instead of quitting. */
   minimizeToTray: boolean;
   launchAtLogin: boolean;
+  /** Silently check GitHub Releases on launch and periodically while in the tray. */
+  autoCheckUpdates: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Self-update                                                                */
+/* -------------------------------------------------------------------------- */
+
+export type DesktopInstallKind = 'nsis' | 'portable';
+
+export type DesktopUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+/** Snapshot of the desktop client's self-update state (pushed on every change). */
+export interface DesktopUpdateState {
+  status: DesktopUpdateStatus;
+  currentVersion: string;
+  installKind: DesktopInstallKind;
+  latestVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  assetName: string | null;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  percent: number | null;
+  downloadedPath: string | null;
+  error: string | null;
+  lastCheckedAt: string | null;
 }
 
 /** Absolute executables discovered on this machine; `null` = not found. */
@@ -287,6 +323,18 @@ export interface StreamForgeDesktopBridge {
   /* -- shell helpers ----------------------------------------------------- */
   revealInFolder(path: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+
+  /* -- self-update ------------------------------------------------------- */
+  getUpdateState(): Promise<DesktopUpdateState>;
+  /** Ask GitHub Releases for the newest published version. */
+  checkForUpdates(): Promise<DesktopUpdateState>;
+  /** Stream the matched installer to disk (SHA-256 verified when published). */
+  downloadUpdate(): Promise<DesktopUpdateState>;
+  cancelUpdateDownload(): Promise<boolean>;
+  /** Launch the downloaded installer and quit so it can replace this build. */
+  installUpdate(): Promise<void>;
+  /** Subscribe to main-process update state; returns an unsubscribe function. */
+  onUpdateStateChange(callback: (state: DesktopUpdateState) => void): () => void;
 }
 
 /* -------------------------------------------------------------------------- */

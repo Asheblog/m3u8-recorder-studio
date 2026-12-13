@@ -298,6 +298,9 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
 
   app.addHook('onClose', async () => {
     ctx.hub.closeAll();
+    // Abort any in-flight availability sweep: its probes hold sockets and would
+    // otherwise outlive the HTTP listener during a rolling restart.
+    ctx.iptvHealthChecker.stopAll();
     // Order matters: kill and reap every recording process tree *first*, then close
     // the egress proxy, so an in-flight child request cannot be torn down in the
     // middle of an upstream handshake and leave a socket dangling.

@@ -304,6 +304,25 @@ export const MIGRATIONS: readonly Migration[] = [
     name: '003-task-live-detection',
     sql: 'ALTER TABLE tasks ADD COLUMN is_live INTEGER NOT NULL DEFAULT 0;',
   },
+  {
+    name: '004-iptv-channel-health',
+    sql: /* sql */ `
+      /* ------------------------- IPTV channel health ---------------------------- */
+      /* Availability is a per-channel fact discovered by an explicit probe, so it
+         lives next to the row instead of in a separate job table: the UI needs it
+         on every channel card and the "exclude unavailable" pass is a plain
+         UPDATE. The value 'unknown' keeps freshly imported channels neutral. */
+      ALTER TABLE iptv_channels ADD COLUMN health_status TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (health_status IN ('unknown','online','offline'));
+      ALTER TABLE iptv_channels ADD COLUMN latency_ms INTEGER;
+      ALTER TABLE iptv_channels ADD COLUMN last_checked_at TEXT;
+      ALTER TABLE iptv_channels ADD COLUMN last_check_error TEXT;
+
+      /* Counting enabled/disabled channels per source is the hot path for the
+         source list (channelCount + disabledChannelCount). */
+      CREATE INDEX iptv_channels_source_enabled_idx ON iptv_channels(source_id, is_enabled);
+    `,
+  },
 ];
 
 export interface MigrationResult {

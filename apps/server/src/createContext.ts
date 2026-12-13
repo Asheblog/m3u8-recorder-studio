@@ -7,6 +7,7 @@ import { AuditService } from './services/audit.js';
 import { bootstrapFirstRun } from './services/bootstrap.js';
 import { ScheduleManager } from './services/scheduler.js';
 import { SettingsService } from './services/settings.js';
+import { IptvHealthChecker } from './services/iptvHealthChecker.js';
 import { StorageService } from './services/storage.js';
 import { TicketService } from './services/tickets.js';
 import { resolveExecutableOnPath } from './lib/executable.js';
@@ -61,6 +62,8 @@ export interface CreatedContext {
   closeSsrfProxy(): Promise<void>;
   /** Stop the background schedule loop (idempotent). */
   stopScheduler(): void;
+  /** Abort any in-flight IPTV availability sweep (idempotent). */
+  stopHealthChecker(): void;
 }
 
 export async function createContext(options: CreateContextOptions): Promise<CreatedContext> {
@@ -191,6 +194,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     tickets,
     recorder,
     scheduler: new ScheduleManager({ dbh: handle, recorder, settings, audit, log }),
+    iptvHealthChecker: new IptvHealthChecker({ dbh: handle, settings, log }),
     ssrfProxy,
     hub,
     log,
@@ -202,7 +206,7 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     await recorder.reconcileOnBoot();
   }
 
-  return { ctx, ownsDb, close: closeDb, closeSsrfProxy, stopScheduler: () => ctx.scheduler.stop() };
+  return { ctx, ownsDb, close: closeDb, closeSsrfProxy, stopScheduler: () => ctx.scheduler.stop(), stopHealthChecker: () => ctx.iptvHealthChecker.stopAll() };
 }
 
 /** Close everything owned by a context (idempotent). */
@@ -222,9 +226,15 @@ export async function disposeContextAsync(owned: {
   close: () => void;
   closeSsrfProxy?: () => Promise<void>;
   stopScheduler?: () => void;
+  stopHealthChecker?: () => void;
 }): Promise<void> {
   try {
     owned.stopScheduler?.();
+  } catch {
+    /* best effort during shutdown */
+  }
+  try {
+    owned.stopHealthChecker?.();
   } catch {
     /* best effort during shutdown */
   }

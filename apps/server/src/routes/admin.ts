@@ -836,7 +836,19 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
 
   fastify.get('/iptv-sources', async () => {
     const rows = ctx.dbh.db.select().from(iptvSources).all();
-    return rows.map(adminSourceMapper) satisfies IptvSource[];
+    // One aggregate query feeds "已排除 N" for every row in the table.
+    const disabledRows = ctx.dbh.sqlite
+      .prepare(
+        `SELECT source_id AS sourceId, COUNT(*) AS disabled
+           FROM iptv_channels
+          WHERE is_enabled = 0
+          GROUP BY source_id`,
+      )
+      .all() as Array<{ sourceId: string; disabled: number }>;
+    const disabled = new Map(disabledRows.map((row) => [row.sourceId, Number(row.disabled ?? 0)]));
+    return rows.map((row) =>
+      adminSourceMapper(row, disabled.get(row.id) ?? 0),
+    ) satisfies IptvSource[];
   });
 
   /**
@@ -1157,7 +1169,10 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
 /* Mappers                                                                    */
 /* -------------------------------------------------------------------------- */
 
-function adminSourceMapper(row: typeof iptvSources.$inferSelect): IptvSource {
+function adminSourceMapper(
+  row: typeof iptvSources.$inferSelect,
+  disabledChannelCount = 0,
+): IptvSource {
   return {
     id: row.id,
     userId: row.userId ?? null,
@@ -1167,6 +1182,7 @@ function adminSourceMapper(row: typeof iptvSources.$inferSelect): IptvSource {
     url: row.url ?? null,
     customProxy: row.customProxy ?? null,
     channelCount: Number(row.channelCount ?? 0),
+    disabledChannelCount,
     isEnabled: row.isEnabled === true,
     syncIntervalMinutes: Number(row.syncIntervalMinutes ?? 0),
     syncStatus: row.syncStatus,

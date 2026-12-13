@@ -4,6 +4,7 @@ import type { RecorderManager } from './engine/recorderManager.js';
 import type { ScheduleManager } from './services/scheduler.js';
 import type { AuditService } from './services/audit.js';
 import type { SettingsService } from './services/settings.js';
+import type { IptvHealthChecker } from './services/iptvHealthChecker.js';
 import type { StorageService } from './services/storage.js';
 import type { TicketService } from './services/tickets.js';
 import type { AuthenticatedUser } from './security/rbac.js';
@@ -29,6 +30,13 @@ export interface AppContext {
   readonly recorder: RecorderManager;
   /** 定时录制 scheduler; started by the process entry point, stopped on shutdown. */
   readonly scheduler: ScheduleManager;
+  /**
+   * Batch IPTV availability sweeps ("验证直播源可用情况并排除不可用的").
+   *
+   * Lives in the context so the IPTV routes and the shutdown hook share one
+   * instance — a check holds open sockets and must be aborted on close.
+   */
+  readonly iptvHealthChecker: IptvHealthChecker;
   /**
    * Loopback egress filter every recording child process is forced through.
    *

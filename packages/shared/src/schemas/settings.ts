@@ -98,6 +98,7 @@ export const AuditActionSchema = z.enum([
   'iptv.source_updated',
   'iptv.source_deleted',
   'iptv.access_updated',
+  'iptv.health_checked',
   'file.downloaded',
   'file.deleted',
 ]);

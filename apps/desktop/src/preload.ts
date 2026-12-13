@@ -19,6 +19,7 @@ import type {
   DesktopPlatformInfo,
   DesktopServerProfile,
   DesktopSettings,
+  DesktopUpdateState,
   DownloadProgressEvent,
   DownloadRequest,
   DownloadResult,
@@ -109,6 +110,14 @@ const bridge: StreamForgeDesktopBridge = {
   }) => ipcRenderer.invoke(IPC.playerOpen, input) as Promise<void>,
   revealInFolder: (targetPath) => ipcRenderer.invoke(IPC.shellReveal, targetPath) as Promise<void>,
   openExternal: (url) => ipcRenderer.invoke(IPC.shellOpenExternal, url) as Promise<void>,
+
+  /* -- self-update ------------------------------------------------------- */
+  getUpdateState: () => ipcRenderer.invoke(IPC.updateGetState) as Promise<DesktopUpdateState>,
+  checkForUpdates: () => ipcRenderer.invoke(IPC.updateCheck) as Promise<DesktopUpdateState>,
+  downloadUpdate: () => ipcRenderer.invoke(IPC.updateDownload) as Promise<DesktopUpdateState>,
+  cancelUpdateDownload: () => ipcRenderer.invoke(IPC.updateCancelDownload) as Promise<boolean>,
+  installUpdate: () => ipcRenderer.invoke(IPC.updateInstall) as Promise<void>,
+  onUpdateStateChange: (callback) => subscribe<DesktopUpdateState>(IPC.updateStateChanged, callback),
 };
 
 const frozenBridge = Object.freeze(bridge);

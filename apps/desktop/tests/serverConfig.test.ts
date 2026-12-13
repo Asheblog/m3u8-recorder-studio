@@ -373,6 +373,31 @@ describe('config persistence', () => {
       }),
     ).toThrow();
   });
+
+  it('fills autoCheckUpdates=true for a config written before the field existed', () => {
+    // An older `config.json` has no `autoCheckUpdates`; loading it must keep the
+    // updater on rather than silently disabling the version check.
+    const configPath = path.join(tmpDir, 'config.json');
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        servers: [],
+        activeServerId: null,
+        settings: {
+          downloadDir: null,
+          playerKind: 'potplayer',
+          playerPath: null,
+          autoSyncDownloads: true,
+          minimizeToTray: true,
+          launchAtLogin: false,
+        },
+        window: { width: 1440, height: 900, x: null, y: null, maximized: false },
+      }),
+      'utf8',
+    );
+    expect(loadConfig(configPath).settings.autoCheckUpdates).toBe(true);
+  });
 });
 
 describe('defaults', () => {
@@ -388,6 +413,7 @@ describe('defaults', () => {
     expect(settings.downloadDir).toBeNull();
     expect(settings.minimizeToTray).toBe(true);
     expect(settings.launchAtLogin).toBe(false);
+    expect(settings.autoCheckUpdates).toBe(true);
   });
 });
 

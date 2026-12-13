@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   RecordingOptionsSchema,
+  StartIptvHealthCheckSchema,
   type GroupIptvAccess,
   type IptvChannel,
   type IptvSource,
@@ -29,6 +30,7 @@ import {
   verifyStreamProxyTarget,
 } from '../services/iptvStream.js';
 import { parseStringArray } from '../services/mappers.js';
+import type { HealthCheckChannel } from '../services/iptvHealthChecker.js';
 
 /**
  * `/api/iptv` — sources, channels, per-group access and the logo image proxy.
@@ -345,6 +347,25 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     }
   };
 
+  /**
+   * `sourceId -> disabled channel count`, in one aggregate query.
+   *
+   * The source list shows "已排除 N" next to the channel count, so a health
+   * sweep's effect is visible without opening every source. One `GROUP BY` keeps
+   * that free even with thousands of channels.
+   */
+  const disabledCounts = (): Map<string, number> => {
+    const rows = ctx.dbh.sqlite
+      .prepare(
+        `SELECT source_id AS sourceId, COUNT(*) AS disabled
+           FROM iptv_channels
+          WHERE is_enabled = 0
+          GROUP BY source_id`,
+      )
+      .all() as Array<{ sourceId: string; disabled: number }>;
+    return new Map(rows.map((row) => [row.sourceId, Number(row.disabled ?? 0)]));
+  };
+
   const channelConditions = (user: AuthenticatedUser, { sourceId, q }: z.infer<typeof ChannelsQuerySchema>) => {
     const allowed = allowedSourceIds(user);
     const conditions = [eq(iptvChannels.isEnabled, true), sql`EXISTS (
@@ -384,7 +405,14 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
               .where(sql`id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`)
               .all();
 
-    return rows.map((row) => toIptvSource(row, user.role === 'admin' || row.userId === user.id));
+    const disabled = disabledCounts();
+    return rows.map((row) =>
+      toIptvSource(
+        row,
+        user.role === 'admin' || row.userId === user.id,
+        disabled.get(row.id) ?? 0,
+      ),
+    );
   });
 
   /* ---------------------------------------------------------------------- */
@@ -515,6 +543,14 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     }
     if (!source.isEnabled) throw new AppError('CONFLICT', 'Enable this source before refreshing it');
     if (syncingSources.has(id)) throw new AppError('CONFLICT', 'This source is already syncing');
+    // A refresh replaces every channel row, which would discard the health
+    // results an in-flight sweep is still writing. Serialise the two instead.
+    if (ctx.iptvHealthChecker.isSourceChecking(id)) {
+      throw new AppError(
+        'CONFLICT',
+        'This source is currently being verified; wait for the check to finish',
+      );
+    }
 
     const settings = ctx.settings.get();
     const updatedAt = nowIso();
@@ -660,6 +696,236 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
   fastify.post('/sources/:id/refresh', { preHandler: fastify.requireAuth }, refreshHandler);
   fastify.post('/sources/:id/sync', { preHandler: fastify.requireAuth }, refreshHandler);
+
+  /* ---------------------------------------------------------------------- */
+  /* Availability checks ("快速验证直播源可用情况")                          */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Sources whose channels this user may verify.
+   *
+   * A check performs outbound network calls in bulk, so it is limited to the
+   * same principals that may refresh a source: admins (global sources) and the
+   * owner of a personal source. Group-granted read access is *not* enough.
+   */
+  const verifiableSources = (user: AuthenticatedUser) => {
+    const rows = ctx.dbh.db.select().from(iptvSources).all();
+    return rows.filter(
+      (row) => row.isEnabled && (user.role === 'admin' || row.userId === user.id),
+    );
+  };
+
+  const viewer = (user: AuthenticatedUser): { userId: string; isAdmin: boolean } => ({
+    userId: user.id,
+    isAdmin: user.role === 'admin',
+  });
+
+  /**
+   * `POST /api/iptv/health-check` — start a sweep.
+   *
+   * Answers `202` with the job snapshot: the caller polls `GET
+   * /api/iptv/health-check` for progress instead of holding one long request
+   * open (a full source can take tens of seconds).
+   */
+  fastify.post('/health-check', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    const parsed = StartIptvHealthCheckSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_FAILED',
+        parsed.error.issues[0]?.message ?? 'Invalid health check payload',
+      );
+    }
+    const { sourceId, channelIds, excludeUnavailable, includeDisabled, timeoutMs, concurrency } =
+      parsed.data;
+
+    const manageable = verifiableSources(user);
+    if (manageable.length === 0) {
+      throw new AppError('FORBIDDEN', 'You have no IPTV source you are allowed to verify');
+    }
+    const manageableIds = new Set(manageable.map((row) => row.id));
+    // A sync deletes and re-inserts every channel row, which would orphan the ids
+    // this sweep is about to write. Refuse instead of racing it.
+    const syncing = manageable.find((row) => syncingSources.has(row.id));
+    if (syncing !== undefined && (sourceId === undefined || sourceId === syncing.id)) {
+      throw new AppError(
+        'CONFLICT',
+        `Source "${syncing.name}" is syncing; verify it once the sync finishes`,
+      );
+    }
+    const proxyBySource = new Map(manageable.map((row) => [row.id, row.customProxy ?? null]));
+
+    let targetSource: { id: string; name: string } | null = null;
+    if (sourceId !== undefined) {
+      const source = manageable.find((row) => row.id === sourceId);
+      if (!source) throw new AppError('NOT_FOUND', 'IPTV source not found');
+      targetSource = { id: source.id, name: source.name };
+    }
+
+    const conditions = [
+      sql`${iptvChannels.sourceId} IN (${sql.join([...manageableIds].map((id) => sql`${id}`), sql`, `)})`,
+    ];
+    if (targetSource !== null) conditions.push(eq(iptvChannels.sourceId, targetSource.id));
+    if (channelIds !== undefined) {
+      conditions.push(
+        sql`${iptvChannels.id} IN (${sql.join(channelIds.map((id) => sql`${id}`), sql`, `)})`,
+      );
+    }
+    if (!includeDisabled) conditions.push(eq(iptvChannels.isEnabled, true));
+
+    const rows = ctx.dbh.db
+      .select()
+      .from(iptvChannels)
+      .where(and(...conditions))
+      .all();
+
+    if (channelIds !== undefined && rows.length !== new Set(channelIds).size) {
+      throw new AppError('NOT_FOUND', 'One or more channels were not found');
+    }
+
+    const channels: HealthCheckChannel[] = rows.map((row) => ({
+      id: row.id,
+      sourceId: row.sourceId,
+      url: row.url,
+      name: row.name,
+      proxyUrl: proxyBySource.get(row.sourceId) ?? null,
+    }));
+
+    const job = ctx.iptvHealthChecker.start({
+      userId: user.id,
+      isAdmin: user.role === 'admin',
+      sourceId: targetSource?.id ?? null,
+      sourceName: targetSource?.name ?? null,
+      channels,
+      excludeUnavailable,
+      timeoutMs,
+      concurrency,
+    });
+
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'iptv.health_checked',
+      targetType: 'iptv_source',
+      targetId: targetSource?.id ?? null,
+      details: {
+        jobId: job.id,
+        channelCount: job.total,
+        excludeUnavailable,
+        includeDisabled,
+      },
+      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+    });
+
+    return reply.code(202).send(job);
+  });
+
+  /** Latest job for this caller (or any job for an admin). */
+  fastify.get('/health-check', { preHandler: fastify.requireAuth }, async (request) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    return { job: ctx.iptvHealthChecker.getLatest(viewer(user)) };
+  });
+
+  fastify.get('/health-check/:jobId', { preHandler: fastify.requireAuth }, async (request) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    const { jobId } = request.params as { jobId: string };
+    const job = ctx.iptvHealthChecker.getJob(jobId, viewer(user));
+    if (!job) throw new AppError('NOT_FOUND', 'Health check job not found');
+    return job;
+  });
+
+  fastify.post(
+    '/health-check/:jobId/cancel',
+    { preHandler: fastify.requireAuth },
+    async (request) => {
+      requireIptvEnabled();
+      const user = requireUser(request);
+      const { jobId } = request.params as { jobId: string };
+      return ctx.iptvHealthChecker.cancel(jobId, viewer(user));
+    },
+  );
+
+  /**
+   * `POST /api/iptv/sources/:id/restore-channels` — undo an exclusion pass.
+   *
+   * Re-enabling is deliberately one click: an over-eager sweep (or a temporary
+   * upstream outage) must never leave an operator with a permanently gutted
+   * source. Health state is reset to `unknown` because nothing has been verified
+   * since.
+   */
+  fastify.post(
+    '/sources/:id/restore-channels',
+    { preHandler: fastify.requireAuth },
+    async (request, reply) => {
+      requireIptvEnabled();
+      const user = requireUser(request);
+      const { id } = request.params as { id: string };
+
+      const source = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
+      if (!source) throw new AppError('NOT_FOUND', 'IPTV source not found');
+      if (source.userId !== user.id && user.role !== 'admin') {
+        throw new AppError('FORBIDDEN', 'You cannot restore channels for this IPTV source');
+      }
+      if (ctx.iptvHealthChecker.isSourceChecking(id)) {
+        throw new AppError('CONFLICT', 'This source is currently being verified');
+      }
+      if (syncingSources.has(id)) {
+        throw new AppError('CONFLICT', 'This source is currently syncing');
+      }
+
+      const updatedAt = nowIso();
+      let restored = 0;
+      const apply = ctx.dbh.sqlite.transaction(() => {
+        const result = ctx.dbh.sqlite
+          .prepare(
+            `UPDATE iptv_channels
+                SET is_enabled = 1,
+                    health_status = 'unknown',
+                    latency_ms = NULL,
+                    last_check_error = NULL,
+                    updated_at = @updatedAt
+              WHERE source_id = @sourceId AND is_enabled = 0`,
+          )
+          .run({ sourceId: id, updatedAt });
+        restored = Number(result.changes ?? 0);
+
+        ctx.dbh.sqlite
+          .prepare(
+            `UPDATE iptv_sources
+                SET channel_count = (
+                      SELECT COUNT(*) FROM iptv_channels
+                       WHERE source_id = iptv_sources.id AND is_enabled = 1
+                    ),
+                    updated_at = @updatedAt
+              WHERE id = @sourceId`,
+          )
+          .run({ sourceId: id, updatedAt });
+      });
+      apply();
+
+      if (restored > 0) {
+        ctx.audit.record({
+          userId: user.id,
+          username: user.username,
+          action: 'iptv.source_updated',
+          targetType: 'iptv_source',
+          targetId: id,
+          details: { restored, reason: 'health-check-restore' },
+          ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+        });
+      }
+
+      const refreshed = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
+      if (!refreshed) throw new AppError('NOT_FOUND', 'IPTV source not found');
+      return reply.send({
+        restored,
+        source: toIptvSource(refreshed, true, 0),
+      });
+    },
+  );
 
   const requireMediaProxyUser = (userId: string): AuthenticatedUser => {
     const user = ctx.rbacLoadUser(userId);
@@ -893,7 +1159,11 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 /* Row mappers                                                                */
 /* -------------------------------------------------------------------------- */
 
-function toIptvSource(row: typeof iptvSources.$inferSelect, canManage: boolean): IptvSource {
+function toIptvSource(
+  row: typeof iptvSources.$inferSelect,
+  canManage: boolean,
+  disabledChannelCount = 0,
+): IptvSource {
   return {
     id: row.id,
     userId: row.userId ?? null,
@@ -903,6 +1173,7 @@ function toIptvSource(row: typeof iptvSources.$inferSelect, canManage: boolean):
     url: row.url ?? null,
     ...(canManage ? { customProxy: row.customProxy } : {}),
     channelCount: Number(row.channelCount ?? 0),
+    disabledChannelCount,
     isEnabled: row.isEnabled === true,
     syncIntervalMinutes: Number(row.syncIntervalMinutes ?? 0),
     syncStatus: row.syncStatus,
@@ -926,6 +1197,10 @@ function toIptvChannel(row: typeof iptvChannels.$inferSelect): IptvChannel {
     category: row.category ?? null,
     isEnabled: row.isEnabled === true,
     sortOrder: Number(row.sortOrder ?? 0),
+    healthStatus: row.healthStatus ?? 'unknown',
+    latencyMs: row.latencyMs === null || row.latencyMs === undefined ? null : Number(row.latencyMs),
+    lastCheckedAt: row.lastCheckedAt ? new Date(row.lastCheckedAt).toISOString() : null,
+    lastCheckError: row.lastCheckError ?? null,
     createdAt: new Date(row.createdAt).toISOString(),
     updatedAt: new Date(row.updatedAt).toISOString(),
   };

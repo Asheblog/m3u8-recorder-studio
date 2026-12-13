@@ -113,6 +113,42 @@ export interface DesktopSettings {
   autoSyncDownloads: boolean;
   minimizeToTray: boolean;
   launchAtLogin: boolean;
+  /** Silently check GitHub Releases on launch and periodically while in the tray. */
+  autoCheckUpdates?: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Self-update                                                                */
+/* -------------------------------------------------------------------------- */
+
+export type DesktopInstallKind = 'nsis' | 'portable';
+
+export type DesktopUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+/** Snapshot of the desktop client's self-update state. */
+export interface DesktopUpdateState {
+  status: DesktopUpdateStatus;
+  currentVersion: string;
+  installKind: DesktopInstallKind;
+  latestVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  assetName: string | null;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  percent: number | null;
+  downloadedPath: string | null;
+  error: string | null;
+  lastCheckedAt: string | null;
 }
 
 /** Absolute executables discovered on this machine; `null` = not found. */
@@ -259,6 +295,15 @@ export interface StreamForgeDesktopBridge {
   /* -- shell helpers ----------------------------------------------------- */
   revealInFolder(path: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+
+  /* -- self-update ------------------------------------------------------- */
+  /** Optional so a renderer can talk to an older main process without a crash. */
+  getUpdateState?(): Promise<DesktopUpdateState>;
+  checkForUpdates?(): Promise<DesktopUpdateState>;
+  downloadUpdate?(): Promise<DesktopUpdateState>;
+  cancelUpdateDownload?(): Promise<boolean>;
+  installUpdate?(): Promise<void>;
+  onUpdateStateChange?(callback: (state: DesktopUpdateState) => void): () => void;
 }
 
 /* -------------------------------------------------------------------------- */

@@ -101,6 +101,42 @@ jobs:
             throw "Missing required x64 release artifacts: $($missingArtifacts -join ', ')"
           }
           Write-Host "Release artifacts OK: $($requiredArtifacts -join ', ')"
+
+          # The in-app updater verifies what it downloads, so every release ships
+          # both a sha256sum-style manifest and a machine-readable latest.json.
+          # They are generated here (never committed) so they always match the
+          # binaries produced by this exact build.
+          $setupName = "StreamForge-Setup-$version-x64.exe"
+          $portableName = "StreamForge-$version-x64-portable.exe"
+          $setupPath = Join-Path 'release' $setupName
+          $portablePath = Join-Path 'release' $portableName
+
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupSize = (Get-Item -LiteralPath $setupPath).Length
+          $portableSize = (Get-Item -LiteralPath $portablePath).Length
+
+          $sums = @(
+            "$setupHash  $setupName",
+            "$portableHash  $portableName"
+          ) -join "`n"
+          Set-Content -LiteralPath (Join-Path 'release' 'SHA256SUMS.txt') -Value $sums -Encoding utf8NoBOM
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          $manifest = [ordered]@{
+            version     = $version
+            tag         = $tag
+            publishedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            releaseUrl  = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/tag/$tag"
+            assets      = [ordered]@{
+              nsis     = [ordered]@{ name = $setupName; size = $setupSize; sha256 = $setupHash }
+              portable = [ordered]@{ name = $portableName; size = $portableSize; sha256 = $portableHash }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path 'release' 'latest.json') -Encoding utf8NoBOM
+
+          Write-Host 'Updater manifests OK: latest.json, SHA256SUMS.txt'
+          Get-Content -LiteralPath (Join-Path 'release' 'latest.json')
           Get-ChildItem -Recurse release | Select-Object FullName, Length | Format-Table -AutoSize
 
       - name: Upload Windows executables as artifacts
@@ -111,6 +147,8 @@ jobs:
             apps/desktop/release/*.exe
             apps/desktop/release/*.blockmap
             apps/desktop/release/latest.yml
+            apps/desktop/release/latest.json
+            apps/desktop/release/SHA256SUMS.txt
           retention-days: 30
           if-no-files-found: error
 
@@ -127,6 +165,8 @@ jobs:
             apps/desktop/release/*.exe
             apps/desktop/release/*.blockmap
             apps/desktop/release/latest.yml
+            apps/desktop/release/latest.json
+            apps/desktop/release/SHA256SUMS.txt
           body: |
             ## StreamForge ${{ github.ref_name }} — Windows desktop client
 
@@ -136,6 +176,12 @@ jobs:
             | ---- | ---------- |
             | `StreamForge-Setup-*-x64.exe` | NSIS installer (Start menu + desktop shortcut, per-user install) |
             | `StreamForge-*-x64-portable.exe` | Portable single-file build — no install, run from anywhere |
+
+            ### Built-in updater
+            The client checks this release automatically on launch (tray → **检查更新…**
+            forces a check). **立即在线升级** downloads the matching build, verifies its
+            SHA-256 against `SHA256SUMS.txt`, runs the installer and relaunches.
+            Portable users receive the new `.exe` next to the current one.
 
             ### First run
             1. Launch StreamForge.

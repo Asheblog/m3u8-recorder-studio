@@ -4,7 +4,10 @@ import {
   CreateIptvSourceSchema,
   CreateTaskSchema,
   HttpUrlSchema,
+  IptvChannelSchema,
+  IptvHealthCheckJobSchema,
   RecordingOptionsSchema,
+  StartIptvHealthCheckSchema,
   SystemSettingsSchema,
   WsClientMessageSchema,
   WsServerMessageSchema,
@@ -229,6 +232,104 @@ describe('Iptv schemas', () => {
     expect(
       CreateIptvSourceSchema.safeParse({ name: 'A', type: 'm3u', url: 'file:///etc/passwd' }).success,
     ).toBe(false);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* IPTV availability check                                                    */
+/* -------------------------------------------------------------------------- */
+
+describe('StartIptvHealthCheckSchema', () => {
+  it('applies the "exclude unavailable" defaults', () => {
+    const parsed = StartIptvHealthCheckSchema.parse({});
+    expect(parsed.excludeUnavailable).toBe(true);
+    expect(parsed.includeDisabled).toBe(false);
+    expect(parsed.timeoutMs).toBe(3500);
+    expect(parsed.concurrency).toBe(24);
+    expect(parsed.sourceId).toBeUndefined();
+  });
+
+  it('accepts a source id, a channel selection and explicit tuning', () => {
+    expect(
+      StartIptvHealthCheckSchema.safeParse({
+        sourceId: 'src-1',
+        channelIds: ['c1', 'c2'],
+        excludeUnavailable: false,
+        includeDisabled: true,
+        timeoutMs: 1500,
+        concurrency: 8,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects unknown keys, empty selections and out-of-range tuning', () => {
+    expect(StartIptvHealthCheckSchema.safeParse({ url: 'https://e.com/a.m3u' }).success).toBe(false);
+    expect(StartIptvHealthCheckSchema.safeParse({ channelIds: [] }).success).toBe(false);
+    expect(StartIptvHealthCheckSchema.safeParse({ timeoutMs: 100 }).success).toBe(false);
+    expect(StartIptvHealthCheckSchema.safeParse({ concurrency: 0 }).success).toBe(false);
+  });
+});
+
+describe('IptvHealthCheckJobSchema', () => {
+  const job = {
+    id: 'job-1',
+    sourceId: null,
+    sourceName: null,
+    status: 'running',
+    excludeUnavailable: true,
+    total: 10,
+    checked: 4,
+    online: 3,
+    offline: 1,
+    excluded: 1,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    finishedAt: null,
+    error: null,
+  };
+
+  it('accepts a realistic snapshot', () => {
+    expect(IptvHealthCheckJobSchema.safeParse(job).success).toBe(true);
+  });
+
+  it('rejects an unknown lifecycle status', () => {
+    expect(IptvHealthCheckJobSchema.safeParse({ ...job, status: 'paused' }).success).toBe(false);
+  });
+
+  it('rejects negative counters', () => {
+    expect(IptvHealthCheckJobSchema.safeParse({ ...job, excluded: -1 }).success).toBe(false);
+  });
+});
+
+describe('IptvChannelSchema health fields', () => {
+  const channel = {
+    id: 'ch-1',
+    sourceId: 'src-1',
+    externalId: 'cctv-1',
+    name: 'CCTV-1',
+    url: 'https://e.com/cctv1.m3u8',
+    isEnabled: true,
+  };
+
+  it('keeps health fields optional for an unverified channel', () => {
+    const parsed = IptvChannelSchema.parse(channel);
+    expect(parsed.healthStatus).toBeUndefined();
+    expect(parsed.latencyMs).toBeUndefined();
+  });
+
+  it('accepts a verified channel', () => {
+    expect(
+      IptvChannelSchema.safeParse({
+        ...channel,
+        healthStatus: 'online',
+        latencyMs: 82,
+        lastCheckedAt: '2026-01-01T00:00:00.000Z',
+        lastCheckError: null,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects an unknown health status', () => {
+    expect(IptvChannelSchema.safeParse({ ...channel, healthStatus: 'maybe' }).success).toBe(false);
   });
 });
 

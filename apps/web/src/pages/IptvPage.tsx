@@ -1,18 +1,3 @@
-/**
- * `IptvPage` — live preview + channel grid (`/iptv`).
- *
- * Desktop layout (≥1024px): a 3-column CSS grid
- *   ┌ sources (220px) ┬ channel list (1fr) ┬ 16:9 stage (min 380px) ┐
- * The stage sticks to the top of its column so scrolling a long channel list
- * never hides the video.
- *
- * Mobile: sources collapse into a horizontal chip row, the stage moves to the
- * top (a phone streams video first, lists second), and the channel grid follows.
- *
- * Channel logos are loaded through `/api/iptv/image-proxy` (auth + SSRF-checked),
- * never straight from the upstream host.
- */
-
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -26,8 +11,10 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
+  ShieldCheck,
   Signal,
   Square,
   Trash2,
@@ -42,7 +29,21 @@ import { useTerminalStore } from '@/stores/terminalStore';
 import { toast } from '@/stores/uiStore';
 import { ApiError } from '@/lib/apiClient';
 import { iptvApi } from '@/lib/api';
-import { useIptvAccess, useIptvChannels, useIptvChannelGroups, useIptvSources, useIptvStreamTicket, useRecordChannels, useRefreshIptvSource, useDeleteIptvSource, useUpdateSystemSettings } from '@/hooks/queries';
+import {
+  useCancelIptvHealthCheck,
+  useDeleteIptvSource,
+  useIptvAccess,
+  useIptvChannelGroups,
+  useIptvChannels,
+  useIptvHealthCheckStatus,
+  useIptvSources,
+  useIptvStreamTicket,
+  useRecordChannels,
+  useRefreshIptvSource,
+  useRestoreIptvSourceChannels,
+  useStartIptvHealthCheck,
+  useUpdateSystemSettings,
+} from '@/hooks/queries';
 import { getAccessToken } from '@/lib/tokenStore';
 import { desktopFiles, isDesktop } from '@/lib/desktopBridge';
 import { Badge } from '@/components/ui/Badge';
@@ -143,6 +144,17 @@ function ChannelLogo({ channel, size = 32 }: { channel: IptvChannel; size?: numb
 }
 
 /* -------------------------------------------------------------------------- */
+/* Latency tone                                                              */
+/* -------------------------------------------------------------------------- */
+
+/** Colour the measured round-trip so a slow-but-alive channel is obvious. */
+function latencyTone(latencyMs: number): string {
+  if (latencyMs < 300) return 'text-[var(--status-success)]';
+  if (latencyMs < 800) return 'text-[var(--status-warning)]';
+  return 'text-[var(--text-muted)]';
+}
+
+/* -------------------------------------------------------------------------- */
 /* Source list                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -156,6 +168,9 @@ function SourceList({
   canManage,
   onEdit,
   onDelete,
+  onVerify,
+  onRestore,
+  busy,
 }: {
   sources: IptvSource[];
   selectedId: string | null;
@@ -166,6 +181,10 @@ function SourceList({
   canManage?: boolean;
   onEdit?: (source: IptvSource) => void;
   onDelete?: (source: IptvSource) => void;
+  onVerify?: (source: IptvSource) => void;
+  onRestore?: (source: IptvSource) => void;
+  /** A sweep is running: every per-source action is disabled. */
+  busy?: boolean;
 }) {
   return (
     <div className="flex flex-col gap-1">
@@ -185,6 +204,8 @@ function SourceList({
 
       {sources.map((source) => {
         const active = source.id === selectedId;
+        const manageable = canManage === true || source.userId === userId;
+        const excluded = source.disabledChannelCount ?? 0;
         return (
           <div
             key={source.id}
@@ -214,6 +235,7 @@ function SourceList({
                 </span>
                 <span className="block truncate text-[10px] text-[var(--text-muted)]">
                   {source.channelCount ?? 0} 个频道
+                  {excluded > 0 ? ` · 已排除 ${excluded}` : ''}
                   {source.syncStatus === 'syncing'
                     ? ' · 同步中'
                     : source.syncStatus === 'failed'
@@ -224,18 +246,42 @@ function SourceList({
                 </span>
               </span>
             </button>
-            {canManage === true || source.userId === userId ? <IconButton
-              label={source.syncStatus === 'syncing' ? '正在同步' : '重新同步订阅源'}
-              size="sm"
-              disabled={!source.isEnabled || refreshingId !== null}
-              onClick={() => onRefresh(source.id)}
-              className={HOVER_ACTION}
-            >
-              <RefreshCw
-                size={11}
-                className={refreshingId === source.id ? 'animate-[sf-spin_0.8s_linear_infinite]' : undefined}
-              />
-            </IconButton> : null}
+            {manageable ? (
+              <IconButton
+                label={`验证 ${source.name} 的频道可用性`}
+                size="sm"
+                disabled={!source.isEnabled || busy === true}
+                onClick={() => onVerify?.(source)}
+                className={HOVER_ACTION}
+              >
+                <ShieldCheck size={11} />
+              </IconButton>
+            ) : null}
+            {manageable && excluded > 0 ? (
+              <IconButton
+                label={`恢复 ${source.name} 中已排除的 ${excluded} 个频道`}
+                size="sm"
+                disabled={!source.isEnabled || busy === true}
+                onClick={() => onRestore?.(source)}
+                className={HOVER_ACTION}
+              >
+                <RotateCcw size={11} />
+              </IconButton>
+            ) : null}
+            {manageable ? (
+              <IconButton
+                label={source.syncStatus === 'syncing' ? '正在同步' : '重新同步订阅源'}
+                size="sm"
+                disabled={!source.isEnabled || refreshingId !== null || busy === true}
+                onClick={() => onRefresh(source.id)}
+                className={HOVER_ACTION}
+              >
+                <RefreshCw
+                  size={11}
+                  className={refreshingId === source.id ? 'animate-[sf-spin_0.8s_linear_infinite]' : undefined}
+                />
+              </IconButton>
+            ) : null}
             {canManage === true ? (
               <>
                 <IconButton
@@ -277,6 +323,9 @@ export function IptvPage(): React.JSX.Element {
   const recordChannels = useRecordChannels();
   const deleteSource = useDeleteIptvSource();
   const updateSettings = useUpdateSystemSettings();
+  const startHealthCheck = useStartIptvHealthCheck();
+  const cancelHealthCheck = useCancelIptvHealthCheck();
+  const restoreChannels = useRestoreIptvSourceChannels();
 
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [searchInput, setSearchInput] = useState('');
@@ -291,6 +340,7 @@ export function IptvPage(): React.JSX.Element {
   const [deletingSource, setDeletingSource] = useState<IptvSource | null>(null);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [scheduleSeed, setScheduleSeed] = useState<ScheduleChannelSeed | null>(null);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
 
   // A 403 from `/iptv/sources` means the whole IPTV feature is disabled.
   const iptvDisabled =
@@ -328,6 +378,72 @@ export function IptvPage(): React.JSX.Element {
     },
     { enabled: !iptvDisabled },
   );
+
+  const healthCheck = useIptvHealthCheckStatus({ enabled: !iptvDisabled });
+  const activeJob = healthCheck.data?.job ?? null;
+  const checking = activeJob?.status === 'running';
+
+  /* -- Availability sweep ------------------------------------------------- */
+
+  const verifySource = (source: IptvSource | null): void => {
+    void startHealthCheck
+      .mutateAsync({
+        ...(source === null ? {} : { sourceId: source.id }),
+        excludeUnavailable: true,
+      })
+      .then((job) => {
+        toast.success('开始验证频道可用性', `${job.total} 个频道，不可用的将自动排除`);
+      })
+      .catch((error: unknown) => {
+        toast.error(
+          '无法开始验证',
+          error instanceof ApiError || error instanceof Error ? error.message : undefined,
+        );
+      });
+  };
+
+  const restoreExcluded = (source: IptvSource): void => {
+    void restoreChannels
+      .mutateAsync(source.id)
+      .then((result) => {
+        toast.success(
+          result.restored > 0 ? `已恢复 ${result.restored} 个频道` : '没有需要恢复的频道',
+          source.name,
+        );
+      })
+      .catch((error: unknown) => {
+        toast.error('恢复失败', error instanceof Error ? error.message : undefined);
+      });
+  };
+
+  // Excluded channels must leave the grid as soon as they are written, so refresh
+  // the list while the sweep makes progress and once more when it ends.
+  const excludedCount = activeJob?.excluded ?? 0;
+  const jobStatus = activeJob?.status ?? null;
+  const refetchChannels = channels.refetch;
+  const refetchGroups = channelGroups.refetch;
+  const refetchSources = sources.refetch;
+  useEffect(() => {
+    if (excludedCount === 0 && jobStatus !== 'completed') return;
+    void refetchChannels();
+    void refetchGroups();
+    void refetchSources();
+  }, [excludedCount, jobStatus, refetchChannels, refetchGroups, refetchSources]);
+
+  const announcedJobId = useMemo(() => ({ value: null as string | null }), []);
+  useEffect(() => {
+    if (activeJob === null) return;
+    if (activeJob.status !== 'completed' && activeJob.status !== 'cancelled') return;
+    if (activeJob.checked === 0) return;
+    if (announcedJobId.value === activeJob.id) return;
+    announcedJobId.value = activeJob.id;
+    toast.success(
+      activeJob.status === 'completed' ? '频道验证完成' : '已停止验证',
+      `可用 ${activeJob.online} 个 · 不可用 ${activeJob.offline} 个${
+        activeJob.excluded > 0 ? ` · 已排除 ${activeJob.excluded} 个` : ''
+      }`,
+    );
+  }, [activeJob, announcedJobId]);
 
   const channelList = channels.data ?? [];
   const totalChannels = channelGroups.data?.total ?? channelList.length;
@@ -410,6 +526,8 @@ export function IptvPage(): React.JSX.Element {
 
   const totalChecked = checked.size;
   const allVisibleChecked = channelList.length > 0 && channelList.every((channel) => checked.has(channel.id));
+  const showJobBanner = activeJob !== null && (checking || activeJob.id !== dismissedJobId);
+  const scopedSource = sourceId === null ? null : visibleSources.find((source) => source.id === sourceId) ?? null;
 
   return (
     <div className="flex flex-col gap-3 px-3 py-3 md:px-5 md:py-4">
@@ -423,9 +541,21 @@ export function IptvPage(): React.JSX.Element {
         </div>
         <div className="ml-auto flex items-center gap-1.5">
           {isAdmin && !iptvDisabled ? (
-            <Button variant="secondary" size="md" icon={<Plus size={14} />} onClick={openCreateSource}>
-              新增订阅源
-            </Button>
+            <>
+              <Button
+                variant="secondary"
+                size="md"
+                icon={<ShieldCheck size={14} />}
+                loading={startHealthCheck.isPending}
+                disabled={checking === true}
+                onClick={() => verifySource(scopedSource)}
+              >
+                {sourceId === null ? '一键验源并排除不可用' : '验证当前源'}
+              </Button>
+              <Button variant="secondary" size="md" icon={<Plus size={14} />} onClick={openCreateSource}>
+                新增订阅源
+              </Button>
+            </>
           ) : null}
           {totalChecked > 0 ? (
             <Button
@@ -531,6 +661,9 @@ export function IptvPage(): React.JSX.Element {
                   canManage={isAdmin}
                   onEdit={openEditSource}
                   onDelete={(source) => setDeletingSource(source)}
+                  onVerify={verifySource}
+                  onRestore={restoreExcluded}
+                  busy={checking === true || restoreChannels.isPending}
                 />
                 {isAdmin ? (
                   <div className="mt-2 flex items-center gap-1 border-t border-[var(--border-subtle)] pt-2">
@@ -635,6 +768,72 @@ export function IptvPage(): React.JSX.Element {
 
           {/* Channel browser ---------------------------------------- */}
           <Card className="order-3 flex min-w-0 flex-col lg:order-3 xl:order-2">
+            {/* Availability sweep banner ----------------------------- */}
+            {showJobBanner && activeJob !== null ? (
+              <div
+                className={cn(
+                  'mb-2 rounded-[var(--radius-md)] border px-2.5 py-2',
+                  checking
+                    ? 'border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]',
+                )}
+                role="status"
+              >
+                <div className="flex items-center gap-1.5">
+                  <ShieldCheck
+                    size={12}
+                    className={checking ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'}
+                  />
+                  <p className="min-w-0 flex-1 truncate text-[11px] font-medium text-[var(--text-primary)]">
+                    {checking ? '正在验证频道可用性' : activeJob.status === 'cancelled' ? '验证已停止' : '验证完成'}
+                    <span className="ml-1 font-normal text-[var(--text-muted)]">
+                      · {activeJob.sourceName ?? '全部订阅源'}
+                    </span>
+                  </p>
+                  {checking ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={cancelHealthCheck.isPending}
+                      onClick={() => {
+                        void cancelHealthCheck
+                          .mutateAsync(activeJob.id)
+                          .catch((error: unknown) =>
+                            toast.error('停止失败', error instanceof Error ? error.message : undefined),
+                          );
+                      }}
+                    >
+                      停止验证
+                    </Button>
+                  ) : (
+                    <IconButton
+                      label="收起验证结果"
+                      size="sm"
+                      onClick={() => setDismissedJobId(activeJob.id)}
+                    >
+                      <X size={11} />
+                    </IconButton>
+                  )}
+                </div>
+
+                <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--status-neutral-soft)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-300"
+                    style={{
+                      width: `${activeJob.total === 0 ? 0 : Math.min(100, Math.round((activeJob.checked / activeJob.total) * 100))}%`,
+                    }}
+                  />
+                </div>
+
+                <p className="mt-1 text-[10px] tabular-nums text-[var(--text-muted)]">
+                  {activeJob.checked} / {activeJob.total} · 可用 {activeJob.online}
+                  {activeJob.excluded > 0 ? ` · 已排除 ${activeJob.excluded}` : ''}
+                  {activeJob.offline > activeJob.excluded ? ` · 不可用 ${activeJob.offline}` : ''}
+                  {activeJob.error !== null ? ` · ${activeJob.error}` : ''}
+                </p>
+              </div>
+            ) : null}
+
             {/* Filters ---------------------------------------------- */}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-1.5">
@@ -733,6 +932,7 @@ export function IptvPage(): React.JSX.Element {
                   {channelList.map((channel) => {
                     const isSelected = selectedChannel?.id === channel.id;
                     const isChecked = checked.has(channel.id);
+                    const verified = channel.healthStatus === 'online' && channel.latencyMs != null;
                     return (
                       <div
                         key={channel.id}
@@ -759,8 +959,20 @@ export function IptvPage(): React.JSX.Element {
                             <span className="line-clamp-2 break-words text-[12px] font-medium leading-tight text-[var(--text-primary)]">
                               {channel.name}
                             </span>
-                            <span className="block truncate text-[10px] leading-tight text-[var(--text-muted)]">
-                              {channel.groupTitle ?? channel.category ?? '未分类'}
+                            <span className="flex items-center gap-1 truncate text-[10px] leading-tight text-[var(--text-muted)]">
+                              <span className="truncate">{channel.groupTitle ?? channel.category ?? '未分类'}</span>
+                              {verified ? (
+                                <span
+                                  className={cn('shrink-0 tabular-nums', latencyTone(channel.latencyMs ?? 0))}
+                                  title="最近一次可用性验证的往返延迟"
+                                >
+                                  · {channel.latencyMs}ms
+                                </span>
+                              ) : channel.healthStatus === 'offline' ? (
+                                <span className="shrink-0 text-[var(--status-recording)]" title="最近一次验证不可用">
+                                  · 不可用
+                                </span>
+                              ) : null}
                             </span>
                           </span>
                         </button>

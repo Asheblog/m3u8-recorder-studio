@@ -50,6 +50,14 @@ export const IPC = {
   /* shell */
   shellReveal: 'shell:reveal',
   shellOpenExternal: 'shell:open-external',
+
+  /* self-update */
+  updateGetState: 'update:get-state',
+  updateCheck: 'update:check',
+  updateDownload: 'update:download',
+  updateCancelDownload: 'update:cancel-download',
+  updateInstall: 'update:install',
+  updateStateChanged: 'update:state-changed',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];

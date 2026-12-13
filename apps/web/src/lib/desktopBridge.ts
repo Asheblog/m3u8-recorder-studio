@@ -21,6 +21,7 @@ import type {
   DesktopPlatformInfo,
   DesktopServerProfile,
   DesktopSettings,
+  DesktopUpdateState,
   DownloadProgressEvent,
   DownloadRequest,
   DownloadResult,
@@ -358,6 +359,89 @@ export const desktopWindow = {
     if (bridge === null) return () => undefined;
     try {
       return bridge.onWindowStateChange(callback);
+    } catch {
+      return () => undefined;
+    }
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Self-update                                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Thin, feature-detecting wrapper over the desktop self-updater.
+ *
+ * Every method is optional in the bridge contract: a renderer talking to an
+ * older main process must keep working, so each call degrades to a no-op / null
+ * instead of throwing. That is also why the UI can render the update surface
+ * unconditionally and simply hide it when `isSupported()` is `false`.
+ */
+export const desktopUpdater = {
+  isSupported(): boolean {
+    const bridge = requireBridge();
+    return bridge !== null && typeof bridge.checkForUpdates === 'function';
+  },
+
+  async getState(): Promise<DesktopUpdateState | null> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.getUpdateState !== 'function') return null;
+    try {
+      return await bridge.getUpdateState();
+    } catch {
+      return null;
+    }
+  },
+
+  async check(): Promise<DesktopUpdateState | null> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.checkForUpdates !== 'function') return null;
+    try {
+      return await bridge.checkForUpdates();
+    } catch {
+      return null;
+    }
+  },
+
+  async download(): Promise<DesktopUpdateState | null> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.downloadUpdate !== 'function') return null;
+    try {
+      return await bridge.downloadUpdate();
+    } catch {
+      return null;
+    }
+  },
+
+  async cancelDownload(): Promise<boolean> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.cancelUpdateDownload !== 'function') return false;
+    try {
+      return await bridge.cancelUpdateDownload();
+    } catch {
+      return false;
+    }
+  },
+
+  async install(): Promise<boolean> {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.installUpdate !== 'function') return false;
+    try {
+      await bridge.installUpdate();
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  /** No-op unsubscribe in the browser or against an older main process. */
+  onStateChange(callback: (state: DesktopUpdateState) => void): () => void {
+    const bridge = requireBridge();
+    if (bridge === null || typeof bridge.onUpdateStateChange !== 'function') {
+      return () => undefined;
+    }
+    try {
+      return bridge.onUpdateStateChange(callback);
     } catch {
       return () => undefined;
     }

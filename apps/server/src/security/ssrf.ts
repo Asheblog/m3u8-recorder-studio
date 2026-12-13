@@ -594,24 +594,67 @@ function requestOnce(
         const chunks: Buffer[] = [];
         let received = 0;
         let truncated = false;
+        // A response can end, error, close *and* hit the byte cap; without this
+        // latch the first settlement would be followed by a second `resolve`
+        // (harmless) or a late `reject` that callers already awaited past.
+        let settled = false;
+
+        const finishResolve = (value: {
+          response: IncomingMessage;
+          body: Buffer;
+          truncated: boolean;
+        }): void => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        const finishReject = (error: unknown): void => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
 
         response.on('data', (chunk: Buffer) => {
-          if (truncated) return;
+          if (truncated || settled) return;
           received += chunk.length;
           if (received > maxBytes) {
             truncated = true;
+            // Keep the slice that fits so the caller can still sniff the content
+            // type / playlist header; only the surplus is dropped.
+            const remaining = maxBytes - (received - chunk.length);
+            if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+            // Resolve *before* tearing the socket down: a live MPEG-TS / FLV
+            // stream never ends on its own, so waiting for `end`/`error` after
+            // `destroy()` would hang until `timeoutMs` — turning a fast
+            // reachability probe into a multi-second one per channel.
+            finishResolve({ response, body: Buffer.concat(chunks), truncated: true });
             response.destroy();
+            request.destroy();
             return;
           }
           chunks.push(chunk);
         });
-        response.on('end', () => resolve({ response, body: Buffer.concat(chunks), truncated }));
+        response.on('end', () => finishResolve({ response, body: Buffer.concat(chunks), truncated }));
         response.on('error', (error) => {
           if (truncated) {
-            resolve({ response, body: Buffer.concat(chunks), truncated });
+            finishResolve({ response, body: Buffer.concat(chunks), truncated: true });
             return;
           }
-          reject(error);
+          finishReject(error);
+        });
+        // Some transports emit `close` without `end` (aborted upstream, HTTP/2
+        // reset). Settle explicitly so the probe never waits for the deadline.
+        response.on('close', () => {
+          if (settled) return;
+          if (truncated) {
+            finishResolve({ response, body: Buffer.concat(chunks), truncated: true });
+            return;
+          }
+          if (response.complete) {
+            finishResolve({ response, body: Buffer.concat(chunks), truncated: false });
+            return;
+          }
+          finishReject(new Error('upstream closed the connection before the response completed'));
         });
       },
     );

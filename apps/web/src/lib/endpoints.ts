@@ -68,6 +68,13 @@ export const endpoints = {
     /** SSRF-checked image proxy; accepts `?url=` (+ optional `?token=`). */
     imageProxy: '/api/iptv/image-proxy',
     streamTicket: '/api/iptv/stream-ticket',
+    /** Bulk availability sweep; 202 with the job snapshot. */
+    healthCheck: '/api/iptv/health-check',
+    healthCheckJob: (id: string) => `/api/iptv/health-check/${encodeURIComponent(id)}`,
+    cancelHealthCheck: (id: string) => `/api/iptv/health-check/${encodeURIComponent(id)}/cancel`,
+    /** Re-enable channels a sweep excluded. */
+    restoreSourceChannels: (id: string) =>
+      `/api/iptv/sources/${encodeURIComponent(id)}/restore-channels`,
   },
 
   files: {

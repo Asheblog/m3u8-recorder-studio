@@ -28,11 +28,13 @@ import type {
   GroupIptvAccess,
   HealthResponse,
   IptvChannel,
+  IptvHealthCheckJob,
   IptvSource,
   LoginRequest,
   MediaFile,
   RegisterRequest,
   ScheduledRecording,
+  StartIptvHealthCheck,
   StorageQuota,
   StorageUsage,
   SystemSettings,
@@ -432,6 +434,35 @@ export const iptvApi = {
       { signal },
     );
     return joinUrl(baseUrl, url);
+  },
+
+  /**
+   * Start a bulk availability sweep.
+   *
+   * Answers `202` with the job snapshot; callers poll {@link getHealthCheck}
+   * rather than holding one long request open. `excludeUnavailable` defaults to
+   * `true` server-side, i.e. dead channels are disabled as the sweep progresses.
+   */
+  startHealthCheck(body: Partial<StartIptvHealthCheck> = {}): Promise<IptvHealthCheckJob> {
+    return apiClient.post<IptvHealthCheckJob>(endpoints.iptv.healthCheck, body, { timeoutMs: 20_000 });
+  },
+
+  /** Latest sweep for this account (`job: null` before the first one). */
+  getHealthCheck(): Promise<{ job: IptvHealthCheckJob | null }> {
+    return apiClient.get<{ job: IptvHealthCheckJob | null }>(endpoints.iptv.healthCheck, {
+      timeoutMs: 15_000,
+    });
+  },
+
+  cancelHealthCheck(jobId: string): Promise<IptvHealthCheckJob> {
+    return apiClient.post<IptvHealthCheckJob>(endpoints.iptv.cancelHealthCheck(jobId));
+  },
+
+  /** Re-enable every channel a sweep disabled for this source. */
+  restoreSourceChannels(id: string): Promise<{ restored: number; source: IptvSource }> {
+    return apiClient.post<{ restored: number; source: IptvSource }>(
+      endpoints.iptv.restoreSourceChannels(id),
+    );
   },
 };
 

@@ -270,6 +270,8 @@ export const DesktopSettingsSchema = z
     autoSyncDownloads: z.boolean().default(true),
     minimizeToTray: z.boolean().default(true),
     launchAtLogin: z.boolean().default(false),
+    /** Check GitHub Releases on startup and periodically while in the tray. */
+    autoCheckUpdates: z.boolean().default(true),
   })
   .strict();
 export type DesktopSettings = z.infer<typeof DesktopSettingsSchema>;

@@ -13,10 +13,12 @@ import { BrowserRouter, HashRouter, Navigate, Route, Routes } from 'react-router
 import { createQueryClient } from '@/lib/queryClient';
 import { startWsBridge } from '@/lib/wsBridge';
 import { startAutoSync } from '@/lib/autoSync';
+import { connectDesktopUpdater } from '@/stores/updateStore';
 import { connectTerminalStore } from '@/stores/terminalStore';
 import { initTheme, watchSystemTheme } from '@/stores/themeStore';
 import { AppShell } from '@/components/layout/AppShell';
 import { RequireAdmin, RequireAuth, RedirectIfAuthed } from '@/components/layout/RouteGuards';
+import { UpdateDialog } from '@/components/layout/UpdateDialog';
 import { Toaster } from '@/components/ui/Overlay';
 import { TasksPage } from '@/pages/TasksPage';
 import { BatchPage } from '@/pages/BatchPage';
@@ -48,7 +50,11 @@ export function App(): React.JSX.Element {
     // finished recording is pulled into the local archive when the user enabled
     // 「录制完成后自动同步到本地」. No-op in a browser.
     const stopAutoSync = startAutoSync();
+    // Desktop only: mirror main-process update events and auto-prompt when a
+    // newer release appears. No-op in a browser.
+    const stopUpdater = connectDesktopUpdater();
     return () => {
+      stopUpdater();
       stopAutoSync();
       stopBridge();
       disconnectTerminal();
@@ -142,6 +148,7 @@ export function App(): React.JSX.Element {
 
       {/* Rendered outside the router so a toast survives a navigation. */}
       <Toaster />
+      <UpdateDialog />
     </QueryClientProvider>
   );
 }

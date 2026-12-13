@@ -1,6 +1,6 @@
 import dns from 'node:dns';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -466,6 +466,64 @@ describe('safeFetch', () => {
  * `::1` (first, `verbatim` order) and `127.0.0.1`, so a dual-stack listener is the
  * only way to assert the request really reached *a* validated address.
  */
+/* -------------------------------------------------------------------------- */
+/* Truncation must not wait for a live stream to end                          */
+/* -------------------------------------------------------------------------- */
+
+describe('safeFetch maxBytes truncation', () => {
+  let streamServer: http.Server;
+  let streamPort = 0;
+  const sockets = new Set<Socket>();
+
+  beforeAll(async () => {
+    streamServer = http.createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'video/mp2t' });
+      // A live MPEG-TS stream never ends: write forever until the client hangs up.
+      const timer = setInterval(() => {
+        if (response.writableEnded) {
+          clearInterval(timer);
+          return;
+        }
+        response.write(Buffer.alloc(4096, 0x47));
+      }, 5);
+      timer.unref?.();
+      response.on('close', () => clearInterval(timer));
+    });
+    streamServer.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => streamServer.listen(0, '127.0.0.1', resolve));
+    streamPort = (streamServer.address() as AddressInfo).port;
+  });
+
+  afterAll(async () => {
+    for (const socket of sockets) socket.destroy();
+    streamServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => streamServer.close(() => resolve()));
+  });
+
+  it('resolves immediately with `truncated` once the cap is reached', async () => {
+    const started = Date.now();
+    const result = await safeFetch(`http://127.0.0.1:${streamPort}/live.ts`, {
+      allowPrivate: true,
+      maxBytes: 16 * 1024,
+      // A deliberately generous deadline: the assertion is that we do NOT wait
+      // for it, because a live stream has no end to reach.
+      timeoutMs: 8_000,
+    });
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.truncated).toBe(true);
+    expect(result.status).toBe(200);
+    expect(result.body.byteLength).toBe(16 * 1024);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Pinned hostname resolution                                                */
+/* -------------------------------------------------------------------------- */
+
 describe('safeFetch over a hostname (pinned lookup, opts.all path)', () => {
   const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
   let server: http.Server;
