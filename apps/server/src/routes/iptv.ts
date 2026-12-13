@@ -251,7 +251,10 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       conditions.push(sql`source_id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`);
     }
     if (q) {
-      conditions.push(sql`LOWER(${iptvChannels.name}) LIKE ${`%${q.toLowerCase()}%`}`);
+      const needle = `%${q.toLowerCase()}%`;
+      conditions.push(
+        sql`(LOWER(${iptvChannels.name}) LIKE ${needle} OR LOWER(COALESCE(${iptvChannels.groupTitle}, '')) LIKE ${needle})`,
+      );
     }
     if (groupTitle) conditions.push(eq(iptvChannels.groupTitle, groupTitle));
     if (category) conditions.push(eq(iptvChannels.category, category));
@@ -273,6 +276,61 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
     reply.header('X-Total-Count', String(Number(totalRow?.count ?? rows.length)));
     return rows.map((row) => toIptvChannel(row));
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* GET /api/iptv/channels/groups                                          */
+  /* ---------------------------------------------------------------------- */
+
+  fastify.get('/channels/groups', { preHandler: fastify.requireAuth }, async (request) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    const parsed = ChannelsQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
+    }
+    const { sourceId, q } = parsed.data;
+    const allowed = allowedSourceIds(user);
+    if (sourceId !== undefined) assertSourceVisible(user, sourceId);
+
+    const conditions = [eq(iptvChannels.isEnabled, true)];
+    if (sourceId !== undefined) {
+      conditions.push(eq(iptvChannels.sourceId, sourceId));
+    } else if (allowed !== 'all') {
+      if (allowed.length === 0) return { groups: [] as string[], total: 0 };
+      conditions.push(sql`source_id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`);
+    }
+    if (q) {
+      const needle = `%${q.toLowerCase()}%`;
+      conditions.push(
+        sql`(LOWER(${iptvChannels.name}) LIKE ${needle} OR LOWER(COALESCE(${iptvChannels.groupTitle}, '')) LIKE ${needle})`,
+      );
+    }
+
+    const groupRows = ctx.dbh.db
+      .select({ groupTitle: iptvChannels.groupTitle })
+      .from(iptvChannels)
+      .where(
+        and(
+          ...conditions,
+          sql`${iptvChannels.groupTitle} IS NOT NULL AND ${iptvChannels.groupTitle} <> ''`,
+        ),
+      )
+      .groupBy(iptvChannels.groupTitle)
+      .all();
+    const groups = groupRows
+      .map((row) => row.groupTitle)
+      .filter((value): value is string => value !== null && value !== '')
+      .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+
+    const totalRow = ctx.dbh.db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(iptvChannels)
+      .where(and(...conditions))
+      .get();
+    const total = Number(totalRow?.count ?? 0);
+
+    return { groups, total };
   });
 
   /* ---------------------------------------------------------------------- */

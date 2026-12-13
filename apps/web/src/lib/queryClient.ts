@@ -63,6 +63,7 @@ export const queryKeys = {
   iptv: {
     sources: ['iptv', 'sources'] as const,
     channels: (params: Record<string, unknown> = {}) => ['iptv', 'channels', params] as const,
+    channelGroups: (params: Record<string, unknown> = {}) => ['iptv', 'groups', params] as const,
     access: ['iptv', 'access'] as const,
   },
   files: {
@@ -78,5 +79,8 @@ export const queryKeys = {
     settings: ['admin', 'settings'] as const,
     audit: (params: Record<string, unknown> = {}) => ['admin', 'audit', params] as const,
     stats: ['admin', 'stats'] as const,
+    iptvSources: ['admin', 'iptv-sources'] as const,
+    files: (params: Record<string, unknown> = {}) => ['admin', 'files', params] as const,
+    tempDirs: ['admin', 'temp-dirs'] as const,
   },
 } as const;

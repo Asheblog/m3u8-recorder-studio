@@ -15,6 +15,8 @@ import {
   ChevronUp,
   CircleStop,
   Copy,
+  Download,
+  Eye,
   FileVideo,
   MoreHorizontal,
   RotateCcw,
@@ -164,6 +166,28 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
     }
   };
 
+  /** Open (preview) or download the finished file for a completed task. */
+  const openFile = async (inline: boolean): Promise<void> => {
+    if (task.fileName === null || task.fileName === undefined) {
+      toast.warning('暂无可播放文件', '任务尚未产出文件');
+      return;
+    }
+    try {
+      const fileList = await filesApi.list({ q: task.fileName });
+      const match = fileList.find((file) => file.taskId === task.id);
+      if (match === undefined) {
+        toast.warning('未找到对应文件', task.fileName);
+        return;
+      }
+      const ticket = await filesApi.ticket(match.id);
+      const url = filesApi.absoluteDownloadUrl(ticket.url, inline);
+      const opened = window.open(url, '_blank', 'noopener,noreferrer');
+      if (opened === null) toast.warning('浏览器拦截了新窗口', '请允许弹出窗口后重试');
+    } catch (error) {
+      toast.error('获取下载凭证失败', error instanceof Error ? error.message : undefined);
+    }
+  };
+
   if (compact) {
     // Mobile: a single overflow menu, plus the primary "logs" action.
     return (
@@ -189,8 +213,10 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
               >
                 {[
                   { label: '复制源地址', icon: <Copy size={12} />, action: copyUrl, hidden: false },
-                  { label: '重新排队', icon: <RotateCcw size={12} />, action: retry, hidden: !model.canRetry },
+                  { label: '预览', icon: <Eye size={12} />, action: () => openFile(true), hidden: task.status !== 'completed' },
+                  { label: '下载', icon: <Download size={12} />, action: () => openFile(false), hidden: task.status !== 'completed' },
                   { label: '下载到本地', icon: <FileVideo size={12} />, action: downloadLocal, hidden: !isDesktop() },
+                  { label: '重新排队', icon: <RotateCcw size={12} />, action: retry, hidden: !model.canRetry },
                   { label: '删除任务', icon: <Trash2 size={12} />, action: remove, hidden: !model.canDelete, danger: true },
                 ]
                   .filter((item) => !item.hidden)
@@ -226,6 +252,16 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
       <IconButton label="查看实时日志" size="sm" onClick={() => onOpenLogs(task.id)}>
         <TerminalSquare size={13} />
       </IconButton>
+      {task.status === 'completed' ? (
+        <>
+          <IconButton label="预览成品" size="sm" onClick={() => void openFile(true)}>
+            <Eye size={13} />
+          </IconButton>
+          <IconButton label="下载成品" size="sm" onClick={() => void openFile(false)}>
+            <Download size={13} />
+          </IconButton>
+        </>
+      ) : null}
       {model.canStop ? (
         <IconButton
           label="停止录制"

@@ -219,6 +219,99 @@ export class StorageService {
 
     return { freedBytes, removedDirs };
   }
+
+  /**
+   * Enumerate every `<temp>/<userId>/<taskId>` directory with its size and a
+   * flag telling the caller whether the owning task is still active. Used by the
+   * admin "临时分片目录" view.
+   */
+  async listTempDirs(
+    activeTaskIds: ReadonlySet<string>,
+  ): Promise<
+    Array<{
+      userId: string;
+      taskId: string;
+      relativePath: string;
+      sizeBytes: number;
+      updatedAt: string;
+      active: boolean;
+    }>
+  > {
+    const result: Array<{
+      userId: string;
+      taskId: string;
+      relativePath: string;
+      sizeBytes: number;
+      updatedAt: string;
+      active: boolean;
+    }> = [];
+
+    let userDirs: fs.Dirent[] = [];
+    try {
+      userDirs = await fsp.readdir(this.layout.tempDir, { withFileTypes: true });
+    } catch {
+      return result;
+    }
+
+    for (const userDir of userDirs) {
+      if (!userDir.isDirectory()) continue;
+      const userPath = path.join(this.layout.tempDir, userDir.name);
+      let taskDirs: fs.Dirent[] = [];
+      try {
+        taskDirs = await fsp.readdir(userPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const taskDir of taskDirs) {
+        if (!taskDir.isDirectory()) continue;
+        const taskPath = path.join(userPath, taskDir.name);
+        const sizeBytes = await this.directorySize(taskPath);
+        let updatedAt = new Date(0).toISOString();
+        try {
+          const stat = await fsp.stat(taskPath);
+          updatedAt = stat.mtime.toISOString();
+        } catch {
+          /* raced with cleanup */
+        }
+        result.push({
+          userId: userDir.name,
+          taskId: taskDir.name,
+          relativePath: `${userDir.name}/${taskDir.name}`,
+          sizeBytes,
+          updatedAt,
+          active: activeTaskIds.has(taskDir.name),
+        });
+      }
+    }
+
+    return result;
+  }
+
+  /** Remove one `<temp>/<userId>/<taskId>` dir unless its task is still active. */
+  async removeTempDir(
+    userId: string,
+    taskId: string,
+    activeTaskIds: ReadonlySet<string>,
+  ): Promise<{ removed: boolean; active: boolean; freedBytes: number }> {
+    if (activeTaskIds.has(taskId)) {
+      return { removed: false, active: true, freedBytes: 0 };
+    }
+    let dir: string;
+    try {
+      dir = resolveWithin(this.layout.tempDir, sanitizeSegment(userId), sanitizeSegment(taskId));
+    } catch {
+      return { removed: false, active: false, freedBytes: 0 };
+    }
+    const result = await this.removeDirectory(dir);
+    try {
+      const parent = path.join(this.layout.tempDir, sanitizeSegment(userId));
+      const remaining = await fsp.readdir(parent);
+      if (remaining.length === 0) await fsp.rmdir(parent);
+    } catch {
+      /* ignore */
+    }
+    return { removed: result.removed, active: false, freedBytes: result.freedBytes };
+  }
 }
 
 /** Ids become single path segments; strip anything that is not URL-safe. */

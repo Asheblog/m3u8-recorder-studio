@@ -70,9 +70,12 @@ function CreateGroupDialog({ open, onClose }: { open: boolean; onClose: () => vo
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line !== '' && !line.startsWith('#'))
-        .map((line) => HttpUrlSchema.safeParse(line.split('|')[0]?.trim() ?? ''))
-        .filter((result): result is { success: true; data: string } => result.success)
-        .map((result) => result.data),
+        .map((line) => {
+          const [rawUrl = '', rawTitle = ''] = line.split('|').map((part) => part.trim());
+          const parsed = HttpUrlSchema.safeParse(rawUrl);
+          return parsed.success ? { url: parsed.data, title: rawTitle === '' ? undefined : rawTitle.slice(0, 200) } : null;
+        })
+        .filter((entry): entry is { url: string; title: string | undefined } => entry !== null),
     [urls],
   );
 
@@ -91,7 +94,12 @@ function CreateGroupDialog({ open, onClose }: { open: boolean; onClose: () => vo
       });
 
       if (validUrls.length > 0) {
-        const tasks: CreateTask[] = validUrls.map((url) => ({ url, groupId: group.id, autoStart: true }));
+        const tasks: CreateTask[] = validUrls.map((entry) => ({
+          url: entry.url,
+          groupId: group.id,
+          autoStart: true,
+          ...(entry.title === undefined ? {} : { title: entry.title }),
+        }));
         await createBatch.mutateAsync({ tasks });
         toast.success('任务组已创建', `${group.name} · 已加入 ${validUrls.length} 个任务`);
       } else {

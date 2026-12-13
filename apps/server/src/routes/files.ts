@@ -28,7 +28,12 @@ const ListQuerySchema = z
   .object({
     q: z.string().trim().max(200).optional(),
     extension: z.string().trim().max(16).optional(),
-    sort: z.enum(['newest', 'oldest', 'largest', 'smallest', 'name']).optional(),
+    // Accept both the canonical enum (`newest`/`oldest`/…) and the UI's
+    // `{sort, order}` pair (`createdAt`/`size`/`name` + `asc`/`desc`).
+    sort: z
+      .enum(['newest', 'oldest', 'largest', 'smallest', 'name', 'createdAt', 'size', 'updatedAt'])
+      .optional(),
+    order: z.enum(['asc', 'desc']).optional(),
     limit: z.coerce.number().int().min(1).max(500).optional(),
     offset: z.coerce.number().int().min(0).optional(),
   })
@@ -53,22 +58,32 @@ const fileRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
     }
-    const { q, extension, sort = 'newest', limit = 200, offset = 0 } = parsed.data;
+    const { q, extension, sort = 'newest', order, limit = 200, offset = 0 } = parsed.data;
 
     const conditions = [eq(mediaFiles.userId, user.id), eq(mediaFiles.isDeleted, false)];
     if (q) conditions.push(sql`LOWER(${mediaFiles.name}) LIKE ${`%${q.toLowerCase()}%`}`);
     if (extension) conditions.push(eq(mediaFiles.extension, extension.replace(/^\./, '').toLowerCase()));
 
-    const orderBy =
-      sort === 'oldest'
-        ? sql`created_at ASC`
-        : sort === 'largest'
-          ? sql`size_bytes DESC`
-          : sort === 'smallest'
-            ? sql`size_bytes ASC`
-            : sort === 'name'
-              ? sql`name ASC`
-              : sql`created_at DESC`;
+    // Normalise the two accepted sort dialects into one SQL order-by.
+    let orderBy = sql`created_at DESC`;
+    if (sort === 'oldest') {
+      orderBy = sql`created_at ASC`;
+    } else if (sort === 'largest') {
+      orderBy = sql`size_bytes DESC`;
+    } else if (sort === 'smallest') {
+      orderBy = sql`size_bytes ASC`;
+    } else if (sort === 'name') {
+      orderBy = order === 'desc' ? sql`name DESC` : sql`name ASC`;
+    } else if (sort === 'createdAt') {
+      orderBy = order === 'asc' ? sql`created_at ASC` : sql`created_at DESC`;
+    } else if (sort === 'updatedAt') {
+      orderBy = order === 'asc' ? sql`updated_at ASC` : sql`updated_at DESC`;
+    } else if (sort === 'size') {
+      orderBy = order === 'asc' ? sql`size_bytes ASC` : sql`size_bytes DESC`;
+    } else {
+      // `newest` (default)
+      orderBy = sql`created_at DESC`;
+    }
 
     const rows = ctx.dbh.db
       .select()

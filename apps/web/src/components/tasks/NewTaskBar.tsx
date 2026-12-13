@@ -1,17 +1,19 @@
 /**
  * `NewTaskBar` — the quick "start a recording" composer.
  *
- * Collapsed it is a single row: URL + task name + preset + 开始录制.
- * Expanded it reveals the **advanced drawer**: whitelisted recording options
- * that map 1:1 onto `RecordingOptionsSchema` — nothing that could escape the
- * allow-list is ever exposed here.
+ * Row 1: the full-width URL input + 开始录制 + 高级参数 toggle.
+ * Row 2: task name + task group + preset (with a 管理预设 shortcut).
+ * Expanded: the advanced drawer of whitelisted recording options that map 1:1
+ * onto `RecordingOptionsSchema` — nothing that could escape the allow-list is
+ * ever exposed here.
  *
  * Validation is delegated to the shared Zod schemas (`HttpUrlSchema`,
- * `SaveNameSchema`, `MaxSpeedSchema`, `LiveRecordLimitSchema`, …) so the form can
- * never send a payload the server will reject on shape.
+ * `MaxSpeedSchema`, `LiveRecordLimitSchema`, `CustomProxySchema`, …) so the form
+ * can never send a payload the server will reject on shape.
  */
 
 import { useMemo, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import {
   ChevronUp,
   CirclePlay,
@@ -23,6 +25,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  CustomProxySchema,
   HeaderNameSchema,
   HeaderValueSchema,
   HttpUrlSchema,
@@ -31,6 +34,7 @@ import {
   type CreateTask,
   type MuxFormat,
   type RecordingOptions,
+  type TaskGroup,
   type TaskPreset,
 } from '@m3u8-studio/shared';
 
@@ -40,11 +44,16 @@ import { Field, Input, Select, Switch } from '@/components/ui/Form';
 import { SectionTitle } from '@/components/ui/Card';
 import { useCreateTask } from '@/hooks/queries';
 import { toast } from '@/stores/uiStore';
+import { PresetsManagerDialog } from '@/components/tasks/PresetsManagerDialog';
 
 export interface NewTaskBarProps {
   presets: TaskPreset[] | undefined;
+  /** Task groups the user can file this task into. */
+  groups?: TaskGroup[] | undefined;
   /** Called after a task is created (refresh lists, open its terminal tab). */
   onCreated?: (taskId: string) => void;
+  /** Lets the parent focus the URL field (e.g. from a toolbar button). */
+  urlInputRef?: RefObject<HTMLInputElement | null>;
   className?: string;
 }
 
@@ -62,16 +71,20 @@ const MUX_OPTIONS: ReadonlyArray<{ value: MuxFormat; label: string }> = [
 
 let headerRowSeq = 0;
 
-export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
+export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className }: NewTaskBarProps) {
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
   const [presetId, setPresetId] = useState('');
+  const [groupId, setGroupId] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [urlError, setUrlError] = useState<string | null>(null);
+  const [presetsOpen, setPresetsOpen] = useState(false);
 
   // Advanced (whitelisted) options.
   const [saveName, setSaveName] = useState('');
   const [threadCount, setThreadCount] = useState('');
+  const [downloadRetryCount, setDownloadRetryCount] = useState('');
+  const [customProxy, setCustomProxy] = useState('');
   const [maxSpeed, setMaxSpeed] = useState('');
   const [muxFormat, setMuxFormat] = useState<MuxFormat>('mp4');
   const [liveRecordLimit, setLiveRecordLimit] = useState('');
@@ -82,7 +95,8 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
   const [headers, setHeaders] = useState<HeaderRow[]>([]);
 
   const createTask = useCreateTask();
-  const urlRef = useRef<HTMLInputElement | null>(null);
+  const fallbackRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = urlInputRef ?? fallbackRef;
 
   const presetOptions = useMemo(() => {
     const options = [{ value: '', label: '自定义（不套用预设）' }];
@@ -91,6 +105,14 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
     }
     return options;
   }, [presets]);
+
+  const groupOptions = useMemo(
+    () => [
+      { value: '', label: '不归入任务组' },
+      ...(groups ?? []).map((group) => ({ value: group.id, label: group.name })),
+    ],
+    [groups],
+  );
 
   const selectedPreset = useMemo(
     () => (presets ?? []).find((preset) => preset.id === presetId),
@@ -101,12 +123,14 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
   const buildOptions = (): RecordingOptions | undefined => {
     const merged: RecordingOptions = { ...(selectedPreset?.options ?? {}) };
 
-    if (saveName.trim() !== '') {
-      merged.saveName = saveName.trim();
-    }
+    if (saveName.trim() !== '') merged.saveName = saveName.trim();
     if (threadCount.trim() !== '') {
       const value = Number.parseInt(threadCount.trim(), 10);
       if (Number.isFinite(value) && value >= 1 && value <= 32) merged.threadCount = value;
+    }
+    if (downloadRetryCount.trim() !== '') {
+      const value = Number.parseInt(downloadRetryCount.trim(), 10);
+      if (Number.isFinite(value) && value >= 0 && value <= 20) merged.downloadRetryCount = value;
     }
     if (maxSpeed.trim() !== '') {
       if (MaxSpeedSchema.safeParse(maxSpeed.trim()).success) merged.maxSpeed = maxSpeed.trim();
@@ -115,6 +139,9 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
       if (LiveRecordLimitSchema.safeParse(liveRecordLimit.trim()).success) {
         merged.liveRecordLimit = liveRecordLimit.trim();
       }
+    }
+    if (customProxy.trim() !== '') {
+      if (CustomProxySchema.safeParse(customProxy.trim()).success) merged.customProxy = customProxy.trim();
     }
     if (liveRealTimeMerge) merged.liveRealTimeMerge = true;
     if (liveKeepSegments) merged.liveKeepSegments = true;
@@ -129,8 +156,6 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
       const name = row.name.trim();
       const value = row.value.trim();
       if (name === '' || value === '') continue;
-      // Both schemas reject CRLF / control chars, so header injection is
-      // impossible from this form.
       if (HeaderNameSchema.safeParse(name).success && HeaderValueSchema.safeParse(value).success) {
         headerMap[name] = value;
       }
@@ -144,7 +169,7 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
     const parsedUrl = HttpUrlSchema.safeParse(url.trim());
     if (!parsedUrl.success) {
       setUrlError(parsedUrl.error.issues[0]?.message ?? '请输入合法的 http(s) 播放地址');
-      urlRef.current?.focus();
+      inputRef.current?.focus();
       return;
     }
     setUrlError(null);
@@ -154,6 +179,7 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
       autoStart: true,
       ...(title.trim() === '' ? {} : { title: title.trim().slice(0, 200) }),
       ...(presetId === '' ? {} : { presetId }),
+      ...(groupId === '' ? {} : { groupId }),
     };
 
     const options = buildOptions();
@@ -184,11 +210,11 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
         className,
       )}
     >
-      {/* Primary row -------------------------------------------------- */}
+      {/* Row 1: URL + actions ---------------------------------------- */}
       <div className="flex flex-col gap-2 p-3 sm:flex-row sm:items-end">
-        <Field label="播放地址" className="min-w-0 flex-1">
+        <Field label="播放地址" className="min-w-0 flex-1" error={urlError ?? undefined}>
           <Input
-            ref={urlRef}
+            ref={inputRef}
             value={url}
             onChange={(event) => {
               setUrl(event.target.value);
@@ -207,33 +233,8 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
           />
         </Field>
 
-        <Field label="任务名称" className="w-full sm:w-[168px]">
-          <Input
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="可选，默认取文件名"
-            maxLength={200}
-            aria-label="任务名称"
-          />
-        </Field>
-
-        <Field label="预设" className="w-full sm:w-[176px]">
-          <Select
-            value={presetId}
-            onChange={(event) => setPresetId(event.target.value)}
-            options={presetOptions}
-            aria-label="录制预设"
-          />
-        </Field>
-
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant="primary"
-            icon={<CirclePlay size={14} />}
-            loading={createTask.isPending}
-            onClick={() => void submit()}
-            className="shrink-0"
-          >
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button variant="primary" icon={<CirclePlay size={14} />} loading={createTask.isPending} onClick={() => void submit()}>
             开始录制
           </Button>
           <IconButton
@@ -246,93 +247,87 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
         </div>
       </div>
 
-      {urlError !== null ? (
-        <p className="px-3 pb-2 text-[11px] text-[var(--status-recording)]">{urlError}</p>
-      ) : null}
+      {/* Row 2: name + group + preset -------------------------------- */}
+      <div className="grid gap-2 px-3 pb-3 sm:grid-cols-2 lg:grid-cols-3">
+        <Field label="任务名称">
+          <Input
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+            placeholder="可选，默认取文件名"
+            maxLength={200}
+            aria-label="任务名称"
+          />
+        </Field>
+        <Field label="归入任务组">
+          <Select
+            value={groupId}
+            onChange={(event) => setGroupId(event.target.value)}
+            options={groupOptions}
+            aria-label="归入任务组"
+          />
+        </Field>
+        <Field
+          label="录制预设"
+          accessory={
+            <button
+              type="button"
+              onClick={() => setPresetsOpen(true)}
+              className="text-[10px] font-medium text-[var(--accent-primary)] hover:underline"
+            >
+              管理预设
+            </button>
+          }
+        >
+          <Select
+            value={presetId}
+            onChange={(event) => setPresetId(event.target.value)}
+            options={presetOptions}
+            aria-label="录制预设"
+          />
+        </Field>
+      </div>
 
       {/* Advanced drawer --------------------------------------------- */}
       {advancedOpen ? (
         <div className="border-t border-[var(--border-subtle)] px-3 py-3">
           <div className="grid gap-3 md:grid-cols-3">
-            <Field
-              label="保存文件名"
-              hint="不含路径，服务端会自动清洗非法字符"
-            >
-              <Input
-                value={saveName}
-                onChange={(event) => setSaveName(event.target.value)}
-                placeholder="支持 {title} / {date} / {index}"
-                trailing={<FileText size={12} />}
-                mono
-              />
+            <Field label="保存文件名" hint="不含路径，服务端会自动清洗非法字符">
+              <Input value={saveName} onChange={(event) => setSaveName(event.target.value)} placeholder="支持 {title} / {date} / {index}" trailing={<FileText size={12} />} mono />
             </Field>
 
             <Field label="下载线程数" hint="1-32，默认由预设决定">
-              <Input
-                value={threadCount}
-                onChange={(event) => setThreadCount(event.target.value.replace(/[^\d]/g, ''))}
-                placeholder="例如 8"
-                inputMode="numeric"
-                trailing={<Gauge size={12} />}
-              />
+              <Input value={threadCount} onChange={(event) => setThreadCount(event.target.value.replace(/[^\d]/g, ''))} placeholder="例如 8" inputMode="numeric" trailing={<Gauge size={12} />} />
+            </Field>
+
+            <Field label="分片重试次数" hint="0-20，失败分片重试">
+              <Input value={downloadRetryCount} onChange={(event) => setDownloadRetryCount(event.target.value.replace(/[^\d]/g, ''))} placeholder="例如 3" inputMode="numeric" />
             </Field>
 
             <Field label="限速" hint="形如 10M / 500K，留空为不限速">
-              <Input
-                value={maxSpeed}
-                onChange={(event) => setMaxSpeed(event.target.value.toUpperCase())}
-                placeholder="10M"
-                mono
-              />
+              <Input value={maxSpeed} onChange={(event) => setMaxSpeed(event.target.value.toUpperCase())} placeholder="10M" mono />
             </Field>
 
             <Field label="封装格式">
-              <Select
-                value={muxFormat}
-                onChange={(event) => setMuxFormat(event.target.value as MuxFormat)}
-                options={MUX_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
-              />
+              <Select value={muxFormat} onChange={(event) => setMuxFormat(event.target.value as MuxFormat)} options={MUX_OPTIONS.map((option) => ({ value: option.value, label: option.label }))} />
             </Field>
 
             <Field label="直播录制上限" hint="HH:MM:SS 或秒数，例如 01:30:00">
-              <Input
-                value={liveRecordLimit}
-                onChange={(event) => setLiveRecordLimit(event.target.value)}
-                placeholder="01:30:00"
-                mono
-                trailing={<Radio size={12} />}
-              />
+              <Input value={liveRecordLimit} onChange={(event) => setLiveRecordLimit(event.target.value)} placeholder="01:30:00" mono trailing={<Radio size={12} />} />
             </Field>
 
             <Field label="广告过滤关键词" hint="N_m3u8DL-RE --ad-keyword">
-              <Input
-                value={adKeyword}
-                onChange={(event) => setAdKeyword(event.target.value)}
-                placeholder="可选"
-                maxLength={200}
-              />
+              <Input value={adKeyword} onChange={(event) => setAdKeyword(event.target.value)} placeholder="可选" maxLength={200} />
+            </Field>
+
+            <Field label="自定义代理" hint="http(s):// 或 socks5://，留空为直连">
+              <Input value={customProxy} onChange={(event) => setCustomProxy(event.target.value)} placeholder="socks5://127.0.0.1:7890" mono spellCheck={false} />
             </Field>
           </div>
 
           <div className="mt-3 grid gap-2 md:grid-cols-3">
-            <Switch
-              checked={liveRealTimeMerge}
-              onChange={setLiveRealTimeMerge}
-              label="实时合并分片"
-              description="边录边合并，中断时也有可播放文件"
-            />
-            <Switch
-              checked={liveKeepSegments}
-              onChange={setLiveKeepSegments}
-              label="保留临时分片"
-              description="直播结束后保留 .ts 分片以便复查"
-            />
-            <Switch
-              checked={autoSelect}
-              onChange={setAutoSelect}
-              label="自动选择最佳码流"
-              description="在 master playlist 中选择最高清晰度"
-            />
+            <Switch checked={liveRealTimeMerge} onChange={setLiveRealTimeMerge} label="实时合并分片" description="边录边合并，中断时也有可播放文件" />
+            <Switch checked={liveKeepSegments} onChange={setLiveKeepSegments} label="保留临时分片" description="直播结束后保留 .ts 分片以便复查" />
+            <Switch checked={autoSelect} onChange={setAutoSelect} label="自动选择最佳码流" description="在 master playlist 中选择最高清晰度" />
           </div>
 
           {/* Request headers ---------------------------------------- */}
@@ -358,11 +353,7 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
                     <Input
                       value={row.name}
                       onChange={(event) =>
-                        setHeaders((rows) =>
-                          rows.map((item) =>
-                            item.id === row.id ? { ...item, name: event.target.value } : item,
-                          ),
-                        )
+                        setHeaders((rows) => rows.map((item) => (item.id === row.id ? { ...item, name: event.target.value } : item)))
                       }
                       placeholder="Referer"
                       className="!w-[160px] !text-[11px]"
@@ -371,11 +362,7 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
                     <Input
                       value={row.value}
                       onChange={(event) =>
-                        setHeaders((rows) =>
-                          rows.map((item) =>
-                            item.id === row.id ? { ...item, value: event.target.value } : item,
-                          ),
-                        )
+                        setHeaders((rows) => rows.map((item) => (item.id === row.id ? { ...item, value: event.target.value } : item)))
                       }
                       placeholder="https://example.com/"
                       className="!text-[11px]"
@@ -402,6 +389,8 @@ export function NewTaskBar({ presets, onCreated, className }: NewTaskBarProps) {
           ) : null}
         </div>
       ) : null}
+
+      <PresetsManagerDialog open={presetsOpen} onClose={() => setPresetsOpen(false)} />
     </section>
   );
 }

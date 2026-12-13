@@ -1,0 +1,261 @@
+/**
+ * `PresetsManagerDialog` — create / edit / delete custom recording presets.
+ *
+ * System presets are read-only (badge "系统"); custom presets can be edited or
+ * deleted. Preset options are a partial `RecordingOptions`; the form only
+ * exposes the safe allow-listed subset.
+ */
+
+import { useEffect, useState } from 'react';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
+import type { MuxFormat, TaskPreset } from '@m3u8-studio/shared';
+
+import { useCreatePreset, useDeletePreset, usePresets, useUpdatePreset } from '@/hooks/queries';
+import { Badge } from '@/components/ui/Badge';
+import { Button, IconButton } from '@/components/ui/Button';
+import { Field, Input, Select, Switch } from '@/components/ui/Form';
+import { ConfirmDialog, Modal } from '@/components/ui/Overlay';
+import { toast } from '@/stores/uiStore';
+
+export interface PresetsManagerDialogProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+interface Draft {
+  id: string | null;
+  name: string;
+  description: string;
+  nameTemplate: string;
+  muxFormat: MuxFormat;
+  threadCount: string;
+  downloadRetryCount: string;
+  maxSpeed: string;
+  liveRecordLimit: string;
+  adKeyword: string;
+  customProxy: string;
+  liveRealTimeMerge: boolean;
+  liveKeepSegments: boolean;
+  autoSelect: boolean;
+}
+
+const EMPTY: Draft = {
+  id: null,
+  name: '',
+  description: '',
+  nameTemplate: '{title}',
+  muxFormat: 'mp4',
+  threadCount: '',
+  downloadRetryCount: '',
+  maxSpeed: '',
+  liveRecordLimit: '',
+  adKeyword: '',
+  customProxy: '',
+  liveRealTimeMerge: false,
+  liveKeepSegments: false,
+  autoSelect: true,
+};
+
+function draftFrom(preset: TaskPreset): Draft {
+  const o = preset.options ?? {};
+  return {
+    id: preset.id,
+    name: preset.name,
+    description: preset.description ?? '',
+    nameTemplate: preset.nameTemplate ?? '{title}',
+    muxFormat: o.muxFormat ?? 'mp4',
+    threadCount: o.threadCount === undefined ? '' : String(o.threadCount),
+    downloadRetryCount: o.downloadRetryCount === undefined ? '' : String(o.downloadRetryCount),
+    maxSpeed: o.maxSpeed ?? '',
+    liveRecordLimit: o.liveRecordLimit ?? '',
+    adKeyword: o.adKeyword ?? '',
+    customProxy: o.customProxy ?? '',
+    liveRealTimeMerge: o.liveRealTimeMerge === true,
+    liveKeepSegments: o.liveKeepSegments === true,
+    autoSelect: o.autoSelect !== false,
+  };
+}
+
+export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProps): React.JSX.Element {
+  const presets = usePresets();
+  const createPreset = useCreatePreset();
+  const updatePreset = useUpdatePreset();
+  const deletePreset = useDeletePreset();
+
+  const [draft, setDraft] = useState<Draft>(EMPTY);
+  const [deleting, setDeleting] = useState<TaskPreset | null>(null);
+
+  useEffect(() => {
+    if (open) setDraft(EMPTY);
+  }, [open]);
+
+  const list = presets.data ?? [];
+  const pending = createPreset.isPending || updatePreset.isPending;
+  const editing = draft.id !== null;
+
+  const buildOptions = () => {
+    const options: Record<string, unknown> = { muxFormat: draft.muxFormat, autoSelect: draft.autoSelect };
+    if (draft.threadCount.trim() !== '') {
+      const v = Number.parseInt(draft.threadCount, 10);
+      if (Number.isFinite(v) && v >= 1 && v <= 32) options.threadCount = v;
+    }
+    if (draft.downloadRetryCount.trim() !== '') {
+      const v = Number.parseInt(draft.downloadRetryCount, 10);
+      if (Number.isFinite(v) && v >= 0 && v <= 20) options.downloadRetryCount = v;
+    }
+    if (draft.maxSpeed.trim() !== '') options.maxSpeed = draft.maxSpeed.trim().toUpperCase();
+    if (draft.liveRecordLimit.trim() !== '') options.liveRecordLimit = draft.liveRecordLimit.trim();
+    if (draft.adKeyword.trim() !== '') options.adKeyword = draft.adKeyword.trim();
+    if (draft.customProxy.trim() !== '') options.customProxy = draft.customProxy.trim();
+    if (draft.liveRealTimeMerge) options.liveRealTimeMerge = true;
+    if (draft.liveKeepSegments) options.liveKeepSegments = true;
+    return options;
+  };
+
+  const save = async (): Promise<void> => {
+    if (draft.name.trim() === '') {
+      toast.warning('请填写预设名称');
+      return;
+    }
+    const body = {
+      name: draft.name.trim(),
+      description: draft.description.trim() === '' ? null : draft.description.trim(),
+      nameTemplate: draft.nameTemplate.trim() === '' ? undefined : draft.nameTemplate.trim(),
+      options: buildOptions(),
+    };
+    try {
+      if (editing && draft.id !== null) {
+        await updatePreset.mutateAsync({ id: draft.id, patch: body });
+        toast.success('预设已更新', body.name);
+      } else {
+        await createPreset.mutateAsync(body);
+        toast.success('预设已创建', body.name);
+      }
+      setDraft(EMPTY);
+    } catch (error) {
+      toast.error('保存失败', error instanceof Error ? error.message : undefined);
+    }
+  };
+
+  return (
+    <Modal open={open} onClose={onClose} title="录制预设管理" description="系统预设只读，可创建 / 编辑自定义预设" size="lg">
+      <div className="flex flex-col gap-3">
+        <div className="max-h-[220px] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)]">
+          {presets.isPending ? (
+            <p className="px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">正在加载…</p>
+          ) : list.length === 0 ? (
+            <p className="px-3 py-4 text-center text-[11px] text-[var(--text-muted)]">还没有预设</p>
+          ) : (
+            <ul className="divide-y divide-[var(--border-subtle)]">
+              {list.map((preset) => (
+                <li key={preset.id} className="flex items-center gap-2 px-2.5 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 truncate text-[12px] font-medium text-[var(--text-primary)]">
+                      {preset.name}
+                      {preset.isSystem === true ? <Badge tone="accent">系统</Badge> : null}
+                    </p>
+                    {preset.description ? (
+                      <p className="truncate text-[10px] text-[var(--text-muted)]">{preset.description}</p>
+                    ) : null}
+                  </div>
+                  {preset.isSystem !== true ? (
+                    <>
+                      <IconButton label="编辑预设" size="sm" onClick={() => setDraft(draftFrom(preset))}>
+                        <Pencil size={12} />
+                      </IconButton>
+                      <IconButton label="删除预设" size="sm" className="hover:text-[var(--status-recording)]" onClick={() => setDeleting(preset)}>
+                        <Trash2 size={12} />
+                      </IconButton>
+                    </>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+          <p className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
+            {editing ? '编辑预设' : '新建预设'}
+            {editing ? (
+              <Button size="sm" variant="ghost" onClick={() => setDraft(EMPTY)}>
+                取消编辑
+              </Button>
+            ) : null}
+          </p>
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <Field label="名称" required>
+              <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={64} placeholder="例如：高清 MP4" />
+            </Field>
+            <Field label="文件名模板" hint="支持 {title} / {date} / {index}">
+              <Input value={draft.nameTemplate} onChange={(e) => setDraft({ ...draft, nameTemplate: e.target.value })} maxLength={200} mono />
+            </Field>
+            <Field label="描述">
+              <Input value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} maxLength={500} placeholder="可选" />
+            </Field>
+            <Field label="封装格式">
+              <Select
+                value={draft.muxFormat}
+                onChange={(e) => setDraft({ ...draft, muxFormat: e.target.value as MuxFormat })}
+                options={[
+                  { value: 'mp4', label: 'MP4' },
+                  { value: 'mkv', label: 'MKV' },
+                  { value: 'ts', label: 'TS' },
+                ]}
+              />
+            </Field>
+            <Field label="下载线程数" hint="1-32">
+              <Input value={draft.threadCount} onChange={(e) => setDraft({ ...draft, threadCount: e.target.value.replace(/[^\d]/g, '') })} inputMode="numeric" placeholder="8" />
+            </Field>
+            <Field label="分片重试次数" hint="0-20">
+              <Input value={draft.downloadRetryCount} onChange={(e) => setDraft({ ...draft, downloadRetryCount: e.target.value.replace(/[^\d]/g, '') })} inputMode="numeric" placeholder="3" />
+            </Field>
+            <Field label="限速" hint="形如 10M / 500K">
+              <Input value={draft.maxSpeed} onChange={(e) => setDraft({ ...draft, maxSpeed: e.target.value.toUpperCase() })} mono placeholder="不限" />
+            </Field>
+            <Field label="直播录制上限" hint="HH:MM:SS 或秒数">
+              <Input value={draft.liveRecordLimit} onChange={(e) => setDraft({ ...draft, liveRecordLimit: e.target.value })} mono placeholder="01:30:00" />
+            </Field>
+            <Field label="广告过滤关键词">
+              <Input value={draft.adKeyword} onChange={(e) => setDraft({ ...draft, adKeyword: e.target.value })} maxLength={200} placeholder="可选" />
+            </Field>
+            <Field label="自定义代理" hint="http(s):// 或 socks5://">
+              <Input value={draft.customProxy} onChange={(e) => setDraft({ ...draft, customProxy: e.target.value })} mono placeholder="可选" />
+            </Field>
+          </div>
+          <div className="mt-2.5 grid gap-2 sm:grid-cols-3">
+            <Switch checked={draft.liveRealTimeMerge} onChange={(v) => setDraft({ ...draft, liveRealTimeMerge: v })} label="实时合并" />
+            <Switch checked={draft.liveKeepSegments} onChange={(v) => setDraft({ ...draft, liveKeepSegments: v })} label="保留分片" />
+            <Switch checked={draft.autoSelect} onChange={(v) => setDraft({ ...draft, autoSelect: v })} label="自动选流" />
+          </div>
+          <div className="mt-2.5 flex justify-end">
+            <Button variant="primary" size="sm" icon={editing ? undefined : <Plus size={12} />} loading={pending} onClick={() => void save()}>
+              {editing ? '保存修改' : '创建预设'}
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <Button variant="ghost" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={deleting !== null}
+        title="删除预设"
+        tone="danger"
+        message={<>将删除预设 <strong>{deleting?.name}</strong>。此操作无法撤销。</>}
+        confirmLabel="删除"
+        loading={deletePreset.isPending}
+        onConfirm={() => {
+          const t = deleting;
+          if (t === null) return;
+          void deletePreset.mutateAsync(t.id).finally(() => setDeleting(null));
+        }}
+        onCancel={() => setDeleting(null)}
+      />
+    </Modal>
+  );
+}

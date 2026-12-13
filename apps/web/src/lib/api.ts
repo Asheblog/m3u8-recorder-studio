@@ -159,8 +159,7 @@ export interface AuditListParams extends ListParams {
 export interface FileListParams {
   q?: string;
   extension?: string;
-  sort?: 'name' | 'size' | 'createdAt' | 'updatedAt';
-  order?: 'asc' | 'desc';
+  sort?: 'newest' | 'oldest' | 'largest' | 'smallest' | 'name';
 }
 
 /**
@@ -209,6 +208,11 @@ export const authApi = {
    */
   logout(refreshToken: string | null): Promise<void> {
     return apiClient.post<void>(endpoints.auth.logout, { refreshToken }, { auth: false });
+  },
+
+  /** Self-service password change (requires the current password). */
+  changePassword(body: { currentPassword: string; newPassword: string }): Promise<{ ok: true }> {
+    return apiClient.post<{ ok: true }>(endpoints.auth.changePassword, body);
   },
 };
 
@@ -351,15 +355,15 @@ export const iptvApi = {
   },
 
   createSource(body: CreateIptvSource): Promise<IptvSource> {
-    return apiClient.post<IptvSource>(endpoints.iptv.sources, body);
+    return apiClient.post<IptvSource>(endpoints.admin.iptvSources, body);
   },
 
   updateSource(id: string, body: Partial<CreateIptvSource>): Promise<IptvSource> {
-    return apiClient.patch<IptvSource>(endpoints.iptv.source(id), body);
+    return apiClient.put<IptvSource>(endpoints.admin.iptvSource(id), body);
   },
 
   removeSource(id: string): Promise<void> {
-    return apiClient.delete<void>(endpoints.iptv.source(id));
+    return apiClient.delete<void>(endpoints.admin.iptvSource(id));
   },
 
   /** Re-fetch the playlist from upstream (SPEC verb `refresh`). */
@@ -377,6 +381,16 @@ export const iptvApi = {
         limit: params.limit,
         offset: params.offset,
       }),
+    });
+  },
+
+  /** Distinct group titles + total channel count, across every page. */
+  listChannelGroups(params: { sourceId?: string; q?: string } = {}): Promise<{
+    groups: string[];
+    total: number;
+  }> {
+    return apiClient.get<{ groups: string[]; total: number }>(endpoints.iptv.channelGroups, {
+      query: cleanParams({ sourceId: params.sourceId, q: params.q }),
     });
   },
 
@@ -528,5 +542,86 @@ export const adminApi = {
 
   stats(): Promise<AdminStats> {
     return apiClient.get<AdminStats>(endpoints.admin.stats);
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Admin — IPTV sources, global files, temp dirs, maintenance                */
+/* -------------------------------------------------------------------------- */
+
+export interface AdminMediaFile extends MediaFile {
+  username?: string | null;
+}
+
+export interface AdminTempDir {
+  userId: string;
+  taskId: string;
+  relativePath: string;
+  sizeBytes: number;
+  updatedAt: string;
+  active: boolean;
+  username: string | null;
+  taskTitle: string | null;
+  taskStatus: TaskStatus | null;
+}
+
+export interface MaintenanceCleanupResult {
+  freedBytes: number;
+  removedDirs: number;
+  prunedAuditRows: number;
+  prunedTickets: number;
+  storageReport: string;
+}
+
+export interface AdminFileListParams {
+  q?: string;
+  userId?: string;
+  extension?: string;
+  sort?: 'newest' | 'oldest' | 'largest' | 'smallest' | 'name';
+  limit?: number;
+  offset?: number;
+}
+
+export const iptvAdminApi = {
+  list(): Promise<IptvSource[]> {
+    return apiClient.get<IptvSource[]>(endpoints.admin.iptvSources);
+  },
+  create(body: CreateIptvSource): Promise<IptvSource> {
+    return apiClient.post<IptvSource>(endpoints.admin.iptvSources, body);
+  },
+  update(id: string, body: Partial<CreateIptvSource>): Promise<IptvSource> {
+    return apiClient.put<IptvSource>(endpoints.admin.iptvSource(id), body);
+  },
+  remove(id: string): Promise<void> {
+    return apiClient.delete<void>(endpoints.admin.iptvSource(id));
+  },
+};
+
+export const adminStorageApi = {
+  listFiles(params: AdminFileListParams = {}): Promise<AdminMediaFile[]> {
+    return apiClient.get<AdminMediaFile[]>(endpoints.admin.files, {
+      query: cleanParams({
+        q: params.q,
+        userId: params.userId,
+        extension: params.extension,
+        sort: params.sort,
+        limit: params.limit,
+        offset: params.offset,
+      }),
+    });
+  },
+  deleteFile(id: string): Promise<void> {
+    return apiClient.delete<void>(endpoints.admin.file(id));
+  },
+  listTempDirs(): Promise<AdminTempDir[]> {
+    return apiClient.get<AdminTempDir[]>(endpoints.admin.tempDirs);
+  },
+  deleteTempDir(userId: string, taskId: string): Promise<{ freedBytes: number; removed: boolean }> {
+    return apiClient.delete<{ freedBytes: number; removed: boolean }>(
+      endpoints.admin.tempDir(userId, taskId),
+    );
+  },
+  runMaintenanceCleanup(): Promise<MaintenanceCleanupResult> {
+    return apiClient.post<MaintenanceCleanupResult>(endpoints.admin.maintenanceCleanup);
   },
 };

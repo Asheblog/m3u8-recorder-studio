@@ -35,6 +35,7 @@ const ListQuerySchema = z
   .object({
     status: TaskStatusSchema.optional(),
     groupId: z.string().trim().min(1).max(128).optional(),
+    q: z.string().trim().max(200).optional(),
     limit: z.coerce.number().int().min(1).max(500).optional(),
     offset: z.coerce.number().int().min(0).optional(),
   })
@@ -67,11 +68,17 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
     }
-    const { status, groupId, limit = 100, offset = 0 } = parsed.data;
+    const { status, groupId, q, limit = 100, offset = 0 } = parsed.data;
 
     const conditions = [eq(tasks.userId, user.id)];
     if (status) conditions.push(eq(tasks.status, status));
     if (groupId) conditions.push(eq(tasks.groupId, groupId));
+    if (q) {
+      const needle = `%${q.toLowerCase()}%`;
+      conditions.push(
+        sql`(LOWER(COALESCE(${tasks.title}, '')) LIKE ${needle} OR LOWER(${tasks.url}) LIKE ${needle})`,
+      );
+    }
 
     const rows = ctx.dbh.db
       .select()

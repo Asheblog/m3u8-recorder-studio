@@ -15,6 +15,7 @@
  */
 
 import { useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -30,6 +31,7 @@ import {
   Settings2,
   ShieldCheck,
   Trash2,
+  Tv,
   UserPlus,
   Users as UsersIcon,
   X,
@@ -68,7 +70,7 @@ import {
   useCreateGroup,
   useDeleteGroup,
   useGroupIptvAccess,
-  useIptvSources,
+  useAdminIptvSources,
   usePendingUsers,
   useRejectUser,
   useSetGroupIptvAccess,
@@ -77,13 +79,19 @@ import {
   useUpdateSystemSettings,
 } from '@/hooks/queries';
 
-type AdminTab = 'users' | 'pending' | 'groups' | 'tasks' | 'settings';
+import { AdminIptvSourcesTab } from '@/components/admin/AdminIptvSourcesTab';
+import { AdminStorageTab } from '@/components/admin/AdminStorageTab';
 
-const TABS: ReadonlyArray<{ id: AdminTab; label: string; icon: typeof UsersIcon }> = [
+type AdminTab = 'users' | 'pending' | 'groups' | 'tasks' | 'settings';
+type AdminTabId = AdminTab | 'iptv' | 'files';
+
+const ALL_TABS: ReadonlyArray<{ id: AdminTabId; label: string; icon: typeof UsersIcon }> = [
   { id: 'users', label: '用户列表', icon: UsersIcon },
   { id: 'pending', label: '待审核', icon: ClipboardList },
   { id: 'groups', label: '用户组与配额', icon: FolderCog },
+  { id: 'iptv', label: 'IPTV 订阅源', icon: Tv },
   { id: 'tasks', label: '全站任务', icon: Activity },
+  { id: 'files', label: '文件与存储', icon: HardDrive },
   { id: 'settings', label: '系统设置与审计', icon: Settings2 },
 ];
 
@@ -196,7 +204,7 @@ function UserRow({
             { value: '', label: '未分组' },
             ...groups.map((group) => ({ value: group.id, label: group.name })),
           ]}
-          className="!h-6 !text-[11px]"
+          className="!h-6 !w-[112px] !text-[11px]"
           aria-label={`调整 ${user.username} 的用户组`}
         />
       </td>
@@ -206,7 +214,7 @@ function UserRow({
             value={ratio === null ? 0 : ratio * 100}
             size={4}
             tone={ratio !== null && ratio > 0.9 ? 'recording' : 'accent'}
-            className="w-[64px]"
+            className="w-[56px]"
           />
           <span className="text-[10px] tabular-nums text-[var(--text-muted)]">
             {formatBytes(user.storageUsedBytes)}
@@ -309,7 +317,7 @@ function UsersTab() {
       </div>
 
       <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <table className="w-full min-w-[720px] border-collapse">
+        <table className="w-full table-auto border-collapse">
           <thead>
             <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
               {['用户', '角色', '状态', '用户组', '存储', '最近登录', '操作'].map((label) => (
@@ -661,7 +669,7 @@ function PendingTab() {
 /* -------------------------------------------------------------------------- */
 
 function GroupIptvAccessEditor({ group }: { group: UserGroup }) {
-  const sources = useIptvSources();
+  const sources = useAdminIptvSources();
   const access = useGroupIptvAccess(group.id);
   const setAccess = useSetGroupIptvAccess();
 
@@ -1306,7 +1314,9 @@ function SettingsTab() {
 /* -------------------------------------------------------------------------- */
 
 export function AdminPage(): React.JSX.Element {
-  const [tab, setTab] = useState<AdminTab>('users');
+  const [searchParams] = useSearchParams();
+  const initialTab = (searchParams.get('tab') ?? 'users') as AdminTabId;
+  const [tab, setTab] = useState<AdminTabId>(ALL_TABS.some((t) => t.id === initialTab) ? initialTab : 'users');
   const stats = useAdminStats();
   const pending = usePendingUsers();
 
@@ -1384,7 +1394,7 @@ export function AdminPage(): React.JSX.Element {
 
       {/* Tabs -------------------------------------------------------- */}
       <div className="sf-scroll-thin flex items-center gap-0.5 overflow-x-auto border-b border-[var(--border-subtle)]">
-        {TABS.map((item) => {
+        {ALL_TABS.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
           const badge = item.id === 'pending' && pendingCount > 0 ? pendingCount : null;
@@ -1419,7 +1429,9 @@ export function AdminPage(): React.JSX.Element {
       {tab === 'users' ? <UsersTab /> : null}
       {tab === 'pending' ? <PendingTab /> : null}
       {tab === 'groups' ? <GroupsTab /> : null}
+      {tab === 'iptv' ? <AdminIptvSourcesTab /> : null}
       {tab === 'tasks' ? <AdminTasksTab /> : null}
+      {tab === 'files' ? <AdminStorageTab /> : null}
       {tab === 'settings' ? <SettingsTab /> : null}
     </div>
   );

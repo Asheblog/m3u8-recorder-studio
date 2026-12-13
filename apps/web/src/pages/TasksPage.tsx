@@ -56,6 +56,13 @@ export function TasksPage(): React.JSX.Element {
   const batchDialogOpen = useUiStore((state) => state.batchDialogOpen);
 
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+
+  const focusComposer = useCallback(() => {
+    composerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // Delay the focus so the smooth scroll has begun before the caret moves.
+    window.setTimeout(() => urlInputRef.current?.focus(), 120);
+  }, []);
 
   /** Titles for the terminal tabs, derived from the loaded list. */
   const taskTitles = useMemo(() => {
@@ -159,6 +166,8 @@ export function TasksPage(): React.JSX.Element {
         <div ref={composerRef}>
           <NewTaskBar
             presets={presets.data}
+            groups={groups.data}
+            urlInputRef={urlInputRef}
             onCreated={(taskId) => {
               // Opening the tab doubles as visual confirmation, and gives the
               // user the live log for the task they just started.
@@ -199,7 +208,7 @@ export function TasksPage(): React.JSX.Element {
               size="sm"
               variant="ghost"
               icon={<Plus size={12} />}
-              onClick={() => composerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              onClick={focusComposer}
             >
               新建
             </Button>
@@ -211,7 +220,7 @@ export function TasksPage(): React.JSX.Element {
             tasks={list}
             loading={tasks.isPending}
             onOpenLogs={onOpenLogs}
-            onFocusComposer={() => composerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            onFocusComposer={focusComposer}
           />
         </div>
 

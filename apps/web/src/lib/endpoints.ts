@@ -17,6 +17,7 @@ export const endpoints = {
     logout: '/api/auth/logout',
     me: '/api/auth/me',
     quota: '/api/auth/quota',
+    changePassword: '/api/auth/change-password',
   },
 
   tasks: {
@@ -51,6 +52,8 @@ export const endpoints = {
     /** SPEC verb. `/sync` is an alias. */
     refreshSource: (id: string) => `/api/iptv/sources/${encodeURIComponent(id)}/refresh`,
     channels: '/api/iptv/channels',
+    /** Distinct group-title values + total channel count across all pages. */
+    channelGroups: '/api/iptv/channels/groups',
     /** body `{ channelIds: string[] }` -> 201 `TaskRecord[]` */
     recordChannels: '/api/iptv/channels/record',
     myAccess: '/api/iptv/access/me',
@@ -86,6 +89,14 @@ export const endpoints = {
     settings: '/api/admin/settings',
     iptvSources: '/api/admin/iptv-sources',
     iptvSource: (id: string) => `/api/admin/iptv-sources/${encodeURIComponent(id)}`,
+    /** Global media library across all users (admin). */
+    files: '/api/admin/files',
+    file: (id: string) => `/api/admin/files/${encodeURIComponent(id)}`,
+    /** Temp segment directories across all users (admin). */
+    tempDirs: '/api/admin/temp-dirs',
+    tempDir: (userId: string, taskId: string) =>
+      `/api/admin/temp-dirs/${encodeURIComponent(userId)}/${encodeURIComponent(taskId)}`,
+    maintenanceCleanup: '/api/admin/maintenance/cleanup',
     /** SPEC path (`/audit` is an alias). */
     auditLogs: '/api/admin/audit-logs',
     stats: '/api/admin/stats',

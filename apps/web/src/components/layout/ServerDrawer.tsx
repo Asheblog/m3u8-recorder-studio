@@ -48,6 +48,8 @@ import { Badge } from '@/components/ui/Badge';
 import { Checkbox, Field, Input, Select, Switch } from '@/components/ui/Form';
 import { Drawer, ConfirmDialog } from '@/components/ui/Overlay';
 import { SectionTitle } from '@/components/ui/Card';
+import { ChangePasswordDialog } from './ChangePasswordDialog';
+import { KeyRound } from 'lucide-react';
 
 type DrawerTab = 'servers' | 'local';
 
@@ -646,6 +648,7 @@ export function ServerDrawer(): React.JSX.Element {
   const setOpen = useUiStore((state) => state.setServerDrawerOpen);
   const [tab, setTab] = useState<DrawerTab>('servers');
   const desktop = isDesktop();
+  const [passwordOpen, setPasswordOpen] = useState(false);
 
   const close = (): void => {
     setOpen(false);
@@ -669,6 +672,11 @@ export function ServerDrawer(): React.JSX.Element {
         </div>
       }
     >
+      <div className="mb-2 flex items-center gap-1.5">
+        <Button size="sm" variant="secondary" icon={<KeyRound size={12} />} onClick={() => setPasswordOpen(true)}>
+          修改密码
+        </Button>
+      </div>
       <div className="mb-3 flex gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
         <button
           type="button"
@@ -718,6 +726,8 @@ export function ServerDrawer(): React.JSX.Element {
           </p>
         </div>
       )}
+
+      <ChangePasswordDialog open={passwordOpen} onClose={() => setPasswordOpen(false)} />
     </Drawer>
   );
 }

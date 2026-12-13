@@ -14,16 +14,21 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   ChevronLeft,
   ChevronRight,
   CirclePlay,
   Layers,
+  Pencil,
+  Plus,
   Radio,
   RefreshCw,
   Search,
+  Settings2,
   Signal,
   Square,
+  Trash2,
   Tv,
   X,
 } from 'lucide-react';
@@ -35,14 +40,16 @@ import { useTerminalStore } from '@/stores/terminalStore';
 import { toast } from '@/stores/uiStore';
 import { ApiError } from '@/lib/apiClient';
 import { iptvApi } from '@/lib/api';
-import { useIptvAccess, useIptvChannels, useIptvSources, useRecordChannels, useRefreshIptvSource } from '@/hooks/queries';
+import { useIptvAccess, useIptvChannels, useIptvChannelGroups, useIptvSources, useRecordChannels, useRefreshIptvSource, useDeleteIptvSource, useUpdateSystemSettings } from '@/hooks/queries';
 import { getAccessToken } from '@/lib/tokenStore';
 import { Badge } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Checkbox, Input, Select } from '@/components/ui/Form';
+import { ConfirmDialog } from '@/components/ui/Overlay';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { HlsPlayer } from '@/components/iptv/HlsPlayer';
+import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
 
 const PAGE_SIZE = 60;
 
@@ -137,12 +144,18 @@ function SourceList({
   onSelect,
   onRefresh,
   refreshingId,
+  canManage,
+  onEdit,
+  onDelete,
 }: {
   sources: IptvSource[];
   selectedId: string | null;
   onSelect: (source: IptvSource | null) => void;
   onRefresh: (id: string) => void;
   refreshingId: string | null;
+  canManage?: boolean;
+  onEdit?: (source: IptvSource) => void;
+  onDelete?: (source: IptvSource) => void;
 }) {
   return (
     <div className="flex flex-col gap-1">
@@ -213,6 +226,26 @@ function SourceList({
                 className={refreshingId === source.id ? 'animate-[sf-spin_0.8s_linear_infinite]' : undefined}
               />
             </IconButton>
+            {canManage === true ? (
+              <>
+                <IconButton
+                  label="编辑订阅源"
+                  size="sm"
+                  onClick={() => onEdit?.(source)}
+                  className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Pencil size={11} />
+                </IconButton>
+                <IconButton
+                  label="删除订阅源"
+                  size="sm"
+                  onClick={() => onDelete?.(source)}
+                  className="opacity-0 hover:text-[var(--status-recording)] group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <Trash2 size={11} />
+                </IconButton>
+              </>
+            ) : null}
           </div>
         );
       })}
@@ -233,6 +266,8 @@ export function IptvPage(): React.JSX.Element {
   const access = useIptvAccess();
   const refreshSource = useRefreshIptvSource();
   const recordChannels = useRecordChannels();
+  const deleteSource = useDeleteIptvSource();
+  const updateSettings = useUpdateSystemSettings();
 
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [searchInput, setSearchInput] = useState('');
@@ -241,6 +276,15 @@ export function IptvPage(): React.JSX.Element {
   const [page, setPage] = useState(0);
   const [selectedChannel, setSelectedChannel] = useState<IptvChannel | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
+  const [editingSource, setEditingSource] = useState<IptvSource | null>(null);
+  const [deletingSource, setDeletingSource] = useState<IptvSource | null>(null);
+
+  // A 403 from `/iptv/sources` means the whole IPTV feature is disabled.
+  const iptvDisabled =
+    sources.isError &&
+    sources.error instanceof ApiError &&
+    (sources.error.status === 403 || sources.error.code === 'FORBIDDEN');
 
   // Debounced server-side search: the channel table can hold thousands of rows.
   const debouncedSetSearch = useMemo(
@@ -253,29 +297,53 @@ export function IptvPage(): React.JSX.Element {
 
   useEffect(() => () => debouncedSetSearch.cancel(), [debouncedSetSearch]);
 
-  const channels = useIptvChannels({
-    ...(sourceId === null ? {} : { sourceId }),
-    ...(search === '' ? {} : { q: search }),
-    ...(groupTitle === '' ? {} : { groupTitle }),
-    limit: PAGE_SIZE,
-    offset: page * PAGE_SIZE,
-  });
+  const channels = useIptvChannels(
+    {
+      ...(sourceId === null ? {} : { sourceId }),
+      ...(search === '' ? {} : { q: search }),
+      ...(groupTitle === '' ? {} : { groupTitle }),
+      limit: PAGE_SIZE,
+      offset: page * PAGE_SIZE,
+    },
+    { enabled: !iptvDisabled },
+  );
+
+  const channelGroups = useIptvChannelGroups(
+    { ...(sourceId === null ? {} : { sourceId }), ...(search === '' ? {} : { q: search }) },
+    { enabled: !iptvDisabled },
+  );
 
   const channelList = channels.data ?? [];
+  const totalChannels = channelGroups.data?.total ?? channelList.length;
+  const totalPages = Math.max(1, Math.ceil(totalChannels / PAGE_SIZE));
 
-  /** Distinct source-provided groups, derived from the current page. */
+  /** Distinct source-provided groups across ALL pages (server aggregate). */
   const groupOptions = useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const channel of channelList) {
-      const title = channel.groupTitle;
-      if (title !== null && title !== undefined && title !== '' && !seen.has(title)) {
-        seen.set(title, title);
-      }
-    }
     const options = [{ value: '', label: '全部分类' }];
-    for (const title of seen.keys()) options.push({ value: title, label: title });
+    for (const title of channelGroups.data?.groups ?? []) {
+      options.push({ value: title, label: title });
+    }
     return options;
-  }, [channelList]);
+  }, [channelGroups.data]);
+
+  const enableIptv = (): void => {
+    void updateSettings
+      .mutateAsync({ iptvEnabled: true })
+      .then(() => toast.success('IPTV 功能已启用'))
+      .catch((error: unknown) =>
+        toast.error('启用失败', error instanceof Error ? error.message : undefined),
+      );
+  };
+
+  const openCreateSource = (): void => {
+    setEditingSource(null);
+    setSourceDialogOpen(true);
+  };
+
+  const openEditSource = (source: IptvSource): void => {
+    setEditingSource(source);
+    setSourceDialogOpen(true);
+  };
 
   /** Access control: a non-admin only sees the sources their group may use. */
   const visibleSources = useMemo(() => {
@@ -346,6 +414,11 @@ export function IptvPage(): React.JSX.Element {
           </p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
+          {isAdmin && !iptvDisabled ? (
+            <Button variant="secondary" size="md" icon={<Plus size={14} />} onClick={openCreateSource}>
+              新增订阅源
+            </Button>
+          ) : null}
           {totalChecked > 0 ? (
             <Button
               variant="primary"
@@ -363,7 +436,29 @@ export function IptvPage(): React.JSX.Element {
         </div>
       </header>
 
-      {aclDenied ? (
+      {iptvDisabled ? (
+        <Card className="items-center py-10 text-center">
+          <Signal size={20} className="mx-auto text-[var(--text-muted)]" />
+          <p className="mt-2 text-[13px] font-medium text-[var(--text-primary)]">IPTV 功能尚未启用</p>
+          <p className="mx-auto mt-1 max-w-[400px] text-[11px] leading-relaxed text-[var(--text-muted)]">
+            {isAdmin
+              ? 'IPTV / 直播功能当前处于关闭状态。你可以一键启用，然后新增订阅源、预览与录制频道。'
+              : 'IPTV / 直播功能当前处于关闭状态，请联系管理员在「系统管理 → 系统设置」中开启。'}
+          </p>
+          {isAdmin ? (
+            <div className="mt-3 flex items-center justify-center gap-2">
+              <Button variant="primary" size="md" icon={<Signal size={14} />} loading={updateSettings.isPending} onClick={enableIptv}>
+                立即启用 IPTV 功能
+              </Button>
+              <Link to="/admin?tab=iptv">
+                <Button variant="ghost" size="md" icon={<Settings2 size={14} />}>
+                  前往系统管理
+                </Button>
+              </Link>
+            </div>
+          ) : null}
+        </Card>
+      ) : aclDenied ? (
         <Card className="items-center py-10 text-center">
           <Signal size={20} className="mx-auto text-[var(--text-muted)]" />
           <p className="mt-2 text-[13px] font-medium text-[var(--text-primary)]">暂无 IPTV 访问权限</p>
@@ -388,30 +483,49 @@ export function IptvPage(): React.JSX.Element {
                 ))}
               </div>
             ) : visibleSources.length === 0 ? (
-              <p className="py-4 text-center text-[11px] leading-relaxed text-[var(--text-muted)]">
-                还没有可用的订阅源。
-                <br />
-                {isAdmin ? '管理员可在系统管理中新增 IPTV 订阅源。' : '请联系管理员开通。'}
-              </p>
+              <div className="py-4 text-center">
+                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                  还没有可用的订阅源。
+                  <br />
+                  {isAdmin ? '点击下方按钮新增订阅源。' : '请联系管理员开通。'}
+                </p>
+                {isAdmin ? (
+                  <Button size="sm" variant="secondary" className="mt-2" icon={<Plus size={12} />} onClick={openCreateSource}>
+                    新增订阅源
+                  </Button>
+                ) : null}
+              </div>
             ) : (
-              <SourceList
-                sources={visibleSources}
-                selectedId={sourceId}
-                onSelect={(source) => {
-                  setSourceId(source === null ? null : source.id);
-                  setPage(0);
-                  setGroupTitle('');
-                }}
-                onRefresh={(id) => {
-                  void refreshSource
-                    .mutateAsync(id)
-                    .then(() => toast.success('已触发同步', '频道列表将在同步完成后更新'))
-                    .catch((error: unknown) =>
-                      toast.error('同步失败', error instanceof Error ? error.message : undefined),
-                    );
-                }}
-                refreshingId={refreshSource.isPending ? (refreshSource.variables ?? null) : null}
-              />
+              <>
+                <SourceList
+                  sources={visibleSources}
+                  selectedId={sourceId}
+                  onSelect={(source) => {
+                    setSourceId(source === null ? null : source.id);
+                    setPage(0);
+                    setGroupTitle('');
+                  }}
+                  onRefresh={(id) => {
+                    void refreshSource
+                      .mutateAsync(id)
+                      .then(() => toast.success('已触发同步', '频道列表将在同步完成后更新'))
+                      .catch((error: unknown) =>
+                        toast.error('同步失败', error instanceof Error ? error.message : undefined),
+                      );
+                  }}
+                  refreshingId={refreshSource.isPending ? (refreshSource.variables ?? null) : null}
+                  canManage={isAdmin}
+                  onEdit={openEditSource}
+                  onDelete={(source) => setDeletingSource(source)}
+                />
+                {isAdmin ? (
+                  <div className="mt-2 flex items-center gap-1 border-t border-[var(--border-subtle)] pt-2">
+                    <Button size="sm" variant="ghost" icon={<Plus size={12} />} onClick={openCreateSource}>
+                      新增订阅源
+                    </Button>
+                  </div>
+                ) : null}
+              </>
             )}
           </Card>
 
@@ -612,13 +726,15 @@ export function IptvPage(): React.JSX.Element {
                 上一页
               </Button>
               <span className="text-[10px] text-[var(--text-muted)]">
-                {channels.isFetching ? '加载中…' : `每页 ${PAGE_SIZE} 个频道`}
+                {channels.isFetching
+                  ? '加载中…'
+                  : `共 ${totalChannels} 个频道 · 第 ${page + 1} / ${totalPages} 页`}
               </span>
               <Button
                 size="sm"
                 variant="ghost"
                 trailingIcon={<ChevronRight size={12} />}
-                disabled={channelList.length < PAGE_SIZE || channels.isFetching}
+                disabled={page + 1 >= totalPages || channels.isFetching}
                 onClick={() => setPage((value) => value + 1)}
               >
                 下一页
@@ -648,6 +764,34 @@ export function IptvPage(): React.JSX.Element {
           </Button>
         </div>
       ) : null}
+
+      <IptvSourceDialog
+        open={sourceDialogOpen}
+        onClose={() => {
+          setSourceDialogOpen(false);
+          setEditingSource(null);
+        }}
+        source={editingSource}
+      />
+
+      <ConfirmDialog
+        open={deletingSource !== null}
+        title="删除订阅源"
+        tone="danger"
+        message={
+          <>
+            将删除订阅源 <strong>{deletingSource?.name}</strong> 及其全部频道。此操作无法撤销。
+          </>
+        }
+        confirmLabel="删除"
+        loading={deleteSource.isPending}
+        onConfirm={() => {
+          const target = deletingSource;
+          if (target === null) return;
+          void deleteSource.mutateAsync(target.id).finally(() => setDeletingSource(null));
+        }}
+        onCancel={() => setDeletingSource(null)}
+      />
     </div>
   );
 }

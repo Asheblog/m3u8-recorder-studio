@@ -24,6 +24,7 @@ import {
   HardDrive,
   MonitorPlay,
   Play,
+  RefreshCw,
   Search,
   Trash2,
   Trash,
@@ -52,30 +53,30 @@ const EXTENSION_OPTIONS = [
 ];
 
 const SORT_OPTIONS = [
-  { value: 'createdAt:desc', label: '最新创建' },
-  { value: 'createdAt:asc', label: '最早创建' },
-  { value: 'size:desc', label: '体积最大' },
-  { value: 'name:asc', label: '名称 A→Z' },
+  { value: 'newest', label: '最新创建' },
+  { value: 'oldest', label: '最早创建' },
+  { value: 'largest', label: '体积最大' },
+  { value: 'smallest', label: '体积最小' },
+  { value: 'name', label: '名称 A→Z' },
 ];
 
 export function FilesPage(): React.JSX.Element {
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
   const [extension, setExtension] = useState('');
-  const [sortValue, setSortValue] = useState('createdAt:desc');
+  const [sortValue, setSortValue] = useState('newest');
   const [deleteTarget, setDeleteTarget] = useState<MediaFile | null>(null);
   const [confirmClean, setConfirmClean] = useState(false);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
 
   const desktop = isDesktop();
 
-  const [sort, order] = sortValue.split(':') as ['createdAt' | 'size' | 'name', 'asc' | 'desc'];
+  const sort = sortValue as 'newest' | 'oldest' | 'largest' | 'smallest' | 'name';
 
   const files = useFiles({
     ...(search === '' ? {} : { q: search }),
     ...(extension === '' ? {} : { extension }),
-    sort: sort === 'size' ? 'size' : sort === 'name' ? 'name' : 'createdAt',
-    order,
+    sort,
   });
   const usage = useStorageUsage();
   const deleteFile = useDeleteFile();
@@ -168,6 +169,15 @@ export function FilesPage(): React.JSX.Element {
           </p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw size={12} />}
+            loading={files.isFetching}
+            onClick={() => void files.refetch()}
+          >
+            刷新
+          </Button>
           <div className="hidden sm:block">
             <ThemeToggle />
           </div>
@@ -256,7 +266,20 @@ export function FilesPage(): React.JSX.Element {
       </div>
 
       {/* List -------------------------------------------------------- */}
-      {files.isPending ? (
+      {files.isError ? (
+        <Card className="items-center py-12 text-center">
+          <span className="mx-auto grid h-11 w-11 place-items-center rounded-full bg-[var(--status-recording-soft)] text-[var(--status-recording)]">
+            <FileVideo size={19} />
+          </span>
+          <p className="mt-2 text-[13px] font-medium text-[var(--text-primary)]">文件列表加载失败</p>
+          <p className="mx-auto mt-1 max-w-[360px] text-[11px] leading-relaxed text-[var(--text-muted)]">
+            {files.error instanceof Error ? files.error.message : '未知错误'}
+          </p>
+          <Button size="sm" variant="secondary" className="mx-auto mt-3" icon={<RefreshCw size={12} />} onClick={() => void files.refetch()}>
+            重试
+          </Button>
+        </Card>
+      ) : files.isPending ? (
         <div className="flex flex-col gap-1.5">
           {Array.from({ length: 4 }, (_, index) => (
             <div
@@ -451,12 +474,6 @@ export function FilesPage(): React.JSX.Element {
           </ul>
         </>
       )}
-
-      {files.isError ? (
-        <p className="rounded-[var(--radius-sm)] bg-[var(--status-recording-soft)] px-2.5 py-2 text-[11px] text-[var(--status-recording)]">
-          文件列表加载失败：{files.error instanceof Error ? files.error.message : '未知错误'}
-        </p>
-      ) : null}
 
       {/* Confirmations ---------------------------------------------- */}
       <ConfirmDialog

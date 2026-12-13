@@ -1,4 +1,6 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
@@ -18,6 +20,7 @@ import {
   type AuditLog,
   type GroupIptvAccess,
   type IptvSource,
+  type MediaFile,
   type SystemSettings,
   type TaskRecord,
   type UserGroup,
@@ -39,7 +42,7 @@ import { nowIso } from '../lib/time.js';
 import { requireAdminUser } from '../security/rbac.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
 import { hashPassword } from '../services/bootstrap.js';
-import { toAdminAuthUser, toTaskRecord, toUserGroup } from '../services/mappers.js';
+import { toAdminAuthUser, toMediaFile, toTaskRecord, toUserGroup } from '../services/mappers.js';
 import { parseStringArray } from '../services/mappers.js';
 
 /**
@@ -882,7 +885,7 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
     return reply.code(201).send(adminSourceMapper(row));
   });
 
-  fastify.put('/iptv-sources/:id', async (request) => {
+  const updateIptvSourceHandler = async (request: FastifyRequest) => {
     const admin = requireAdminUser(request);
     const { id } = request.params as { id: string };
     const existing = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
@@ -923,7 +926,10 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
     const row = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
     if (!row) throw new AppError('NOT_FOUND', 'IPTV source not found');
     return adminSourceMapper(row);
-  });
+  };
+
+  fastify.put('/iptv-sources/:id', updateIptvSourceHandler);
+  fastify.patch('/iptv-sources/:id', updateIptvSourceHandler);
 
   fastify.delete('/iptv-sources/:id', async (request, reply) => {
     const admin = requireAdminUser(request);
@@ -963,6 +969,158 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
   fastify.get('/audit', auditHandler);
 
   /* ---------------------------------------------------------------------- */
+  /* Global files (all users) + temp dir inspection                          */
+  /* ---------------------------------------------------------------------- */
+
+  const AdminFilesQuerySchema = z
+    .object({
+      q: z.string().trim().max(200).optional(),
+      userId: z.string().trim().min(1).max(128).optional(),
+      extension: z.string().trim().max(16).optional(),
+      sort: z.enum(['newest', 'oldest', 'largest', 'smallest', 'name']).optional(),
+      limit: z.coerce.number().int().min(1).max(500).optional(),
+      offset: z.coerce.number().int().min(0).optional(),
+    })
+    .strict();
+
+  fastify.get('/files', async (request, reply) => {
+    const parsed = AdminFilesQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
+    }
+    const { q, userId, extension, sort = 'newest', limit = 200, offset = 0 } = parsed.data;
+
+    const conditions = [eq(mediaFiles.isDeleted, false)];
+    if (userId) conditions.push(eq(mediaFiles.userId, userId));
+    if (extension) {
+      conditions.push(eq(mediaFiles.extension, extension.replace(/^\./, '').toLowerCase()));
+    }
+    if (q) conditions.push(sql`LOWER(${mediaFiles.name}) LIKE ${`%${q.toLowerCase()}%`}`);
+
+    const orderBy =
+      sort === 'oldest'
+        ? sql`created_at ASC`
+        : sort === 'largest'
+          ? sql`size_bytes DESC`
+          : sort === 'smallest'
+            ? sql`size_bytes ASC`
+            : sort === 'name'
+              ? sql`name ASC`
+              : sql`created_at DESC`;
+
+    const rows = ctx.dbh.db
+      .select()
+      .from(mediaFiles)
+      .where(and(...conditions))
+      .orderBy(orderBy)
+      .limit(limit)
+      .offset(offset)
+      .all();
+
+    const totalRow = ctx.dbh.db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(mediaFiles)
+      .where(and(...conditions))
+      .get();
+
+    const usernames = new Map<string, string>();
+    for (const row of rows) {
+      if (usernames.has(row.userId)) continue;
+      const owner = ctx.dbh.db.select().from(users).where(eq(users.id, row.userId)).get();
+      usernames.set(row.userId, owner?.username ?? row.userId);
+    }
+
+    reply.header('X-Total-Count', String(Number(totalRow?.count ?? rows.length)));
+    return rows.map((row) => ({
+      ...toMediaFile(row),
+      username: usernames.get(row.userId) ?? null,
+    })) satisfies Array<MediaFile & { username: string | null }>;
+  });
+
+  fastify.delete('/files/:id', async (request, reply) => {
+    const admin = requireAdminUser(request);
+    const { id } = request.params as { id: string };
+    const file = ctx.dbh.db
+      .select()
+      .from(mediaFiles)
+      .where(and(eq(mediaFiles.id, id), eq(mediaFiles.isDeleted, false)))
+      .get();
+    if (!file) throw new AppError('NOT_FOUND', 'File not found');
+
+    ctx.tickets.revokeForFile(file.id);
+    try {
+      const absolutePath = ctx.storage.resolveStoredFile(file.relativePath);
+      await fsp.rm(absolutePath, { force: true });
+      const dir = path.dirname(absolutePath);
+      if (dir.length > 0) await fsp.rmdir(dir).catch(() => undefined);
+    } catch {
+      /* the DB row still gets soft-deleted */
+    }
+
+    ctx.dbh.db
+      .update(mediaFiles)
+      .set({ isDeleted: true, updatedAt: nowIso() })
+      .where(eq(mediaFiles.id, file.id))
+      .run();
+    ctx.recorder.recalcUserUsage(file.userId);
+
+    ctx.audit.record({
+      userId: admin.id,
+      username: admin.username,
+      action: 'file.deleted',
+      targetType: 'file',
+      targetId: file.id,
+      details: { name: file.name, sizeBytes: Number(file.sizeBytes), viaAdmin: true },
+      ...meta(request),
+    });
+
+    return reply.code(204).send();
+  });
+
+  fastify.get('/temp-dirs', async () => {
+    const entries = await ctx.storage.listTempDirs(new Set(ctx.recorder.activeTaskIds()));
+    const usernames = new Map<string, string>();
+    const enrich = entries.map((entry) => {
+      if (!usernames.has(entry.userId)) {
+        const owner = ctx.dbh.db.select().from(users).where(eq(users.id, entry.userId)).get();
+        usernames.set(entry.userId, owner?.username ?? entry.userId);
+      }
+      const task = ctx.dbh.db.select().from(tasks).where(eq(tasks.id, entry.taskId)).get();
+      return {
+        ...entry,
+        username: usernames.get(entry.userId) ?? null,
+        taskTitle: task?.title ?? null,
+        taskStatus: task?.status ?? null,
+      };
+    });
+    enrich.sort((a, b) => b.sizeBytes - a.sizeBytes);
+    return enrich;
+  });
+
+  fastify.delete('/temp-dirs/:userId/:taskId', async (request) => {
+    const admin = requireAdminUser(request);
+    const { userId, taskId } = request.params as { userId: string; taskId: string };
+    const result = await ctx.storage.removeTempDir(
+      userId,
+      taskId,
+      new Set(ctx.recorder.activeTaskIds()),
+    );
+    if (result.active) {
+      throw new AppError('CONFLICT', 'This temp directory belongs to an active task');
+    }
+    ctx.audit.record({
+      userId: admin.id,
+      username: admin.username,
+      action: 'file.deleted',
+      targetType: 'temp_dir',
+      targetId: `${userId}/${taskId}`,
+      details: { freedBytes: result.freedBytes, viaAdmin: true },
+      ...meta(request),
+    });
+    return { freedBytes: result.freedBytes, removed: result.removed };
+  });
+
+  /* ---------------------------------------------------------------------- */
   /* Maintenance                                                            */
   /* ---------------------------------------------------------------------- */
 
@@ -975,7 +1133,7 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
       removedDirs: removed.removedDirs,
       prunedAuditRows: prunedAudit,
       prunedTickets,
-      storageReport: formatBytes(0),
+      storageReport: formatBytes(removed.freedBytes),
     };
   });
 };

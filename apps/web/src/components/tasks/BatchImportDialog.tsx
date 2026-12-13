@@ -22,7 +22,7 @@ import { cn, truncateMiddle } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { Field, Select, Textarea } from '@/components/ui/Form';
 import { Modal } from '@/components/ui/Overlay';
-import { useCreateTaskBatch, usePresets, useTaskGroups } from '@/hooks/queries';
+import { useCreateTaskBatch, useCreateTaskGroup, usePresets, useTaskGroups } from '@/hooks/queries';
 import { toast } from '@/stores/uiStore';
 
 export interface BatchImportDialogProps {
@@ -67,6 +67,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
   const presets = usePresets();
   const groups = useTaskGroups();
   const createBatch = useCreateTaskBatch();
+  const createGroup = useCreateTaskGroup();
 
   const parsed = useMemo(() => parseLines(text), [text]);
   const valid = parsed.filter((line) => line.url !== null);
@@ -103,17 +104,38 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
       return;
     }
 
-    const tasks: CreateTask[] = valid.map((line) => {
-      const task: CreateTask = { url: line.url as string, autoStart };
-      if (line.title !== null) task.title = line.title;
-      if (presetId !== '') task.presetId = presetId;
-      // Per-line group names cannot be resolved to ids client-side; the shared
-      // groupId selector wins. Line-level group names are informational only.
-      if (groupId !== '') task.groupId = groupId;
-      return task;
-    });
-
     try {
+      // Resolve per-line `| 分组名` into real task-group ids (create missing ones).
+      const existingByName = new Map((groups.data ?? []).map((g) => [g.name.trim(), g.id]));
+      const neededNames = Array.from(
+        new Set(
+          valid
+            .map((line) => line.groupName?.trim() ?? '')
+            .filter((name) => name !== '' && !existingByName.has(name)),
+        ),
+      );
+      for (const name of neededNames) {
+        try {
+          const createdGroup = await createGroup.mutateAsync({ name });
+          existingByName.set(name, createdGroup.id);
+        } catch {
+          /* fall back to the shared groupId selector for this name */
+        }
+      }
+
+      const tasks: CreateTask[] = valid.map((line) => {
+        const task: CreateTask = { url: line.url as string, autoStart };
+        if (line.title !== null) task.title = line.title;
+        if (presetId !== '') task.presetId = presetId;
+        const lineGroupName = line.groupName?.trim() ?? '';
+        if (lineGroupName !== '' && existingByName.has(lineGroupName)) {
+          task.groupId = existingByName.get(lineGroupName) as string;
+        } else if (groupId !== '') {
+          task.groupId = groupId;
+        }
+        return task;
+      });
+
       const created = await createBatch.mutateAsync({ tasks });
       toast.success('批量导入完成', `已创建 ${created.length} 个任务`);
       onCreated?.(created.map((task) => task.id));
@@ -159,7 +181,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
             disabled={valid.length === 0 || invalid.length > 0}
             onClick={() => void submit()}
           >
-            导入 {valid.length > 0 ? valid.length : ''} 个任务
+            {valid.length > 0 ? `导入 ${valid.length} 个任务` : '导入任务'}
           </Button>
         </>
       }

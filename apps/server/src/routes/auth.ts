@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { eq } from 'drizzle-orm';
+import { z } from 'zod';
 import {
   LoginRequestSchema,
   RegisterRequestSchema,
@@ -434,6 +435,53 @@ const authRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     const revoked = ctx.tokens.revokeAllForUser(ctx.dbh, user.id);
     clearRefreshCookie(reply);
     return reply.code(200).send({ revoked });
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/auth/change-password (self-service)                          */
+  /* ---------------------------------------------------------------------- */
+
+  const ChangePasswordSchema = z
+    .object({
+      currentPassword: z.string().min(1).max(128),
+      newPassword: z.string().min(8).max(128),
+    })
+    .strict();
+
+  fastify.post('/change-password', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = ChangePasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid payload');
+    }
+    const { currentPassword, newPassword } = parsed.data;
+
+    const row = ctx.dbh.db.select().from(users).where(eq(users.id, user.id)).get();
+    if (!row) throw new AppError('NOT_FOUND', 'Account no longer exists');
+
+    const matches = await verifyPassword(currentPassword, row.passwordHash);
+    if (!matches) {
+      throw new AppError('INVALID_CREDENTIALS', '当前密码不正确');
+    }
+
+    const passwordHash = await hashPassword(newPassword);
+    ctx.dbh.db
+      .update(users)
+      .set({ passwordHash, updatedAt: nowIso() })
+      .where(eq(users.id, user.id))
+      .run();
+
+    ctx.audit.record({
+      userId: user.id,
+      username: user.username,
+      action: 'user.updated',
+      targetType: 'user',
+      targetId: user.id,
+      details: { selfPasswordChange: true },
+      ...requestMeta(request),
+    });
+
+    return reply.code(200).send({ ok: true as const });
   });
 };
 

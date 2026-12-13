@@ -40,11 +40,15 @@ import type {
 
 import {
   adminApi,
+  adminStorageApi,
+  authApi,
   filesApi,
   iptvApi,
+  iptvAdminApi,
   presetsApi,
   taskGroupsApi,
   tasksApi,
+  type AdminFileListParams,
   type AdminStats,
   type AdminTaskListParams,
   type AuditListParams,
@@ -258,6 +262,99 @@ export function useDeletePreset(): UseMutationResult<void, Error, string> {
   });
 }
 
+export function useUpdatePreset(): UseMutationResult<
+  TaskPreset,
+  Error,
+  { id: string; patch: Partial<CreateTaskPreset> }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, patch }) => presetsApi.update(id, patch),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.presets.all }),
+  });
+}
+
+export function useChangePassword(): UseMutationResult<
+  { ok: true },
+  Error,
+  { currentPassword: string; newPassword: string }
+> {
+  return useMutation({
+    mutationFn: (body: { currentPassword: string; newPassword: string }) =>
+      authApi.changePassword(body),
+  });
+}
+
+/* ---- Admin storage (global files + temp dirs + cleanup) ------------------- */
+
+export function useAdminFiles(
+  params: AdminFileListParams = {},
+): UseQueryResult<Awaited<ReturnType<typeof adminStorageApi.listFiles>>> {
+  const key = useMemo(
+    () => ({
+      q: params.q ?? '',
+      extension: params.extension ?? '',
+      sort: params.sort ?? '',
+      userId: params.userId ?? '',
+    }),
+    [params.q, params.extension, params.sort, params.userId],
+  );
+  return useQuery({
+    queryKey: queryKeys.admin.files(key),
+    queryFn: () => adminStorageApi.listFiles(params),
+    staleTime: 10_000,
+    placeholderData: (previous) => previous,
+  });
+}
+
+export function useAdminDeleteFile(): UseMutationResult<void, Error, string> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => adminStorageApi.deleteFile(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'files'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.admin.stats });
+    },
+  });
+}
+
+export function useAdminTempDirs(): UseQueryResult<Awaited<ReturnType<typeof adminStorageApi.listTempDirs>>> {
+  return useQuery({
+    queryKey: queryKeys.admin.tempDirs,
+    queryFn: () => adminStorageApi.listTempDirs(),
+    refetchInterval: 15_000,
+  });
+}
+
+export function useAdminDeleteTempDir(): UseMutationResult<
+  { freedBytes: number; removed: boolean },
+  Error,
+  { userId: string; taskId: string }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ userId, taskId }) => adminStorageApi.deleteTempDir(userId, taskId),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.admin.tempDirs }),
+  });
+}
+
+export function useAdminMaintenanceCleanup(): UseMutationResult<
+  Awaited<ReturnType<typeof adminStorageApi.runMaintenanceCleanup>>,
+  Error,
+  void
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => adminStorageApi.runMaintenanceCleanup(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.admin.tempDirs });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'files'] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.admin.stats });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.files.usage });
+    },
+  });
+}
+
 /* -------------------------------------------------------------------------- */
 /* IPTV                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -270,7 +367,10 @@ export function useIptvSources(): UseQueryResult<IptvSource[]> {
   });
 }
 
-export function useIptvChannels(params: ChannelListParams): UseQueryResult<IptvChannel[]> {
+export function useIptvChannels(
+  params: ChannelListParams,
+  options: { enabled?: boolean } = {},
+): UseQueryResult<IptvChannel[]> {
   const key = useMemo(
     () => ({
       sourceId: params.sourceId ?? null,
@@ -286,11 +386,72 @@ export function useIptvChannels(params: ChannelListParams): UseQueryResult<IptvC
   return useQuery({
     queryKey: queryKeys.iptv.channels(key),
     queryFn: () => iptvApi.listChannels(params),
-    // Server-side filtering: only fetch once a source is selected (or when the
-    // admin explicitly browses everything).
-    enabled: params.sourceId !== undefined || params.q !== undefined,
+    enabled: options.enabled ?? true,
     staleTime: 20_000,
     placeholderData: (previous) => previous,
+  });
+}
+
+export function useIptvChannelGroups(
+  params: { sourceId?: string; q?: string },
+  options: { enabled?: boolean } = {},
+): UseQueryResult<{ groups: string[]; total: number }> {
+  const key = useMemo(
+    () => ({ sourceId: params.sourceId ?? null, q: params.q ?? '' }),
+    [params.sourceId, params.q],
+  );
+  return useQuery({
+    queryKey: queryKeys.iptv.channelGroups(key),
+    queryFn: () => iptvApi.listChannelGroups(params),
+    enabled: options.enabled ?? true,
+    staleTime: 20_000,
+    placeholderData: (previous) => previous,
+  });
+}
+
+/* ---- Admin IPTV source management ---------------------------------------- */
+
+export function useAdminIptvSources(): UseQueryResult<IptvSource[]> {
+  return useQuery({
+    queryKey: queryKeys.admin.iptvSources,
+    queryFn: () => iptvAdminApi.list(),
+    staleTime: 30_000,
+  });
+}
+
+function invalidateIptvAll(queryClient: ReturnType<typeof useQueryClient>): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.admin.iptvSources });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.sources });
+  void queryClient.invalidateQueries({ queryKey: ['iptv', 'channels'] });
+  void queryClient.invalidateQueries({ queryKey: ['iptv', 'groups'] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.admin.stats });
+}
+
+export function useCreateIptvSource(): UseMutationResult<IptvSource, Error, Parameters<typeof iptvAdminApi.create>[0]> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Parameters<typeof iptvAdminApi.create>[0]) => iptvAdminApi.create(body),
+    onSuccess: () => invalidateIptvAll(queryClient),
+  });
+}
+
+export function useUpdateIptvSource(): UseMutationResult<
+  IptvSource,
+  Error,
+  { id: string; body: Parameters<typeof iptvAdminApi.update>[1] }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }) => iptvAdminApi.update(id, body),
+    onSuccess: () => invalidateIptvAll(queryClient),
+  });
+}
+
+export function useDeleteIptvSource(): UseMutationResult<void, Error, string> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => iptvAdminApi.remove(id),
+    onSuccess: () => invalidateIptvAll(queryClient),
   });
 }
 
@@ -335,8 +496,8 @@ export function useRecordChannels(): UseMutationResult<TaskRecord[], Error, stri
 
 export function useFiles(params: FileListParams = {}): UseQueryResult<MediaFile[]> {
   const key = useMemo(
-    () => ({ q: params.q ?? '', extension: params.extension ?? '', sort: params.sort ?? '', order: params.order ?? '' }),
-    [params.q, params.extension, params.sort, params.order],
+    () => ({ q: params.q ?? '', extension: params.extension ?? '', sort: params.sort ?? '' }),
+    [params.q, params.extension, params.sort],
   );
 
   return useQuery({
@@ -577,6 +738,11 @@ export function useUpdateSystemSettings(): UseMutationResult<
     mutationFn: (body: UpdateSystemSettings) => adminApi.updateSettings(body),
     onSuccess: (settings) => {
       queryClient.setQueryData(queryKeys.admin.settings, settings);
+      // Toggling iptvEnabled must refresh every IPTV surface immediately.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.sources });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.access });
+      void queryClient.invalidateQueries({ queryKey: ['iptv', 'channels'] });
+      void queryClient.invalidateQueries({ queryKey: ['iptv', 'groups'] });
     },
   });
 }

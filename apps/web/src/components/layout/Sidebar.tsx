@@ -11,7 +11,8 @@
  */
 
 import { NavLink } from 'react-router-dom';
-import { HardDrive, LogOut, Settings, UserRound } from 'lucide-react';
+import { useState } from 'react';
+import { HardDrive, KeyRound, LogOut, Settings, UserRound } from 'lucide-react';
 
 import { cn, formatBytes } from '@/lib/utils';
 import { useAuthStore } from '@/stores/authStore';
@@ -23,6 +24,7 @@ import { authApi } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 
 import { navItemsFor } from './navItems';
+import { ChangePasswordDialog } from './ChangePasswordDialog';
 
 export interface SidebarProps {
   /** Opens the server drawer (desktop) / settings (web). */
@@ -76,6 +78,7 @@ export function Sidebar({ onOpenServers, onLogout }: SidebarProps): React.JSX.El
   const items = navItemsFor(isAdmin);
   const quota = useQuota();
   const connection = useWsConnection();
+  const [passwordOpen, setPasswordOpen] = useState(false);
 
   const usedBytes = quota.data?.usedBytes ?? user?.storageUsedBytes ?? 0;
   const quotaBytes = quota.data?.quotaBytes ?? user?.storageQuotaBytes ?? null;
@@ -216,6 +219,16 @@ export function Sidebar({ onOpenServers, onLogout }: SidebarProps): React.JSX.El
           <Button
             variant="ghost"
             size="sm"
+            aria-label="修改密码"
+            title="修改密码"
+            onClick={() => setPasswordOpen(true)}
+            className="!h-6 !w-6 !px-0"
+          >
+            <KeyRound size={13} />
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
             aria-label="退出登录"
             title="退出登录"
             onClick={onLogout}
@@ -225,6 +238,8 @@ export function Sidebar({ onOpenServers, onLogout }: SidebarProps): React.JSX.El
           </Button>
         </div>
       </div>
+
+      <ChangePasswordDialog open={passwordOpen} onClose={() => setPasswordOpen(false)} />
     </aside>
   );
 }
