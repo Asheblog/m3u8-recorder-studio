@@ -19,6 +19,7 @@ describe('parity fixes', () => {
   let harness: TestHarness;
   let adminToken: string;
   let userToken: string;
+  let userRefreshToken: string;
   let userId: string;
 
   beforeAll(async () => {
@@ -27,6 +28,7 @@ describe('parity fixes', () => {
     adminToken = admin.accessToken;
     const user = await createUserAndLogin(harness.app, adminToken, 'parityuser');
     userToken = user.accessToken;
+    userRefreshToken = user.refreshToken;
     userId = user.userId;
   });
 
@@ -38,22 +40,47 @@ describe('parity fixes', () => {
   /* /api/files sorting                                                 */
   /* ------------------------------------------------------------------ */
 
-  it('accepts both canonical and legacy sort dialects on GET /api/files', async () => {
-    const urls = [
-      '/api/files?sort=newest',
-      '/api/files?sort=oldest',
-      '/api/files?sort=largest',
-      '/api/files?sort=smallest',
-      '/api/files?sort=name',
-      '/api/files?sort=createdAt&order=desc',
-      '/api/files?sort=createdAt&order=asc',
-      '/api/files?sort=size&order=desc',
-      '/api/files?sort=name&order=asc',
-    ];
-    for (const url of urls) {
+  it('applies both canonical and legacy sort orders on GET /api/files', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(userToken),
+      payload: { url: 'https://example.com/sort.m3u8', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
+    const insert = harness.owned.ctx.dbh.sqlite.prepare(
+      `INSERT INTO media_files
+        (id, user_id, task_id, name, relative_path, extension, mime_type, size_bytes, is_deleted, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'mp4', 'video/mp4', ?, 0, ?, ?)`,
+    );
+    const files = [
+      ['sort-c', 20, '2026-01-01T00:00:00.000Z'],
+      ['sort-a', 30, '2026-01-02T00:00:00.000Z'],
+      ['sort-b', 10, '2026-01-03T00:00:00.000Z'],
+    ] as const;
+    for (const [id, size, date] of files) {
+      insert.run(id, userId, taskId, id + '.mp4', userId + '/' + id + '.mp4', size, date, date);
+    }
+
+    const cases = [
+      ['newest', ['sort-b', 'sort-a', 'sort-c']],
+      ['oldest', ['sort-c', 'sort-a', 'sort-b']],
+      ['largest', ['sort-a', 'sort-c', 'sort-b']],
+      ['smallest', ['sort-b', 'sort-c', 'sort-a']],
+      ['name', ['sort-a', 'sort-b', 'sort-c']],
+      ['createdAt&order=desc', ['sort-b', 'sort-a', 'sort-c']],
+      ['createdAt&order=asc', ['sort-c', 'sort-a', 'sort-b']],
+      ['size&order=desc', ['sort-a', 'sort-c', 'sort-b']],
+      ['size&order=asc', ['sort-b', 'sort-c', 'sort-a']],
+      ['name&order=asc', ['sort-a', 'sort-b', 'sort-c']],
+      ['name&order=desc', ['sort-c', 'sort-b', 'sort-a']],
+    ] as const;
+    for (const [sort, expected] of cases) {
+      const url = '/api/files?q=sort-&sort=' + sort;
       const res = await harness.app.inject({ method: 'GET', url, headers: auth(userToken) });
-      expect(res.statusCode, `${url} -> ${res.body}`).toBe(200);
-      expect(Array.isArray(res.json())).toBe(true);
+      expect(res.statusCode, url).toBe(200);
+      expect(res.json<{ id: string }[]>().map(({ id }) => id), url).toEqual(expected);
     }
   });
 
@@ -102,6 +129,32 @@ describe('parity fixes', () => {
     });
     expect(noMatch.statusCode).toBe(200);
     expect(noMatch.json<unknown[]>().length).toBe(0);
+  });
+
+  it('treats punctuation in a task search as literal text', async () => {
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(userToken),
+      payload: { url: 'https://example.com/live.m3u8', title: 'Live 100% feed', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const result = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks?q=100%25',
+      headers: auth(userToken),
+    });
+    expect(result.statusCode).toBe(200);
+    expect(result.json<{ id: string }[]>().map(({ id }) => id)).toEqual([created.json().id]);
+
+    const noLiteralMatch = await harness.app.inject({
+      method: 'GET',
+      url: '/api/tasks?q=Live_100',
+      headers: auth(userToken),
+    });
+    expect(noLiteralMatch.statusCode).toBe(200);
+    expect(noLiteralMatch.json()).toEqual([]);
   });
 
   /* ------------------------------------------------------------------ */
@@ -168,23 +221,28 @@ describe('parity fixes', () => {
   /* change password                                                    */
   /* ------------------------------------------------------------------ */
 
-  it('changes the password, rejects a wrong current password, and logs in with the new one', async () => {
+  it('rejects a wrong current password without treating the session as expired', async () => {
     const wrong = await harness.app.inject({
       method: 'POST',
       url: '/api/auth/change-password',
       headers: auth(userToken),
       payload: { currentPassword: 'definitely-not-it', newPassword: 'BrandNewPass123!' },
     });
-    expect(wrong.statusCode).toBe(401);
+    expect(wrong.statusCode).toBe(403);
+  });
 
-    const tooShort = await harness.app.inject({
+  it.each([['short', 'short'], ['long', '密'.repeat(25)]])('rejects a %s new password', async (length, newPassword) => {
+    const user = await createUserAndLogin(harness.app, adminToken, 'parity-' + length);
+    const result = await harness.app.inject({
       method: 'POST',
       url: '/api/auth/change-password',
-      headers: auth(userToken),
-      payload: { currentPassword: 'UserPassword123!', newPassword: 'short' },
+      headers: auth(user.accessToken),
+      payload: { currentPassword: 'UserPassword123!', newPassword },
     });
-    expect(tooShort.statusCode).toBe(400);
+    expect(result.statusCode).toBe(400);
+  });
 
+  it('changes the password, revokes the previous refresh token, and logs in with the new one', async () => {
     const ok = await harness.app.inject({
       method: 'POST',
       url: '/api/auth/change-password',
@@ -193,6 +251,13 @@ describe('parity fixes', () => {
     });
     expect(ok.statusCode).toBe(200);
     expect(ok.json()).toMatchObject({ ok: true });
+
+    const oldSession = await harness.app.inject({
+      method: 'POST',
+      url: '/api/auth/refresh',
+      payload: { refreshToken: userRefreshToken },
+    });
+    expect(oldSession.statusCode).toBe(401);
 
     const relogin = await harness.app.inject({
       method: 'POST',
@@ -207,6 +272,20 @@ describe('parity fixes', () => {
       payload: { username: 'parityuser', password: 'UserPassword123!' },
     });
     expect(oldPassword.statusCode).toBe(401);
+  });
+
+  it('only accepts one of two concurrent changes with the same current password', async () => {
+    const user = await createUserAndLogin(harness.app, adminToken, 'parity-race');
+    const changes = await Promise.all(['FirstNewPass123!', 'SecondNewPass123!'].map((newPassword) =>
+      harness.app.inject({
+        method: 'POST',
+        url: '/api/auth/change-password',
+        headers: auth(user.accessToken),
+        payload: { currentPassword: 'UserPassword123!', newPassword },
+      }),
+    ));
+    expect(changes.filter(({ statusCode }) => statusCode === 200)).toHaveLength(1);
+    expect(changes.filter(({ statusCode }) => statusCode === 403 || statusCode === 409)).toHaveLength(1);
   });
 
   /* ------------------------------------------------------------------ */
@@ -241,12 +320,14 @@ describe('parity fixes', () => {
   /* ------------------------------------------------------------------ */
 
   it('lists and deletes global media files as an admin', async () => {
-    // media_files.task_id is a FK to tasks; reuse a real task of this user.
-    const realTask = harness.owned.ctx.dbh.sqlite
-      .prepare('SELECT id FROM tasks WHERE user_id = ? LIMIT 1')
-      .get(userId) as { id: string } | undefined;
-    expect(realTask?.id).toBeTruthy();
-    const taskId = realTask!.id;
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/tasks',
+      headers: auth(userToken),
+      payload: { url: 'https://example.com/movie.m3u8', autoStart: false },
+    });
+    expect(created.statusCode).toBe(201);
+    const taskId = created.json<{ id: string }>().id;
     const downloadRoot = harness.owned.ctx.storage.userDownloadRoot(userId);
     fs.mkdirSync(downloadRoot, { recursive: true });
     const rel = harness.owned.ctx.storage.relativePathFor(userId, taskId, 'movie.mp4');
@@ -282,7 +363,7 @@ describe('parity fixes', () => {
     expect(fs.existsSync(absolute)).toBe(false);
   });
 
-  it('lists temp dirs and refuses to delete one owned by an active task', async () => {
+  it('lists and deletes an orphaned temp dir', async () => {
     const root = harness.owned.ctx.storage.userTaskTempDir(userId, 't-orphan');
     fs.writeFileSync(path.join(root, 'seg-1.ts'), Buffer.alloc(2048, 2));
 

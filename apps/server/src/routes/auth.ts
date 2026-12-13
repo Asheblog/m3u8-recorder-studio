@@ -1,8 +1,9 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   LoginRequestSchema,
+  PasswordSchema,
   RegisterRequestSchema,
   type AuthTokensResponse,
   type AuthUser,
@@ -96,20 +97,30 @@ const authRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       const { username, password } = parsed.data;
       const meta = requestMeta(request);
 
-      const row = ctx.dbh.db.select().from(users).where(eq(users.username, username)).get();
+      const account = ctx.dbh.db.select().from(users).where(eq(users.username, username)).get();
 
       // Always run a bcrypt comparison so timing does not disclose account existence.
       const dummyHash = '$2a$12$0000000000000000000000000000000000000000000000000000';
-      const passwordMatches = await verifyPassword(password, row?.passwordHash ?? dummyHash);
+      const passwordMatches = await verifyPassword(password, account?.passwordHash ?? dummyHash);
+      // The account may have changed while bcrypt was running. Issue a session
+      // only for the credential that was verified, using the current account state.
+      const row =
+        account && passwordMatches
+          ? ctx.dbh.db
+              .select()
+              .from(users)
+              .where(and(eq(users.id, account.id), eq(users.passwordHash, account.passwordHash)))
+              .get()
+          : undefined;
 
-      if (!row || !passwordMatches) {
+      if (!row) {
         ctx.audit.record({
-          userId: row?.id ?? null,
+          userId: account?.id ?? null,
           username,
           action: 'user.login_failed',
           targetType: 'user',
-          targetId: row?.id ?? null,
-          details: { reason: row ? 'bad_password' : 'unknown_user' },
+          targetId: account?.id ?? null,
+          details: { reason: account ? 'bad_password' : 'unknown_user' },
           ipAddress: meta.ipAddress,
           userAgent: meta.userAgent,
           success: false,
@@ -444,45 +455,69 @@ const authRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
   const ChangePasswordSchema = z
     .object({
       currentPassword: z.string().min(1).max(128),
-      newPassword: z.string().min(8).max(128),
+      newPassword: PasswordSchema.refine(
+        (password) => Buffer.byteLength(password, 'utf8') <= 72,
+        '新密码不能超过 72 个 UTF-8 字节',
+      ),
     })
     .strict();
 
-  fastify.post('/change-password', { preHandler: fastify.requireAuth }, async (request, reply) => {
-    const user = requireUser(request);
-    const parsed = ChangePasswordSchema.safeParse(request.body);
-    if (!parsed.success) {
-      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid payload');
-    }
-    const { currentPassword, newPassword } = parsed.data;
+  fastify.post(
+    '/change-password',
+    {
+      preHandler: fastify.requireAuth,
+      config: {
+        rateLimit: { max: ctx.env.isTest ? 10_000 : 10, timeWindow: '5 minutes' },
+      },
+    },
+    async (request, reply) => {
+      const user = requireUser(request);
+      const parsed = ChangePasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid payload');
+      }
+      const { currentPassword, newPassword } = parsed.data;
 
-    const row = ctx.dbh.db.select().from(users).where(eq(users.id, user.id)).get();
-    if (!row) throw new AppError('NOT_FOUND', 'Account no longer exists');
+      const row = ctx.dbh.db.select().from(users).where(eq(users.id, user.id)).get();
+      if (!row) throw new AppError('NOT_FOUND', 'Account no longer exists');
 
-    const matches = await verifyPassword(currentPassword, row.passwordHash);
-    if (!matches) {
-      throw new AppError('INVALID_CREDENTIALS', '当前密码不正确');
-    }
+      const matches = await verifyPassword(currentPassword, row.passwordHash);
+      if (!matches) {
+        throw new AppError('FORBIDDEN', '当前密码不正确');
+      }
 
-    const passwordHash = await hashPassword(newPassword);
-    ctx.dbh.db
-      .update(users)
-      .set({ passwordHash, updatedAt: nowIso() })
-      .where(eq(users.id, user.id))
-      .run();
+      const passwordHash = await hashPassword(newPassword);
+      ctx.dbh.sqlite.transaction(() => {
+        const result = ctx.dbh.db
+          .update(users)
+          .set({ passwordHash, updatedAt: nowIso() })
+          .where(and(
+            eq(users.id, user.id),
+            eq(users.passwordHash, row.passwordHash),
+            eq(users.isActive, true),
+            eq(users.status, 'approved'),
+          ))
+          .run();
+        if (result.changes === 0) {
+          throw new AppError('CONFLICT', '账户状态或密码已变化，请重新登录后再试');
+        }
+        ctx.tokens.revokeAllForUser(ctx.dbh, user.id);
+      })();
+      clearRefreshCookie(reply);
 
-    ctx.audit.record({
-      userId: user.id,
-      username: user.username,
-      action: 'user.updated',
-      targetType: 'user',
-      targetId: user.id,
-      details: { selfPasswordChange: true },
-      ...requestMeta(request),
-    });
+      ctx.audit.record({
+        userId: user.id,
+        username: user.username,
+        action: 'user.updated',
+        targetType: 'user',
+        targetId: user.id,
+        details: { selfPasswordChange: true },
+        ...requestMeta(request),
+      });
 
-    return reply.code(200).send({ ok: true as const });
-  });
+      return reply.code(200).send({ ok: true as const });
+    },
+  );
 };
 
 export default authRoutes;

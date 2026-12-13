@@ -74,9 +74,9 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (status) conditions.push(eq(tasks.status, status));
     if (groupId) conditions.push(eq(tasks.groupId, groupId));
     if (q) {
-      const needle = `%${q.toLowerCase()}%`;
+      const needle = q.toLowerCase();
       conditions.push(
-        sql`(LOWER(COALESCE(${tasks.title}, '')) LIKE ${needle} OR LOWER(${tasks.url}) LIKE ${needle})`,
+        sql`(INSTR(LOWER(${tasks.title}), ${needle}) > 0 OR INSTR(LOWER(${tasks.url}), ${needle}) > 0)`,
       );
     }
 
