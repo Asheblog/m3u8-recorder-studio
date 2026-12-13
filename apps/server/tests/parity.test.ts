@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import * as ssrf from '../src/security/ssrf.js';
 
 import { auth, createHarness, createUserAndLogin, login, type TestHarness } from './helpers/harness.js';
 
@@ -26,6 +28,10 @@ describe('parity fixes', () => {
     harness = await createHarness();
     const admin = await login(harness.app, harness.adminUsername, harness.adminPassword);
     adminToken = admin.accessToken;
+    const enabled = await harness.app.inject({
+      method: 'PATCH', url: '/api/admin/settings', headers: auth(adminToken), payload: { iptvEnabled: true },
+    });
+    expect(enabled.statusCode).toBe(200);
     const user = await createUserAndLogin(harness.app, adminToken, 'parityuser');
     userToken = user.accessToken;
     userRefreshToken = user.refreshToken;
@@ -162,14 +168,6 @@ describe('parity fixes', () => {
   /* ------------------------------------------------------------------ */
 
   it('aggregates distinct channel groups and total across all pages', async () => {
-    const enabled = await harness.app.inject({
-      method: 'PATCH',
-      url: '/api/admin/settings',
-      headers: auth(adminToken),
-      payload: { iptvEnabled: true },
-    });
-    expect(enabled.statusCode).toBe(200);
-
     const source = await harness.app.inject({
       method: 'POST',
       url: '/api/admin/iptv-sources',
@@ -207,6 +205,20 @@ describe('parity fixes', () => {
     expect(body.total).toBe(4);
     expect(body.groups).toEqual(['影视', '新闻', '体育'].sort((a, b) => a.localeCompare(b, 'zh-CN')));
 
+    const filter = await harness.app.inject({
+      method: 'GET',
+      url: '/api/iptv/channels/groups?' + new URLSearchParams({ sourceId, groupTitle: '体育' }),
+      headers: auth(adminToken),
+    });
+    expect(filter.json()).toEqual({ groups: body.groups, total: 2 });
+
+    const literal = await harness.app.inject({
+      method: 'GET',
+      url: '/api/iptv/channels/groups?' + new URLSearchParams({ sourceId, q: '%' }),
+      headers: auth(adminToken),
+    });
+    expect(literal.json()).toEqual({ groups: [], total: 0 });
+
     // `q` must match the group title, not only the channel name.
     const byGroup = await harness.app.inject({
       method: 'GET',
@@ -215,6 +227,80 @@ describe('parity fixes', () => {
     });
     expect(byGroup.statusCode).toBe(200);
     expect(byGroup.json<unknown[]>().length).toBe(2);
+  });
+
+  it('uses Xtream credentials to fetch a playlist through the guarded transport', async () => {
+    const source = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/iptv-sources',
+      headers: auth(adminToken),
+      payload: { name: 'Xtream fixture', type: 'xtream', url: 'https://example.com/panel', username: 'test+user', password: 'test&pass', customProxy: 'http://fixture:pass@example.com:8080' },
+    });
+    expect(source.statusCode).toBe(201);
+    const { id } = source.json<{ id: string }>();
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue({
+      status: 200,
+      finalUrl: 'https://example.com/panel/get.php',
+      headers: {},
+      body: Buffer.from(['#EXTM3U', '#EXTINF:-1,测试频道', 'https://example.com/live.m3u8'].join(String.fromCharCode(10))),
+      truncated: false,
+    });
+    try {
+      const refreshed = await harness.app.inject({
+        method: 'POST', url: '/api/iptv/sources/' + id + '/refresh', headers: auth(adminToken),
+      });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json()).toMatchObject({ channelCount: 1, syncStatus: 'success' });
+      const url = new URL(fetch.mock.calls[0]![0]);
+      expect(url.pathname).toBe('/panel/get.php');
+      expect(url.searchParams.get('username')).toBe('test+user');
+      expect(url.searchParams.get('password')).toBe('test&pass');
+      expect(fetch.mock.calls[0]![1]).toMatchObject({ proxyUrl: 'http://fixture:pass@example.com:8080' });
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('limits a group with all-source access to global sources and its own sources', async () => {
+    const app = harness.app;
+    const group = await app.inject({ method: 'POST', url: '/api/admin/groups', headers: auth(adminToken), payload: { name: 'IPTV audience' } });
+    expect(group.statusCode).toBe(201);
+    const groupId = group.json<{ id: string }>().id;
+    const createdUser = await app.inject({ method: 'POST', url: '/api/admin/users', headers: auth(adminToken),
+      payload: { username: 'iptv-audience', password: 'UserPassword123!', role: 'user', status: 'approved', groupId } });
+    expect(createdUser.statusCode).toBe(201);
+    const audience = await login(app, 'iptv-audience', 'UserPassword123!');
+    const grant = await app.inject({ method: 'PUT', url: '/api/admin/groups/' + groupId + '/iptv-access', headers: auth(adminToken),
+      payload: { allowAllSources: true, sourceIds: [] } });
+    expect(grant.statusCode).toBe(200);
+
+    const createSource = async (name: string) => {
+      const result = await app.inject({ method: 'POST', url: '/api/admin/iptv-sources', headers: auth(adminToken),
+        payload: { name, type: 'm3u', url: 'https://example.com/list.m3u', customProxy: 'http://fixture:pass@example.com:8080' } });
+      expect(result.statusCode).toBe(201);
+      return result.json<{ id: string }>().id;
+    };
+    const globalId = await createSource('ACL visible fixture');
+    const privateId = await createSource('ACL private fixture');
+    const sqlite = harness.owned.ctx.dbh.sqlite;
+    sqlite.prepare('UPDATE iptv_sources SET user_id = ? WHERE id = ?').run(userId, privateId);
+    const insert = sqlite.prepare(
+      'INSERT INTO iptv_channels (id, source_id, external_id, name, url, group_title, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?)'
+    );
+    const date = new Date().toISOString();
+    for (const [sourceId, groupTitle] of [[globalId, 'ACL visible'], [privateId, 'ACL private']] as const) {
+      insert.run(sourceId, sourceId, sourceId, 'ACL channel', 'https://example.com/live.m3u8', groupTitle, date, date);
+    }
+    const headers = auth(audience.accessToken);
+    const aggregate = await app.inject({ url: '/api/iptv/channels/groups?q=ACL', headers });
+    expect(aggregate.json()).toEqual({ groups: ['ACL visible'], total: 1 });
+    const denied = await app.inject({ url: '/api/iptv/channels/groups?sourceId=' + privateId, headers });
+    expect(denied.statusCode).toBe(404);
+    const sources = await app.inject({ url: '/api/iptv/sources', headers });
+    const visible = sources.json<{ id: string }[]>().find((source) => source.id === globalId);
+    expect(visible).toBeDefined();
+    expect(visible).not.toHaveProperty('customProxy');
+    expect(sources.json<{ id: string }[]>().some((source) => source.id === privateId)).toBe(false);
   });
 
   /* ------------------------------------------------------------------ */
@@ -382,7 +468,35 @@ describe('parity fixes', () => {
       headers: auth(adminToken),
     });
     expect(deleted.statusCode).toBe(200);
-    expect(deleted.json<{ removed: boolean }>().removed).toBe(true);
+    expect(deleted.json()).toEqual({ removed: true, freedBytes: 2048 });
     expect(fs.existsSync(root)).toBe(false);
+    const missing = await harness.app.inject({
+      method: 'DELETE',
+      url: '/api/admin/temp-dirs/' + userId + '/t-orphan',
+      headers: auth(adminToken),
+    });
+    expect(missing.json()).toEqual({ removed: false, freedBytes: 0 });
+  });
+
+  it('checks live task state when deleting and reports reclaimed bytes', async () => {
+    const activeDir = harness.owned.ctx.storage.userTaskTempDir(userId, 't-active');
+    const staleDir = harness.owned.ctx.storage.userTaskTempDir(userId, 't-stale');
+    fs.writeFileSync(path.join(activeDir, 'seg.ts'), Buffer.alloc(4096));
+    fs.writeFileSync(path.join(staleDir, 'seg.ts'), Buffer.alloc(2048));
+    const running = vi.spyOn(harness.owned.ctx.recorder, 'isRunning').mockImplementation((id) => id === 't-active');
+    try {
+      const headers = auth(adminToken);
+      const deletion = await harness.app.inject({
+        method: 'DELETE', url: '/api/admin/temp-dirs/' + userId + '/t-active', headers,
+      });
+      expect(deletion.statusCode).toBe(409);
+      const cleanup = await harness.app.inject({ method: 'POST', url: '/api/admin/maintenance/cleanup', headers });
+      expect(cleanup.json()).toMatchObject({ freedBytes: 2048, removedDirs: 1 });
+      expect(cleanup.json().storageReport).toContain('2');
+      expect(fs.existsSync(activeDir)).toBe(true);
+      expect(fs.existsSync(staleDir)).toBe(false);
+    } finally {
+      running.mockRestore();
+    }
   });
 });

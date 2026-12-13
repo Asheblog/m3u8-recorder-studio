@@ -65,7 +65,7 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
   const sync = (source: IptvSource): void => {
     void refreshSource
       .mutateAsync(source.id)
-      .then(() => toast.success('已触发同步', source.name))
+      .then(() => toast.success('频道同步完成', source.name))
       .catch((error: unknown) => toast.error('同步失败', error instanceof Error ? error.message : undefined));
   };
 
@@ -107,6 +107,8 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
 
       {sources.isPending ? (
         <p className="py-6 text-center text-[11px] text-[var(--text-muted)]">正在加载订阅源…</p>
+      ) : sources.isError ? (
+        <p role="alert" className="py-6 text-center text-[12px] text-[var(--status-recording)]">加载订阅源失败，请刷新重试。</p>
       ) : list.length === 0 ? (
         <Card className="items-center py-10 text-center">
           <p className="text-[12px] font-medium text-[var(--text-primary)]">还没有 IPTV 订阅源</p>
@@ -169,15 +171,17 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
                     <td className="px-2 py-2 text-right">
                       <Switch
                         checked={source.isEnabled}
+                        disabled={updateSource.isPending}
                         onChange={(checked) =>
                           void updateSource.mutateAsync({ id: source.id, body: { isEnabled: checked } })
+                            .catch((error: Error) => toast.error('更新订阅源失败', error.message))
                         }
                         aria-label={`${source.isEnabled ? '停用' : '启用'} ${source.name}`}
                       />
                     </td>
                     <td className="px-2 py-2">
                       <div className="flex items-center justify-end gap-0.5">
-                        <IconButton label="立即同步" size="sm" disabled={refreshSource.isPending} onClick={() => sync(source)}>
+                        <IconButton label="立即同步" size="sm" disabled={!iptvEnabled || !source.isEnabled || refreshSource.isPending} onClick={() => sync(source)}>
                           <RefreshCw size={12} />
                         </IconButton>
                         <IconButton label="编辑订阅源" size="sm" onClick={() => { setEditing(source); setDialogOpen(true); }}>
@@ -224,7 +228,9 @@ export function AdminIptvSourcesTab(): React.JSX.Element {
         onConfirm={() => {
           const target = deleting;
           if (target === null) return;
-          void deleteSource.mutateAsync(target.id).finally(() => setDeleting(null));
+          void deleteSource.mutateAsync(target.id)
+            .then(() => setDeleting(null))
+            .catch((error: Error) => toast.error('删除订阅源失败', error.message));
         }}
         onCancel={() => setDeleting(null)}
       />

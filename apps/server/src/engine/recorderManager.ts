@@ -1148,8 +1148,7 @@ export class RecorderManager {
       .all();
 
     // Wipe scratch trees that no live task owns.
-    const activeIds = new Set(this.activeTaskIds());
-    const cleanedTemp = await this.deps.storage.cleanTemp(activeIds);
+    const cleanedTemp = await this.deps.storage.cleanTemp((id) => this.isRunning(id));
 
     // Recompute usage for every user so the quota view is truthful after a crash.
     const userIds = this.dbh.sqlite.prepare(`SELECT id FROM users`).all() as Array<{ id: string }>;

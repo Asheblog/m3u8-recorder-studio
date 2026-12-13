@@ -2,6 +2,7 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
 import type { IncomingMessage } from 'node:http';
 
 /**
@@ -481,6 +482,8 @@ export interface FetchOptions extends SsrfOptions {
   /** Hard cap on the response body in bytes (default 2 MiB). */
   readonly maxBytes?: number;
   readonly signal?: AbortSignal;
+  /** Explicit HTTP(S) CONNECT proxy; both the proxy and target are checked. */
+  readonly proxyUrl?: string;
 }
 
 export interface FetchResponse {
@@ -495,21 +498,60 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_REDIRECTS = 3;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 
+function openProxyTunnel(
+  proxy: ResolvedTarget,
+  target: ResolvedTarget,
+  authorization: string | undefined,
+  signal: AbortSignal,
+): Promise<net.Socket> {
+  const proxyTls = proxy.url.protocol === 'https:';
+  const proxyHost = proxy.url.hostname.replace(/^\[|\]$/g, '');
+  const targetAddress = target.family === 6 ? '[' + target.address + ']' : target.address;
+  const authority = targetAddress + ':' + (target.url.port || (target.url.protocol === 'https:' ? '443' : '80'));
+
+  return new Promise((resolve, reject) => {
+    const request = (proxyTls ? https : http).request({
+      hostname: proxy.address,
+      port: proxy.url.port || (proxyTls ? 443 : 80),
+      servername: proxyTls && net.isIP(proxyHost) === 0 ? proxyHost : undefined,
+      method: 'CONNECT',
+      path: authority,
+      headers: { host: authority, ...(authorization === undefined ? {} : { 'proxy-authorization': authorization }) },
+      agent: false,
+      signal,
+    });
+    request.on('connect', (response, socket, head) => {
+      if (response.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error('Playlist proxy refused CONNECT (HTTP ' + response.statusCode + ')'));
+        return;
+      }
+      if (head.length > 0) socket.unshift(head);
+      resolve(socket);
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
 function requestOnce(
   target: ResolvedTarget,
   options: FetchOptions,
+  tunnel?: net.Socket,
 ): Promise<{ response: IncomingMessage; body: Buffer; truncated: boolean }> {
   const { url, address, family } = target;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const isHttps = url.protocol === 'https:';
   const transport = isHttps ? https : http;
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const servername = isHttps && net.isIP(hostname) === 0 ? hostname : undefined;
 
   return new Promise((resolve, reject) => {
     const request = transport.request(
       {
         protocol: url.protocol,
-        hostname: url.hostname.replace(/^\[|\]$/g, ''),
+        hostname,
         port: url.port === '' ? (isHttps ? 443 : 80) : Number(url.port),
         path: `${url.pathname}${url.search}`,
         method: options.method ?? 'GET',
@@ -538,8 +580,12 @@ function requestOnce(
           }
           cb(null, address, family);
         },
-        servername: isHttps ? url.hostname.replace(/^\[|\]$/g, '') : undefined,
+        ...(tunnel === undefined
+          ? { agent: false }
+          : { createConnection: () => isHttps ? tls.connect({ socket: tunnel, host: hostname, servername }) : tunnel }),
+        servername,
         timeout: timeoutMs,
+        signal: options.signal,
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -567,23 +613,8 @@ function requestOnce(
       },
     );
 
-    const onAbort = (): void => {
-      request.destroy(new Error('request aborted'));
-    };
-
-    if (options.signal) {
-      if (options.signal.aborted) {
-        request.destroy(new Error('request aborted'));
-      } else {
-        options.signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
-
     request.on('timeout', () => request.destroy(new Error(`request timed out after ${timeoutMs}ms`)));
-    request.on('error', (error) => {
-      options.signal?.removeEventListener('abort', onAbort);
-      reject(error);
-    });
+    request.on('error', reject);
     request.end();
   });
 }
@@ -594,12 +625,26 @@ function requestOnce(
  */
 export async function safeFetch(rawUrl: string, options: FetchOptions = {}): Promise<FetchResponse> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const deadline = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const signal = options.signal === undefined ? deadline : AbortSignal.any([deadline, options.signal]);
+  let proxy: ResolvedTarget | undefined;
+  let authorization: string | undefined;
+  if (options.proxyUrl !== undefined) {
+    const url = new URL(options.proxyUrl);
+    proxy = await assertUrlAllowed(url.origin, options);
+    if (url.username !== '' || url.password !== '') {
+      const credentials = decodeURIComponent(url.username) + ':' + decodeURIComponent(url.password);
+      authorization = 'Basic ' + Buffer.from(credentials).toString('base64');
+    }
+  }
   let currentUrl = rawUrl;
   let redirects = 0;
 
   for (;;) {
     const target = await assertUrlAllowed(currentUrl, options);
-    const { response, body, truncated } = await requestOnce(target, options);
+    signal.throwIfAborted();
+    const tunnel = proxy && await openProxyTunnel(proxy, target, authorization, signal);
+    const { response, body, truncated } = await requestOnce(target, { ...options, signal }, tunnel);
     const status = response.statusCode ?? 0;
 
     if (status >= 300 && status < 400) {

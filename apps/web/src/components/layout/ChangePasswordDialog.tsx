@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/Button';
 import { Field, Input } from '@/components/ui/Form';
 import { Modal } from '@/components/ui/Overlay';
 import { toast } from '@/stores/uiStore';
+import { useAuthStore } from '@/stores/authStore';
 
 export interface ChangePasswordDialogProps {
   open: boolean;
@@ -21,6 +22,7 @@ export interface ChangePasswordDialogProps {
 
 export function ChangePasswordDialog({ open, onClose }: ChangePasswordDialogProps): React.JSX.Element {
   const changePassword = useChangePassword();
+  const logout = useAuthStore((state) => state.logout);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -41,14 +43,22 @@ export function ChangePasswordDialog({ open, onClose }: ChangePasswordDialogProp
       setError('新密码至少 8 位');
       return;
     }
+    if (new TextEncoder().encode(next).length > 72) {
+      setError('新密码不能超过 72 个 UTF-8 字节');
+      return;
+    }
     if (next !== confirm) {
       setError('两次输入的新密码不一致');
       return;
     }
     try {
       await changePassword.mutateAsync({ currentPassword: current, newPassword: next });
-      toast.success('密码已修改', '下次登录请使用新密码');
+      setCurrent('');
+      setNext('');
+      setConfirm('');
+      toast.success('密码已修改', '请使用新密码重新登录');
       onClose();
+      await logout();
     } catch (err) {
       setError(err instanceof Error ? err.message : '修改失败');
     }
@@ -57,7 +67,7 @@ export function ChangePasswordDialog({ open, onClose }: ChangePasswordDialogProp
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!changePassword.isPending) onClose(); }}
       title="修改密码"
       description="请输入当前密码以验证身份"
       size="sm"
@@ -78,16 +88,16 @@ export function ChangePasswordDialog({ open, onClose }: ChangePasswordDialogProp
       }
     >
       <div className="flex flex-col gap-2.5">
-        <Field label="当前密码" required>
-          <Input type="password" value={current} onChange={(event) => setCurrent(event.target.value)} maxLength={128} autoFocus autoComplete="current-password" />
+        <Field label="当前密码" htmlFor="current-password" required>
+          <Input id="current-password" type="password" value={current} onChange={(event) => setCurrent(event.target.value)} maxLength={128} autoFocus autoComplete="current-password" />
         </Field>
-        <Field label="新密码" required hint="至少 8 位">
-          <Input type="password" value={next} onChange={(event) => setNext(event.target.value)} maxLength={128} autoComplete="new-password" />
+        <Field label="新密码" htmlFor="new-password" required hint="至少 8 位，最多 72 个 UTF-8 字节">
+          <Input id="new-password" type="password" value={next} onChange={(event) => setNext(event.target.value)} maxLength={72} autoComplete="new-password" />
         </Field>
-        <Field label="确认新密码" required>
-          <Input type="password" value={confirm} onChange={(event) => setConfirm(event.target.value)} maxLength={128} autoComplete="new-password" />
+        <Field label="确认新密码" htmlFor="confirm-password" required>
+          <Input id="confirm-password" type="password" value={confirm} onChange={(event) => setConfirm(event.target.value)} maxLength={72} autoComplete="new-password" />
         </Field>
-        {error !== null ? <p className="text-[11px] text-[var(--status-recording)]">{error}</p> : null}
+        {error !== null ? <p role="alert" className="text-[11px] text-[var(--status-recording)]">{error}</p> : null}
       </div>
     </Modal>
   );

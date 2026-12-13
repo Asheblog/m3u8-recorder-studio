@@ -8,7 +8,7 @@
 
 import { useEffect, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
-import type { MuxFormat, TaskPreset } from '@m3u8-studio/shared';
+import { CreateTaskPresetSchema, type MuxFormat, type TaskPreset } from '@m3u8-studio/shared';
 
 import { useCreatePreset, useDeletePreset, usePresets, useUpdatePreset } from '@/hooks/queries';
 import { Badge } from '@/components/ui/Badge';
@@ -94,22 +94,19 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
   const editing = draft.id !== null;
 
   const buildOptions = () => {
-    const options: Record<string, unknown> = { muxFormat: draft.muxFormat, autoSelect: draft.autoSelect };
-    if (draft.threadCount.trim() !== '') {
-      const v = Number.parseInt(draft.threadCount, 10);
-      if (Number.isFinite(v) && v >= 1 && v <= 32) options.threadCount = v;
-    }
-    if (draft.downloadRetryCount.trim() !== '') {
-      const v = Number.parseInt(draft.downloadRetryCount, 10);
-      if (Number.isFinite(v) && v >= 0 && v <= 20) options.downloadRetryCount = v;
-    }
-    if (draft.maxSpeed.trim() !== '') options.maxSpeed = draft.maxSpeed.trim().toUpperCase();
-    if (draft.liveRecordLimit.trim() !== '') options.liveRecordLimit = draft.liveRecordLimit.trim();
-    if (draft.adKeyword.trim() !== '') options.adKeyword = draft.adKeyword.trim();
-    if (draft.customProxy.trim() !== '') options.customProxy = draft.customProxy.trim();
-    if (draft.liveRealTimeMerge) options.liveRealTimeMerge = true;
-    if (draft.liveKeepSegments) options.liveKeepSegments = true;
-    return options;
+    return {
+      ...list.find((preset) => preset.id === draft.id)?.options,
+      muxFormat: draft.muxFormat,
+      autoSelect: draft.autoSelect,
+      liveRealTimeMerge: draft.liveRealTimeMerge,
+      liveKeepSegments: draft.liveKeepSegments,
+      threadCount: draft.threadCount === '' ? undefined : Number(draft.threadCount),
+      downloadRetryCount: draft.downloadRetryCount === '' ? undefined : Number(draft.downloadRetryCount),
+      maxSpeed: draft.maxSpeed.trim() || undefined,
+      liveRecordLimit: draft.liveRecordLimit.trim() || undefined,
+      adKeyword: draft.adKeyword.trim() || undefined,
+      customProxy: draft.customProxy.trim() || undefined,
+    };
   };
 
   const save = async (): Promise<void> => {
@@ -117,12 +114,17 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
       toast.warning('请填写预设名称');
       return;
     }
-    const body = {
+    const parsed = CreateTaskPresetSchema.safeParse({
       name: draft.name.trim(),
       description: draft.description.trim() === '' ? null : draft.description.trim(),
       nameTemplate: draft.nameTemplate.trim() === '' ? undefined : draft.nameTemplate.trim(),
       options: buildOptions(),
-    };
+    });
+    if (!parsed.success) {
+      toast.error('预设参数无效', parsed.error.issues[0]?.message);
+      return;
+    }
+    const body = parsed.data;
     try {
       if (editing && draft.id !== null) {
         await updatePreset.mutateAsync({ id: draft.id, patch: body });
@@ -252,7 +254,10 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
         onConfirm={() => {
           const t = deleting;
           if (t === null) return;
-          void deletePreset.mutateAsync(t.id).finally(() => setDeleting(null));
+          void deletePreset.mutateAsync(t.id)
+            .then(() => { if (draft.id === t.id) setDraft(EMPTY); })
+            .catch((error: unknown) => toast.error('删除失败', error instanceof Error ? error.message : undefined))
+            .finally(() => setDeleting(null));
         }}
         onCancel={() => setDeleting(null)}
       />

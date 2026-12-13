@@ -17,6 +17,18 @@ export type IptvSourceType = z.infer<typeof IptvSourceTypeSchema>;
 export const IptvSyncStatusSchema = z.enum(['idle', 'syncing', 'success', 'failed']);
 export type IptvSyncStatus = z.infer<typeof IptvSyncStatusSchema>;
 
+const IptvProxyUrlSchema = HttpUrlSchema.refine((value) => {
+  try {
+    const url = new URL(value);
+    if (url.pathname !== '/' || url.search !== '' || url.hash !== '') return false;
+    decodeURIComponent(url.username);
+    decodeURIComponent(url.password);
+    return true;
+  } catch {
+    return false;
+  }
+}, '请输入支持 CONNECT 的 HTTP(S) 代理地址').pipe(z.string().max(512));
+
 /* -------------------------------------------------------------------------- */
 /* Source                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -51,24 +63,17 @@ export const CreateIptvSourceSchema = z
     name: z.string().trim().min(1).max(64),
     description: DescriptionSchema.nullable().optional(),
     type: IptvSourceTypeSchema,
-    /** Required for `m3u` / `txt`, optional when the body is uploaded instead. */
-    url: HttpUrlSchema.optional(),
+    /** Playlist URL or Xtream server base URL. */
+    url: HttpUrlSchema,
     /** Used by the `xtream` type only. */
-    username: z.string().trim().max(128).optional(),
-    password: z.string().max(128).optional(),
-    customProxy: z.string().max(512).nullable().optional(),
+    username: z.string().trim().min(1).max(128).optional(),
+    password: z.string().min(1).max(128).optional(),
+    customProxy: IptvProxyUrlSchema.nullable().optional(),
     isEnabled: z.boolean().default(true),
     syncIntervalMinutes: z.number().int().min(0).max(1440).default(0),
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.type !== 'xtream' && value.url === undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['url'],
-        message: 'url is required for m3u/txt sources',
-      });
-    }
     if (value.type === 'xtream' && (value.username === undefined || value.password === undefined)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -84,9 +89,9 @@ export const UpdateIptvSourceSchema = z
     name: z.string().trim().min(1).max(64).optional(),
     description: DescriptionSchema.nullable().optional(),
     url: HttpUrlSchema.optional(),
-    username: z.string().trim().max(128).optional(),
-    password: z.string().max(128).optional(),
-    customProxy: z.string().max(512).nullable().optional(),
+    username: z.string().trim().min(1).max(128).optional(),
+    password: z.string().min(1).max(128).optional(),
+    customProxy: IptvProxyUrlSchema.nullable().optional(),
     isEnabled: z.boolean().optional(),
     syncIntervalMinutes: z.number().int().min(0).max(1440).optional(),
   })
@@ -128,7 +133,7 @@ export const GroupIptvAccessSchema = z
   .object({
     groupId: IdSchema,
     groupName: z.string().max(64).nullable().optional(),
-    /** `true` grants the group access to every source. */
+    /** `true` grants the group access to every global source. */
     allowAllSources: z.boolean(),
     /** Explicit allow-list of source ids (used when `allowAllSources` is false). */
     sourceIds: z.array(IdSchema).max(500),

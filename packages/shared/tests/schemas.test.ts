@@ -218,16 +218,11 @@ describe('Iptv schemas', () => {
     ).toBe(true);
   });
 
-  it('requires credentials for xtream sources', () => {
-    expect(CreateIptvSourceSchema.safeParse({ name: 'A', type: 'xtream' }).success).toBe(false);
-    expect(
-      CreateIptvSourceSchema.safeParse({
-        name: 'A',
-        type: 'xtream',
-        username: 'u',
-        password: 'p',
-      }).success,
-    ).toBe(true);
+  it('requires a base URL and nonempty credentials for xtream sources', () => {
+    const source = { name: 'A', type: 'xtream', username: 'u', password: 'p' };
+    expect(CreateIptvSourceSchema.safeParse(source).success).toBe(false);
+    expect(CreateIptvSourceSchema.safeParse({ ...source, url: 'https://e.com', password: '' }).success).toBe(false);
+    expect(CreateIptvSourceSchema.safeParse({ ...source, url: 'https://e.com' }).success).toBe(true);
   });
 
   it('rejects a non-http iptv url', () => {

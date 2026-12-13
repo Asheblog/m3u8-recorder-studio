@@ -14,6 +14,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import { ServerDrawer } from '@/components/layout/ServerDrawer';
 import { __resetDesktopBridgeForTests } from '@/lib/desktopBridge';
@@ -106,11 +107,15 @@ function installBridge(initial: DesktopSettings = SETTINGS): {
   return { updateSettings, addServer };
 }
 
+function renderDrawer(): void {
+  render(<QueryClientProvider client={new QueryClient()}><ServerDrawer /></QueryClientProvider>);
+}
+
 /** Open the drawer on the 本地增强 tab and wait for the settings form. */
 async function openLocalSettings(): Promise<void> {
   // Store writes outside an event handler must be wrapped for React 19.
   act(() => useUiStore.getState().setServerDrawerOpen(true));
-  render(<ServerDrawer />);
+  renderDrawer();
   fireEvent.click(screen.getByRole('button', { name: '本地增强' }));
   await waitFor(() => expect(screen.getByText('下载与归档')).toBeInTheDocument());
   await waitFor(() =>
@@ -213,7 +218,7 @@ describe('ServerDrawer — 本地增强', () => {
 /** Add-server form state is local, so each test starts from a fresh mount. */
 async function openServerTab(): Promise<void> {
   act(() => useUiStore.getState().setServerDrawerOpen(true));
-  render(<ServerDrawer />);
+  renderDrawer();
   await waitFor(() => expect(screen.getByText('服务器列表')).toBeInTheDocument());
   fireEvent.click(screen.getByRole('button', { name: '新增' }));
   await waitFor(() => expect(screen.getByText('添加服务器')).toBeInTheDocument());

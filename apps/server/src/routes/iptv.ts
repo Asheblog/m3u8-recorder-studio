@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { GroupIptvAccess, IptvChannel, IptvSource } from '@m3u8-studio/shared';
 
@@ -158,6 +158,7 @@ function hashString(value: string): string {
 
 const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts) => {
   const { ctx } = opts;
+  const syncingSources = new Set<string>();
 
   const requireIptvEnabled = (): void => {
     if (!ctx.settings.get().iptvEnabled) {
@@ -185,10 +186,13 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .get();
 
     if (!access) return own;
-    if (access.allowAllSources) return 'all';
-
     const granted = parseStringArray(access.sourceIdsJson);
-    return [...new Set([...own, ...granted])];
+    const globals = ctx.dbh.db
+      .select({ id: iptvSources.id })
+      .from(iptvSources)
+      .where(and(isNull(iptvSources.userId), access.allowAllSources ? undefined : inArray(iptvSources.id, granted)))
+      .all();
+    return [...own, ...globals.map((row) => row.id)];
   };
 
   const assertSourceVisible = (user: AuthenticatedUser, sourceId: string): void => {
@@ -197,6 +201,25 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!allowed.includes(sourceId)) {
       throw new AppError('NOT_FOUND', 'IPTV source not found');
     }
+  };
+
+  const channelConditions = (user: AuthenticatedUser, { sourceId, q }: z.infer<typeof ChannelsQuerySchema>) => {
+    const allowed = allowedSourceIds(user);
+    const conditions = [eq(iptvChannels.isEnabled, true), sql`EXISTS (
+      SELECT 1 FROM ${iptvSources} WHERE ${iptvSources.id} = ${iptvChannels.sourceId}
+        AND ${iptvSources.isEnabled} = 1
+    )`];
+    if (sourceId !== undefined) {
+      assertSourceVisible(user, sourceId);
+      conditions.push(eq(iptvChannels.sourceId, sourceId));
+    } else if (allowed !== 'all') {
+      conditions.push(allowed.length === 0 ? sql`FALSE` : sql`${iptvChannels.sourceId} IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`);
+    }
+    if (q) {
+      const needle = q.toLowerCase();
+      conditions.push(sql`(INSTR(LOWER(${iptvChannels.name}), ${needle}) > 0 OR INSTR(LOWER(${iptvChannels.groupTitle}), ${needle}) > 0)`);
+    }
+    return conditions;
   };
 
   /* ---------------------------------------------------------------------- */
@@ -219,7 +242,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
               .where(sql`id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`)
               .all();
 
-    return rows.map((row) => toIptvSource(row));
+    return rows.map((row) => toIptvSource(row, user.role === 'admin' || row.userId === user.id));
   });
 
   /* ---------------------------------------------------------------------- */
@@ -233,29 +256,8 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
     }
-    const { sourceId, q, groupTitle, category, limit = 200, offset = 0 } = parsed.data;
-
-    const allowed = allowedSourceIds(user);
-    if (sourceId !== undefined) {
-      assertSourceVisible(user, sourceId);
-    }
-
-    const conditions = [eq(iptvChannels.isEnabled, true)];
-    if (sourceId !== undefined) {
-      conditions.push(eq(iptvChannels.sourceId, sourceId));
-    } else if (allowed !== 'all') {
-      if (allowed.length === 0) {
-        reply.header('X-Total-Count', '0');
-        return [] satisfies IptvChannel[];
-      }
-      conditions.push(sql`source_id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`);
-    }
-    if (q) {
-      const needle = `%${q.toLowerCase()}%`;
-      conditions.push(
-        sql`(LOWER(${iptvChannels.name}) LIKE ${needle} OR LOWER(COALESCE(${iptvChannels.groupTitle}, '')) LIKE ${needle})`,
-      );
-    }
+    const { groupTitle, category, limit = 200, offset = 0 } = parsed.data;
+    const conditions = channelConditions(user, parsed.data);
     if (groupTitle) conditions.push(eq(iptvChannels.groupTitle, groupTitle));
     if (category) conditions.push(eq(iptvChannels.category, category));
 
@@ -289,23 +291,9 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid query');
     }
-    const { sourceId, q } = parsed.data;
-    const allowed = allowedSourceIds(user);
-    if (sourceId !== undefined) assertSourceVisible(user, sourceId);
-
-    const conditions = [eq(iptvChannels.isEnabled, true)];
-    if (sourceId !== undefined) {
-      conditions.push(eq(iptvChannels.sourceId, sourceId));
-    } else if (allowed !== 'all') {
-      if (allowed.length === 0) return { groups: [] as string[], total: 0 };
-      conditions.push(sql`source_id IN (${sql.join(allowed.map((id) => sql`${id}`), sql`, `)})`);
-    }
-    if (q) {
-      const needle = `%${q.toLowerCase()}%`;
-      conditions.push(
-        sql`(LOWER(${iptvChannels.name}) LIKE ${needle} OR LOWER(COALESCE(${iptvChannels.groupTitle}, '')) LIKE ${needle})`,
-      );
-    }
+    const { groupTitle, category } = parsed.data;
+    const conditions = channelConditions(user, parsed.data);
+    if (category) conditions.push(eq(iptvChannels.category, category));
 
     const groupRows = ctx.dbh.db
       .select({ groupTitle: iptvChannels.groupTitle })
@@ -323,6 +311,8 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .filter((value): value is string => value !== null && value !== '')
       .sort((a, b) => a.localeCompare(b, 'zh-CN'));
 
+    // Keep all category choices available while reporting only the selected category's count.
+    if (groupTitle) conditions.push(eq(iptvChannels.groupTitle, groupTitle));
     const totalRow = ctx.dbh.db
       .select({ count: sql<number>`COUNT(*)` })
       .from(iptvChannels)
@@ -378,9 +368,11 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     const source = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
     if (!source) throw new AppError('NOT_FOUND', 'IPTV source not found');
     // Only the owner or an admin may trigger a refresh (it performs a network call).
-    if (source.userId !== null && source.userId !== user.id && user.role !== 'admin') {
+    if (source.userId !== user.id && user.role !== 'admin') {
       throw new AppError('FORBIDDEN', 'You cannot refresh this IPTV source');
     }
+    if (!source.isEnabled) throw new AppError('CONFLICT', 'Enable this source before refreshing it');
+    if (syncingSources.has(id)) throw new AppError('CONFLICT', 'This source is already syncing');
 
     const settings = ctx.settings.get();
     const updatedAt = nowIso();
@@ -404,15 +396,29 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .where(eq(iptvSources.id, id))
       .run();
 
+    syncingSources.add(id);
     try {
-      const response = await safeFetch(source.url, {
+      let playlistUrl = source.url;
+      if (source.type === 'xtream') {
+        if (!source.username || !source.password) {
+          throw new AppError('VALIDATION_FAILED', 'This Xtream source needs a username and password');
+        }
+        const url = new URL(source.url);
+        url.pathname = url.pathname.replace(/\/$/, '') + '/get.php';
+        url.search = new URLSearchParams({
+          username: source.username,
+          password: source.password,
+          type: 'm3u_plus',
+          output: 'm3u8',
+        }).toString();
+        playlistUrl = url.href;
+      }
+      const response = await safeFetch(playlistUrl, {
         allowPrivate: settings.iptvAllowPrivateProxy,
+        ...(source.customProxy ? { proxyUrl: source.customProxy } : {}),
         maxBytes: MAX_PLAYLIST_BYTES,
         timeoutMs: 20_000,
         maxRedirects: 3,
-        headers: source.username
-          ? {}
-          : {},
       });
 
       if (response.status < 200 || response.status >= 300) {
@@ -471,14 +477,14 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
       const refreshed = ctx.dbh.db.select().from(iptvSources).where(eq(iptvSources.id, id)).get();
       if (!refreshed) throw new AppError('NOT_FOUND', 'IPTV source not found');
-      return toIptvSource(refreshed);
+      return toIptvSource(refreshed, true);
     } catch (error) {
       const message =
         error instanceof SsrfError
           ? `Blocked: ${error.reason}`
           : error instanceof AppError
             ? error.message
-            : `Refresh failed: ${(error as Error).message}`;
+            : 'Failed to fetch or import the playlist';
 
       ctx.dbh.db
         .update(iptvSources)
@@ -491,6 +497,8 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       }
       if (error instanceof AppError) throw error;
       throw new AppError('UPSTREAM_ERROR', message);
+    } finally {
+      syncingSources.delete(id);
     }
   };
 
@@ -584,20 +592,17 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
     }
 
-    const allowed = allowedSourceIds(user);
     const rows = ctx.dbh.db
       .select()
       .from(iptvChannels)
-      .where(sql`id IN (${sql.join(channelIds.map((id) => sql`${id}`), sql`, `)})`)
+      .where(and(
+        ...channelConditions(user, {}),
+        sql`${iptvChannels.id} IN (${sql.join(channelIds.map((id) => sql`${id}`), sql`, `)})`,
+      ))
       .all();
 
     if (rows.length !== channelIds.length) {
       throw new AppError('NOT_FOUND', 'One or more channels were not found');
-    }
-    for (const row of rows) {
-      if (allowed !== 'all' && !allowed.includes(row.sourceId)) {
-        throw new AppError('NOT_FOUND', 'One or more channels were not found');
-      }
     }
 
     // Channel URLs come from a playlist that was itself fetched, so a private
@@ -648,7 +653,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 /* Row mappers                                                                */
 /* -------------------------------------------------------------------------- */
 
-function toIptvSource(row: typeof iptvSources.$inferSelect): IptvSource {
+function toIptvSource(row: typeof iptvSources.$inferSelect, canManage: boolean): IptvSource {
   return {
     id: row.id,
     userId: row.userId ?? null,
@@ -656,7 +661,7 @@ function toIptvSource(row: typeof iptvSources.$inferSelect): IptvSource {
     description: row.description ?? null,
     type: row.type,
     url: row.url ?? null,
-    customProxy: row.customProxy ?? null,
+    ...(canManage ? { customProxy: row.customProxy } : {}),
     channelCount: Number(row.channelCount ?? 0),
     isEnabled: row.isEnabled === true,
     syncIntervalMinutes: Number(row.syncIntervalMinutes ?? 0),

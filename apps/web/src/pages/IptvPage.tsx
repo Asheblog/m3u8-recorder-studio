@@ -52,6 +52,7 @@ import { HlsPlayer } from '@/components/iptv/HlsPlayer';
 import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
 
 const PAGE_SIZE = 60;
+const HOVER_ACTION = 'pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 pointer-fine:focus-visible:opacity-100';
 
 /* -------------------------------------------------------------------------- */
 /* Channel logo (proxied)                                                    */
@@ -144,6 +145,7 @@ function SourceList({
   onSelect,
   onRefresh,
   refreshingId,
+  userId,
   canManage,
   onEdit,
   onDelete,
@@ -153,6 +155,7 @@ function SourceList({
   onSelect: (source: IptvSource | null) => void;
   onRefresh: (id: string) => void;
   refreshingId: string | null;
+  userId: string | undefined;
   canManage?: boolean;
   onEdit?: (source: IptvSource) => void;
   onDelete?: (source: IptvSource) => void;
@@ -214,25 +217,25 @@ function SourceList({
                 </span>
               </span>
             </button>
-            <IconButton
+            {canManage === true || source.userId === userId ? <IconButton
               label={source.syncStatus === 'syncing' ? '正在同步' : '重新同步订阅源'}
               size="sm"
-              disabled={refreshingId === source.id}
+              disabled={!source.isEnabled || refreshingId !== null}
               onClick={() => onRefresh(source.id)}
-              className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+              className={HOVER_ACTION}
             >
               <RefreshCw
                 size={11}
                 className={refreshingId === source.id ? 'animate-[sf-spin_0.8s_linear_infinite]' : undefined}
               />
-            </IconButton>
+            </IconButton> : null}
             {canManage === true ? (
               <>
                 <IconButton
                   label="编辑订阅源"
                   size="sm"
                   onClick={() => onEdit?.(source)}
-                  className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                  className={HOVER_ACTION}
                 >
                   <Pencil size={11} />
                 </IconButton>
@@ -240,7 +243,7 @@ function SourceList({
                   label="删除订阅源"
                   size="sm"
                   onClick={() => onDelete?.(source)}
-                  className="opacity-0 hover:text-[var(--status-recording)] group-hover:opacity-100 focus-visible:opacity-100"
+                  className={cn(HOVER_ACTION, 'hover:text-[var(--status-recording)]')}
                 >
                   <Trash2 size={11} />
                 </IconButton>
@@ -309,7 +312,11 @@ export function IptvPage(): React.JSX.Element {
   );
 
   const channelGroups = useIptvChannelGroups(
-    { ...(sourceId === null ? {} : { sourceId }), ...(search === '' ? {} : { q: search }) },
+    {
+      ...(sourceId === null ? {} : { sourceId }),
+      ...(search === '' ? {} : { q: search }),
+      ...(groupTitle === '' ? {} : { groupTitle }),
+    },
     { enabled: !iptvDisabled },
   );
 
@@ -346,15 +353,7 @@ export function IptvPage(): React.JSX.Element {
   };
 
   /** Access control: a non-admin only sees the sources their group may use. */
-  const visibleSources = useMemo(() => {
-    const list = sources.data ?? [];
-    if (isAdmin) return list;
-    const acl = access.data;
-    if (acl === undefined) return list;
-    if (acl.allowAllSources) return list;
-    const allowed = new Set(acl.sourceIds);
-    return list.filter((source) => allowed.has(source.id));
-  }, [sources.data, isAdmin, access.data]);
+  const visibleSources = sources.data ?? [];
 
   const aclDenied = !isAdmin && access.data !== undefined && !access.data.allowAllSources && visibleSources.length === 0;
 
@@ -458,6 +457,11 @@ export function IptvPage(): React.JSX.Element {
             </div>
           ) : null}
         </Card>
+      ) : sources.isError ? (
+        <Card className="items-center gap-2 py-8 text-center">
+          <p role="alert" className="text-[12px] text-[var(--status-recording)]">加载 IPTV 订阅源失败</p>
+          <Button size="sm" onClick={() => void sources.refetch()}>重试</Button>
+        </Card>
       ) : aclDenied ? (
         <Card className="items-center py-10 text-center">
           <Signal size={20} className="mx-auto text-[var(--text-muted)]" />
@@ -508,12 +512,13 @@ export function IptvPage(): React.JSX.Element {
                   onRefresh={(id) => {
                     void refreshSource
                       .mutateAsync(id)
-                      .then(() => toast.success('已触发同步', '频道列表将在同步完成后更新'))
+                      .then(() => toast.success('频道同步完成'))
                       .catch((error: unknown) =>
                         toast.error('同步失败', error instanceof Error ? error.message : undefined),
                       );
                   }}
                   refreshingId={refreshSource.isPending ? (refreshSource.variables ?? null) : null}
+                  userId={user?.id}
                   canManage={isAdmin}
                   onEdit={openEditSource}
                   onDelete={(source) => setDeletingSource(source)}
@@ -593,6 +598,7 @@ export function IptvPage(): React.JSX.Element {
                       <button
                         type="button"
                         onClick={() => {
+                          debouncedSetSearch.cancel();
                           setSearchInput('');
                           setSearch('');
                           setPage(0);
@@ -650,6 +656,11 @@ export function IptvPage(): React.JSX.Element {
                     />
                   ))}
                 </div>
+              ) : channels.isError || channelGroups.isError ? (
+                <div className="flex flex-col items-center gap-2 py-8">
+                  <p role="alert" className="text-[12px] text-[var(--status-recording)]">加载频道或分类失败</p>
+                  <Button size="sm" onClick={() => void Promise.all([channels.refetch(), channelGroups.refetch()])}>重试</Button>
+                </div>
               ) : channelList.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-1 py-12 text-center">
                   <Radio size={20} className="text-[var(--text-muted)]" />
@@ -688,9 +699,9 @@ export function IptvPage(): React.JSX.Element {
                           className="flex min-w-0 flex-1 items-center gap-2 text-left"
                           title={channel.name}
                         >
-                          <ChannelLogo channel={channel} size={30} />
+                          <span className="hidden shrink-0 sm:block"><ChannelLogo channel={channel} size={30} /></span>
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[12px] font-medium leading-tight text-[var(--text-primary)]">
+                            <span className="line-clamp-2 break-words text-[12px] font-medium leading-tight text-[var(--text-primary)]">
                               {channel.name}
                             </span>
                             <span className="block truncate text-[10px] leading-tight text-[var(--text-muted)]">
@@ -703,7 +714,7 @@ export function IptvPage(): React.JSX.Element {
                           size="sm"
                           disabled={recordChannels.isPending}
                           onClick={() => void recordSelected([channel.id])}
-                          className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                          className={cn(HOVER_ACTION, 'shrink-0 transition-opacity')}
                         >
                           <CirclePlay size={12} />
                         </IconButton>
@@ -788,7 +799,15 @@ export function IptvPage(): React.JSX.Element {
         onConfirm={() => {
           const target = deletingSource;
           if (target === null) return;
-          void deleteSource.mutateAsync(target.id).finally(() => setDeletingSource(null));
+          void deleteSource.mutateAsync(target.id)
+            .then(() => {
+              setDeletingSource(null);
+              if (sourceId !== target.id) return;
+              setSourceId(null);
+              setGroupTitle('');
+              setPage(0);
+            })
+            .catch((error: Error) => toast.error('删除订阅源失败', error.message));
         }}
         onCancel={() => setDeletingSource(null)}
       />

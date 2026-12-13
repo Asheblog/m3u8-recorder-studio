@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import { assertRelativePath, isWithin, resolveWithin } from '../security/paths.js';
 
@@ -24,6 +25,8 @@ export interface StorageLayout {
 }
 
 export class StorageService {
+  private readonly removingTemp = new Set<string>();
+
   constructor(readonly layout: StorageLayout) {}
 
   /** Create the base directories (idempotent). */
@@ -166,9 +169,9 @@ export class StorageService {
   /**
    * Remove orphaned temp directories (segments left behind by a crash or a task
    * cancelled mid-download). Only directories whose owning task is not active are
-   * removed — the caller passes the set of active task ids.
+   * removed — the caller supplies a live check, not a snapshot.
    */
-  async cleanTemp(activeTaskIds: ReadonlySet<string>): Promise<{ freedBytes: number; removedDirs: number }> {
+  async cleanTemp(isActive: (taskId: string) => boolean): Promise<{ freedBytes: number; removedDirs: number }> {
     let freedBytes = 0;
     let removedDirs = 0;
 
@@ -191,8 +194,7 @@ export class StorageService {
       for (const taskDir of taskDirs) {
         const taskPath = path.join(userPath, taskDir.name);
         if (taskDir.isDirectory()) {
-          if (activeTaskIds.has(taskDir.name)) continue;
-          const result = await this.removeDirectory(taskPath);
+          const result = await this.removeTempDir(userDir.name, taskDir.name, isActive);
           if (result.removed) {
             freedBytes += result.freedBytes;
             removedDirs += 1;
@@ -291,26 +293,36 @@ export class StorageService {
   async removeTempDir(
     userId: string,
     taskId: string,
-    activeTaskIds: ReadonlySet<string>,
+    isActive: (taskId: string) => boolean,
   ): Promise<{ removed: boolean; active: boolean; freedBytes: number }> {
-    if (activeTaskIds.has(taskId)) {
+    const missing = { removed: false, active: false, freedBytes: 0 };
+    if (sanitizeSegment(userId) !== userId || sanitizeSegment(taskId) !== taskId || userId.endsWith('.') || taskId.endsWith('.')) {
+      return missing;
+    }
+    if (isActive(process.platform === 'win32' ? taskId.toLowerCase() : taskId)) {
       return { removed: false, active: true, freedBytes: 0 };
     }
-    let dir: string;
+    const parent = resolveWithin(this.layout.tempDir, userId);
+    const dir = resolveWithin(parent, taskId);
+    const detached = resolveWithin(parent, 'cleanup-' + randomUUID());
+    if (this.removingTemp.has(dir)) return missing;
     try {
-      dir = resolveWithin(this.layout.tempDir, sanitizeSegment(userId), sanitizeSegment(taskId));
-    } catch {
-      return { removed: false, active: false, freedBytes: 0 };
+      if (!fs.lstatSync(parent).isDirectory() || !fs.lstatSync(dir).isDirectory()) return missing;
+      // Recorder startup cannot interleave the active check and this rename.
+      // A later start can use the original path while the old tree is deleted.
+      fs.renameSync(dir, detached);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return missing;
+      throw error;
     }
-    const result = await this.removeDirectory(dir);
+    this.removingTemp.add(detached);
     try {
-      const parent = path.join(this.layout.tempDir, sanitizeSegment(userId));
-      const remaining = await fsp.readdir(parent);
-      if (remaining.length === 0) await fsp.rmdir(parent);
-    } catch {
-      /* ignore */
+      const freedBytes = await this.directorySize(detached);
+      await fsp.rm(detached, { recursive: true });
+      return { removed: true, active: false, freedBytes };
+    } finally {
+      this.removingTemp.delete(detached);
     }
-    return { removed: result.removed, active: false, freedBytes: result.freedBytes };
   }
 }
 

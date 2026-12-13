@@ -1314,9 +1314,8 @@ function SettingsTab() {
 /* -------------------------------------------------------------------------- */
 
 export function AdminPage(): React.JSX.Element {
-  const [searchParams] = useSearchParams();
-  const initialTab = (searchParams.get('tab') ?? 'users') as AdminTabId;
-  const [tab, setTab] = useState<AdminTabId>(ALL_TABS.some((t) => t.id === initialTab) ? initialTab : 'users');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = ALL_TABS.find((item) => item.id === searchParams.get('tab'))?.id ?? 'users';
   const stats = useAdminStats();
   const pending = usePendingUsers();
 
@@ -1402,7 +1401,11 @@ export function AdminPage(): React.JSX.Element {
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => setSearchParams((current) => {
+                const next = new URLSearchParams(current);
+                next.set('tab', item.id);
+                return next;
+              })}
               aria-current={active ? 'page' : undefined}
               className={cn(
                 'relative flex shrink-0 items-center gap-1.5 px-2.5 py-2 text-[12px] transition-colors',

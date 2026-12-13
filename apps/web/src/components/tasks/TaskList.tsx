@@ -172,18 +172,26 @@ function RowActions({ model, onOpenLogs, compact = false }: RowActionsProps) {
       toast.warning('暂无可播放文件', '任务尚未产出文件');
       return;
     }
+    const preview = inline ? window.open('about:blank', '_blank') : null;
+    if (inline && preview === null) {
+      toast.warning('浏览器拦截了预览窗口', '请允许弹出窗口后重试');
+      return;
+    }
+    if (preview !== null) preview.opener = null;
     try {
       const fileList = await filesApi.list({ q: task.fileName });
       const match = fileList.find((file) => file.taskId === task.id);
       if (match === undefined) {
+        preview?.close();
         toast.warning('未找到对应文件', task.fileName);
         return;
       }
       const ticket = await filesApi.ticket(match.id);
       const url = filesApi.absoluteDownloadUrl(ticket.url, inline);
-      const opened = window.open(url, '_blank', 'noopener,noreferrer');
-      if (opened === null) toast.warning('浏览器拦截了新窗口', '请允许弹出窗口后重试');
+      if (preview !== null) preview.location.replace(url);
+      else window.location.assign(url);
     } catch (error) {
+      preview?.close();
       toast.error('获取下载凭证失败', error instanceof Error ? error.message : undefined);
     }
   };

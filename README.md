@@ -33,11 +33,13 @@ StreamForge 把「下载 m3u8 直播/点播 → 管理任务 → 在线预览 �
 | 多协议录制 | HLS / m3u8 直播与点播、自定义请求头、自定义代理、部分录制、实时合并、限速、重试 |
 | 任务调度 | 真实并发控制、磁盘配额、启动时任务对账（reconciler）、断线重连后状态自愈 |
 | 实时日志 | 每任务 1000 行环形缓冲，WebSocket 增量推送，ANSI 颜色解析，多任务分屏查看 |
-| IPTV 源 | M3U/TXT 订阅同步、频道分组、16:9 HLS.js 预览舞台、批量勾选建任务 |
+| IPTV 源 | M3U/TXT/Xtream 订阅同步、频道分组、16:9 HLS.js 预览舞台、批量勾选建任务 |
 | 文件库 | 两段式配额条、单次性签名下载票据（URL 里绝不放 JWT）、删除与审计 |
 | 权限 | JWT + 数据库侧 refresh token 轮换，用户组 / 角色 / 审批 / 存储配额 |
 | 安全 | DNS 解析后校验的 SSRF 防护、`path.sep` 沙箱路径校验、CLI 参数白名单、日志脱敏 |
 | 桌面端 | 多服务器直连、延迟探测、系统托盘、下载进度、本地播放器唤起（无 shell 拼接） |
+
+IPTV 同步支持可选的 HTTP(S) CONNECT 代理。留空则由服务器直接拉取播放列表；此设置不改变频道预览或录制的网络路径。用户组的「全部订阅源」指管理员管理的全局源，不包含他人的私有源。
 
 ### Figma 设计对齐亮点
 
@@ -245,11 +247,13 @@ StreamForge turns "download an m3u8 live stream → manage tasks → preview →
 | Recording | HLS / m3u8 live and VOD, custom headers, custom proxy, partial recording, real-time merge, speed cap, retries |
 | Scheduling | Real concurrency limits, disk quotas, boot-time task reconciler, state self-healing after reconnects |
 | Live logs | 1000-line ring buffer per task, incremental WebSocket push, ANSI colour parsing, split-screen multi-task view |
-| IPTV | M3U/TXT source sync, channel groups, 16:9 HLS.js preview stage, batch task creation |
+| IPTV | M3U/TXT/Xtream source sync, channel groups, 16:9 HLS.js preview stage, batch task creation |
 | Files | Two-segment quota bar, single-use signed download tickets (never a JWT in a URL), deletion, audit trail |
 | Auth | JWT + DB-backed refresh-token rotation, user groups / roles / approval / storage quotas |
 | Security | DNS-resolved SSRF protection, `path.sep` sandbox checks, CLI argument allow-listing, log masking |
 | Desktop | Direct connect to multiple servers, latency probing, system tray, download progress, local-player launch with zero shell interpolation |
+
+IPTV sync accepts an optional HTTP(S) CONNECT proxy. Leave it blank for direct playlist fetching. This setting does not affect channel preview or recording. All-source group access covers admin-managed global sources, not other users' private sources.
 
 ### Figma-aligned design highlights
 

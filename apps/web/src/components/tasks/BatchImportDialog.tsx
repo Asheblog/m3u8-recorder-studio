@@ -63,6 +63,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
   const [presetId, setPresetId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [autoStart, setAutoStart] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
 
   const presets = usePresets();
   const groups = useTaskGroups();
@@ -104,6 +105,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
       return;
     }
 
+    setSubmitting(true);
     try {
       // Resolve per-line `| 分组名` into real task-group ids (create missing ones).
       const existingByName = new Map((groups.data ?? []).map((g) => [g.name.trim(), g.id]));
@@ -119,7 +121,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
           const createdGroup = await createGroup.mutateAsync({ name });
           existingByName.set(name, createdGroup.id);
         } catch {
-          /* fall back to the shared groupId selector for this name */
+          throw new Error('无法创建任务组「' + name + '」，未导入任何任务');
         }
       }
 
@@ -143,13 +145,15 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
       onClose();
     } catch (error) {
       toast.error('批量导入失败', error instanceof Error ? error.message : undefined);
+    } finally {
+      setSubmitting(false);
     }
   };
 
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!submitting) onClose(); }}
       size="lg"
       title="批量导入录制任务"
       description="每行一个地址，可用 | 分隔标题与分组：地址 | 标题 | 分组"
@@ -171,14 +175,14 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
               </>
             )}
           </span>
-          <Button variant="ghost" onClick={onClose} disabled={createBatch.isPending}>
+          <Button variant="ghost" onClick={onClose} disabled={submitting}>
             取消
           </Button>
           <Button
             variant="primary"
             icon={<Upload size={14} />}
-            loading={createBatch.isPending}
-            disabled={valid.length === 0 || invalid.length > 0}
+            loading={submitting}
+            disabled={valid.length === 0 || invalid.length > 0 || groups.isPending}
             onClick={() => void submit()}
           >
             {valid.length > 0 ? `导入 ${valid.length} 个任务` : '导入任务'}

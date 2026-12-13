@@ -383,6 +383,37 @@ describe('safeFetch', () => {
   it('refuses an internal hostname before resolving', async () => {
     await expect(safeFetch('http://metadata.google.internal/')).rejects.toBeInstanceOf(SsrfError);
   });
+
+  it('uses the configured proxy with a pinned CONNECT authority and preserves the upstream Host', async () => {
+    const connections: Array<{ authority: string | undefined; authorization: string | undefined }> = [];
+    const requests: string[] = [];
+    const proxy = http.createServer();
+    proxy.on('connect', (request, socket) => {
+      connections.push({ authority: request.url, authorization: request.headers['proxy-authorization'] });
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', (data: Buffer) => {
+        requests.push(data.toString('utf8'));
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxy-ok');
+      });
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (proxy.address() as AddressInfo).port;
+      const result = await safeFetch('http://localhost:9374/fixture', {
+        allowPrivate: true,
+        proxyUrl: 'http://fixture:p%40ss@127.0.0.1:' + port,
+      });
+      expect(result.body.toString()).toBe('proxy-ok');
+      expect(connections).toEqual([{
+        authority: expect.stringMatching(/^(127\.0\.0\.1|\[::1\]):9374$/),
+        authorization: 'Basic ' + Buffer.from('fixture:p@ss').toString('base64'),
+      }]);
+      expect(requests[0]).toMatch(/host: localhost:9374/i);
+      expect(requests[0]).not.toMatch(/proxy-authorization/i);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  });
 });
 
 /**

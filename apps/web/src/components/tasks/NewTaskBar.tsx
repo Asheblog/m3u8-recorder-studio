@@ -129,8 +129,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
       if (Number.isFinite(value) && value >= 1 && value <= 32) merged.threadCount = value;
     }
     if (downloadRetryCount.trim() !== '') {
-      const value = Number.parseInt(downloadRetryCount.trim(), 10);
-      if (Number.isFinite(value) && value >= 0 && value <= 20) merged.downloadRetryCount = value;
+      merged.downloadRetryCount = Number(downloadRetryCount);
     }
     if (maxSpeed.trim() !== '') {
       if (MaxSpeedSchema.safeParse(maxSpeed.trim()).success) merged.maxSpeed = maxSpeed.trim();
@@ -141,7 +140,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
       }
     }
     if (customProxy.trim() !== '') {
-      if (CustomProxySchema.safeParse(customProxy.trim()).success) merged.customProxy = customProxy.trim();
+      merged.customProxy = customProxy.trim();
     }
     if (liveRealTimeMerge) merged.liveRealTimeMerge = true;
     if (liveKeepSegments) merged.liveKeepSegments = true;
@@ -173,6 +172,16 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
       return;
     }
     setUrlError(null);
+    if (downloadRetryCount !== '' && Number(downloadRetryCount) > 20) {
+      setAdvancedOpen(true);
+      toast.error('分片重试次数须为 0–20 的整数');
+      return;
+    }
+    if (customProxy.trim() !== '' && !CustomProxySchema.safeParse(customProxy.trim()).success) {
+      setAdvancedOpen(true);
+      toast.error('请输入有效的录制代理地址');
+      return;
+    }
 
     const payload: CreateTask = {
       url: parsedUrl.data,
@@ -319,7 +328,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
               <Input value={adKeyword} onChange={(event) => setAdKeyword(event.target.value)} placeholder="可选" maxLength={200} />
             </Field>
 
-            <Field label="自定义代理" hint="http(s):// 或 socks5://，留空为直连">
+            <Field label="自定义代理" hint="http(s):// 或 socks5://；录制时以服务器出站规则为准">
               <Input value={customProxy} onChange={(event) => setCustomProxy(event.target.value)} placeholder="socks5://127.0.0.1:7890" mono spellCheck={false} />
             </Field>
           </div>

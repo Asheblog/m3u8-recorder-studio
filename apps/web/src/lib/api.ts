@@ -165,8 +165,8 @@ export interface FileListParams {
 /**
  * Drop empty filters so the server never receives `?status=` or `?q=`.
  *
- * `all` is the UI's "no filter" sentinel and is stripped here, which is why no
- * page has to translate it before calling the API.
+ * Only the task status filter uses `all` as a sentinel. Searches and IPTV
+ * categories can legitimately be named "all".
  */
 function cleanParams(params: Record<string, string | number | undefined>): Record<
   string,
@@ -174,7 +174,7 @@ function cleanParams(params: Record<string, string | number | undefined>): Recor
 > {
   const out: Record<string, string | number | undefined> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (value === undefined || value === 'all' || value === '') continue;
+    if (value === undefined || (key === 'status' && value === 'all') || value === '') continue;
     out[key] = value;
   }
   return out;
@@ -385,12 +385,12 @@ export const iptvApi = {
   },
 
   /** Distinct group titles + total channel count, across every page. */
-  listChannelGroups(params: { sourceId?: string; q?: string } = {}): Promise<{
+  listChannelGroups(params: Pick<ChannelListParams, 'sourceId' | 'q' | 'groupTitle'> = {}): Promise<{
     groups: string[];
     total: number;
   }> {
     return apiClient.get<{ groups: string[]; total: number }>(endpoints.iptv.channelGroups, {
-      query: cleanParams({ sourceId: params.sourceId, q: params.q }),
+      query: cleanParams(params),
     });
   },
 
@@ -589,8 +589,8 @@ export const iptvAdminApi = {
   create(body: CreateIptvSource): Promise<IptvSource> {
     return apiClient.post<IptvSource>(endpoints.admin.iptvSources, body);
   },
-  update(id: string, body: Partial<CreateIptvSource>): Promise<IptvSource> {
-    return apiClient.put<IptvSource>(endpoints.admin.iptvSource(id), body);
+  update(id: string, body: Omit<Partial<CreateIptvSource>, 'type'>): Promise<IptvSource> {
+    return apiClient.patch<IptvSource>(endpoints.admin.iptvSource(id), body);
   },
   remove(id: string): Promise<void> {
     return apiClient.delete<void>(endpoints.admin.iptvSource(id));

@@ -38,6 +38,7 @@ const SORT_OPTIONS = [
   { value: 'largest', label: '体积最大' },
   { value: 'name', label: '名称 A→Z' },
 ];
+const PAGE_SIZE = 50;
 
 export function AdminStorageTab(): React.JSX.Element {
   const [sub, setSub] = useState<SubTab>('files');
@@ -115,11 +116,16 @@ function AdminFilesView(): React.JSX.Element {
   const [q, setQ] = useState('');
   const [extension, setExtension] = useState('');
   const [sort, setSort] = useState<'newest' | 'largest' | 'name'>('newest');
+  const [page, setPage] = useState(0);
   const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
 
-  const files = useAdminFiles({ ...(q === '' ? {} : { q }), ...(extension === '' ? {} : { extension }), sort });
+  const files = useAdminFiles({ q, extension, sort, offset: page * PAGE_SIZE, limit: PAGE_SIZE + 1 });
   const deleteFile = useAdminDeleteFile();
-  const list = files.data ?? [];
+  const list = files.data?.slice(0, PAGE_SIZE) ?? [];
+  const search = (): void => {
+    setQ(searchInput.trim());
+    setPage(0);
+  };
 
   return (
     <div className="flex flex-col gap-2">
@@ -128,19 +134,19 @@ function AdminFilesView(): React.JSX.Element {
           value={searchInput}
           onChange={(event) => setSearchInput(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') setQ(searchInput.trim());
+            if (event.key === 'Enter') search();
           }}
-          onBlur={() => setQ(searchInput.trim())}
+          onBlur={() => { if (q !== searchInput.trim()) search(); }}
           placeholder="搜索文件名…（回车确认）"
           leading={<Search size={13} />}
           className="!h-8 !w-full !text-[12px] sm:!w-[220px]"
         />
-        <Select value={extension} onChange={(event) => setExtension(event.target.value)} options={EXTENSION_OPTIONS} className="!h-8 !w-[112px] !text-[12px]" />
-        <Select value={sort} onChange={(event) => setSort(event.target.value as 'newest' | 'largest' | 'name')} options={SORT_OPTIONS} className="!h-8 !w-[126px] !text-[12px]" />
+        <Select value={extension} onChange={(event) => { setExtension(event.target.value); setPage(0); }} options={EXTENSION_OPTIONS} aria-label="文件格式" className="!h-8 !w-[112px] !text-[12px]" />
+        <Select value={sort} onChange={(event) => { setSort(event.target.value as typeof sort); setPage(0); }} options={SORT_OPTIONS} aria-label="文件排序" className="!h-8 !w-[126px] !text-[12px]" />
         <Button size="sm" variant="ghost" icon={<RefreshCw size={12} />} className="ml-auto" loading={files.isFetching} onClick={() => void files.refetch()}>
           刷新
         </Button>
-        <span className="text-[10px] tabular-nums text-[var(--text-muted)]">{list.length} 个文件</span>
+        <span className="text-[10px] tabular-nums text-[var(--text-muted)]">本页 {list.length} 个文件</span>
       </div>
 
       <div className="overflow-x-auto rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -174,11 +180,18 @@ function AdminFilesView(): React.JSX.Element {
             ))}
           </tbody>
         </table>
-        {files.isPending ? (
+        {files.isError ? (
+          <p role="alert" className="px-3 py-6 text-center text-[11px] text-[var(--status-recording)]">加载失败：{files.error.message}</p>
+        ) : files.isPending ? (
           <p className="px-3 py-6 text-center text-[11px] text-[var(--text-muted)]">正在加载文件…</p>
         ) : list.length === 0 ? (
           <p className="px-3 py-6 text-center text-[11px] text-[var(--text-muted)]">没有文件</p>
         ) : null}
+      </div>
+      <div className="flex items-center justify-end gap-2">
+        <Button size="sm" variant="ghost" disabled={page === 0 || files.isPlaceholderData} onClick={() => setPage(page - 1)}>上一页</Button>
+        <span className="text-[11px] text-[var(--text-muted)]">第 {page + 1} 页</span>
+        <Button size="sm" variant="ghost" disabled={(files.data?.length ?? 0) <= PAGE_SIZE || files.isPlaceholderData} onClick={() => setPage(page + 1)}>下一页</Button>
       </div>
 
       <ConfirmDialog
@@ -191,7 +204,10 @@ function AdminFilesView(): React.JSX.Element {
         onConfirm={() => {
           const t = target;
           if (t === null) return;
-          void deleteFile.mutateAsync(t.id).finally(() => setTarget(null));
+          void deleteFile.mutateAsync(t.id)
+            .then(() => { if (page > 0 && list.length === 1) setPage(page - 1); })
+            .catch((error: unknown) => toast.error('删除失败', error instanceof Error ? error.message : undefined))
+            .finally(() => setTarget(null));
         }}
         onCancel={() => setTarget(null)}
       />
@@ -253,7 +269,9 @@ function AdminTempDirsView(): React.JSX.Element {
             ))}
           </tbody>
         </table>
-        {dirs.isPending ? (
+        {dirs.isError ? (
+          <p role="alert" className="px-3 py-6 text-center text-[11px] text-[var(--status-recording)]">加载失败：{dirs.error.message}</p>
+        ) : dirs.isPending ? (
           <p className="px-3 py-6 text-center text-[11px] text-[var(--text-muted)]">正在加载…</p>
         ) : list.length === 0 ? (
           <p className="px-3 py-6 text-center text-[11px] text-[var(--text-muted)]">没有临时分片目录</p>
@@ -272,7 +290,10 @@ function AdminTempDirsView(): React.JSX.Element {
           if (t === null) return;
           void del
             .mutateAsync({ userId: t.userId, taskId: t.taskId })
-            .then((r) => toast.success('已删除', `释放 ${formatBytes(r.freedBytes)}`))
+            .then((r) => {
+              if (r.removed) toast.success('已删除', `释放 ${formatBytes(r.freedBytes)}`);
+              else toast.info('该目录已不存在');
+            })
             .catch((error: unknown) => toast.error('删除失败', error instanceof Error ? error.message : undefined))
             .finally(() => setTarget(null));
         }}

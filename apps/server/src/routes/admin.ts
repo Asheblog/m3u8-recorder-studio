@@ -1012,7 +1012,7 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
       .select()
       .from(mediaFiles)
       .where(and(...conditions))
-      .orderBy(orderBy)
+      .orderBy(orderBy, mediaFiles.id)
       .limit(limit)
       .offset(offset)
       .all();
@@ -1047,15 +1047,10 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
       .get();
     if (!file) throw new AppError('NOT_FOUND', 'File not found');
 
+    const absolutePath = ctx.storage.resolveStoredFile(file.relativePath);
+    await fsp.rm(absolutePath, { force: true });
     ctx.tickets.revokeForFile(file.id);
-    try {
-      const absolutePath = ctx.storage.resolveStoredFile(file.relativePath);
-      await fsp.rm(absolutePath, { force: true });
-      const dir = path.dirname(absolutePath);
-      if (dir.length > 0) await fsp.rmdir(dir).catch(() => undefined);
-    } catch {
-      /* the DB row still gets soft-deleted */
-    }
+    await fsp.rmdir(path.dirname(absolutePath)).catch(() => undefined);
 
     ctx.dbh.db
       .update(mediaFiles)
@@ -1103,12 +1098,12 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
     const result = await ctx.storage.removeTempDir(
       userId,
       taskId,
-      new Set(ctx.recorder.activeTaskIds()),
+      (id) => ctx.recorder.isRunning(id),
     );
     if (result.active) {
       throw new AppError('CONFLICT', 'This temp directory belongs to an active task');
     }
-    ctx.audit.record({
+    if (result.removed) ctx.audit.record({
       userId: admin.id,
       username: admin.username,
       action: 'file.deleted',
@@ -1125,7 +1120,7 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
   /* ---------------------------------------------------------------------- */
 
   fastify.post('/maintenance/cleanup', async () => {
-    const removed = await ctx.storage.cleanTemp(new Set(ctx.recorder.activeTaskIds()));
+    const removed = await ctx.storage.cleanTemp((id) => ctx.recorder.isRunning(id));
     const prunedAudit = ctx.audit.prune();
     const prunedTickets = ctx.tickets.prune();
     return {

@@ -296,8 +296,10 @@ export function useAdminFiles(
       extension: params.extension ?? '',
       sort: params.sort ?? '',
       userId: params.userId ?? '',
+      limit: params.limit ?? null,
+      offset: params.offset ?? null,
     }),
-    [params.q, params.extension, params.sort, params.userId],
+    [params.q, params.extension, params.sort, params.userId, params.limit, params.offset],
   );
   return useQuery({
     queryKey: queryKeys.admin.files(key),
@@ -393,12 +395,12 @@ export function useIptvChannels(
 }
 
 export function useIptvChannelGroups(
-  params: { sourceId?: string; q?: string },
+  params: NonNullable<Parameters<typeof iptvApi.listChannelGroups>[0]>,
   options: { enabled?: boolean } = {},
 ): UseQueryResult<{ groups: string[]; total: number }> {
   const key = useMemo(
-    () => ({ sourceId: params.sourceId ?? null, q: params.q ?? '' }),
-    [params.sourceId, params.q],
+    () => ({ sourceId: params.sourceId ?? null, q: params.q ?? '', groupTitle: params.groupTitle ?? '' }),
+    [params.sourceId, params.q, params.groupTitle],
   );
   return useQuery({
     queryKey: queryKeys.iptv.channelGroups(key),
@@ -468,12 +470,7 @@ export function useRefreshIptvSource(): UseMutationResult<IptvSource, Error, str
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => iptvApi.refreshSource(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.sources });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.iptv.channels({}) });
-      // Channel counts changed; the channel list keys embed params, so be blunt.
-      void queryClient.invalidateQueries({ queryKey: ['iptv', 'channels'] });
-    },
+    onSettled: () => invalidateIptvAll(queryClient),
   });
 }
 

@@ -91,15 +91,20 @@ export function FilesPage(): React.JSX.Element {
 
   /** Ticket + open. Both preview and download share this path. */
   const openFile = async (file: MediaFile, inline: boolean): Promise<void> => {
+    const preview = inline ? window.open('about:blank', '_blank') : null;
+    if (inline && preview === null) {
+      toast.warning('浏览器拦截了预览窗口', '请允许弹出窗口后重试');
+      return;
+    }
+    if (preview !== null) preview.opener = null;
     setBusyFileId(file.id);
     try {
       const ticket = await filesApi.ticket(file.id);
       const url = filesApi.absoluteDownloadUrl(ticket.url, inline);
-      // `noopener` matters: the response is a binary stream from an origin we do
-      // not control the contents of.
-      const opened = window.open(url, '_blank', 'noopener,noreferrer');
-      if (opened === null) toast.warning('浏览器拦截了新窗口', '请允许弹出窗口后重试');
+      if (preview !== null) preview.location.replace(url);
+      else window.location.assign(url);
     } catch (error) {
+      preview?.close();
       toast.error('获取下载凭证失败', error instanceof Error ? error.message : undefined);
     } finally {
       setBusyFileId(null);
