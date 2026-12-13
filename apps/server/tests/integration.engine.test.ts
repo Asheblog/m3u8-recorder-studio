@@ -28,6 +28,7 @@ describe('recording progress', () => {
     { stream: 'live-stream', options: {}, live: true, limited: false },
     { stream: 'live-stream', options: { liveRecordLimit: '00:01:00', liveRealTimeMerge: false }, live: true, limited: true },
     { stream: 'vod', options: { liveRealTimeMerge: true }, live: false, limited: false },
+    { stream: 'vod-with-warning-text', options: {}, live: false, limited: false },
   ])('uses engine detection and disk size only for live sources ($stream, limited=$limited)', async ({ stream, options, live, limited }) => {
     const running = await createHarness({ hangingRecorder: true });
     try {
@@ -92,22 +93,19 @@ describe('recording progress', () => {
       // Segments land in the temp tree while the engine merges in real time.
       const tempDir = storage.userTaskTempDir(session.userId, task.id);
       fs.writeFileSync(tempDir + '/segment.ts', Buffer.alloc(8192));
-      await waitFor(async () => (await getTask()).downloadedBytes >= 4096, 10_000);
+      await waitFor(async () => (await getTask()).downloadedBytes > 0, 5_000);
+      expect((await getTask()).downloadedBytes).toBe(8192);
 
       // A manual stop of a real-time-merged capture must keep the file.
+      const saveDir = storage.userTaskDownloadDir(session.userId, task.id);
+      fs.writeFileSync(saveDir + '/recording.mp4', Buffer.alloc(4096));
       const stopped = await running.app.inject({
         method: 'POST',
         url: `/api/tasks/${task.id}/stop`,
         headers: auth(session.accessToken),
       });
       expect(stopped.statusCode).toBe(200);
-      await waitFor(async () => {
-        const state = (await getTask()).status;
-        return state === 'completed' || state === 'cancelled' || state === 'failed';
-      }, 15_000);
-
-      const final = await getTask();
-      expect(final.status).toBe('completed');
+      expect(stopped.json()).toMatchObject({ status: 'completed', progress: 100, downloadedBytes: 4096 });
 
       const files = await running.app.inject({
         method: 'GET',
@@ -115,11 +113,36 @@ describe('recording progress', () => {
         headers: auth(session.accessToken),
       });
       const produced = files.json<Array<{ taskId: string | null }>>().find((f) => f.taskId === task.id);
-      expect(produced).toBeDefined();
+      expect(produced).toMatchObject({ name: 'recording.mp4', sizeBytes: 4096 });
     } finally {
       await running.close();
     }
   }, 40_000);
+
+  it('preserves a real-time merge output on manual stop without a live warning', async () => {
+    const running = await createHarness({ hangingRecorder: true });
+    try {
+      const session = await login(running.app, 'admin', running.adminPassword);
+      const { recorder, storage } = running.owned.ctx;
+      const { task } = recorder.enqueue({
+        userId: session.userId,
+        url: 'https://93.184.215.14/live-without-warning.m3u8',
+        options: { liveRealTimeMerge: true },
+      });
+      await waitFor(() => recorder.getLogLines(task.id).some((line) => line.includes('Recording 6%')));
+      const saveDir = storage.userTaskDownloadDir(session.userId, task.id);
+      fs.writeFileSync(saveDir + '/recording.mp4', Buffer.alloc(4096));
+      const stopped = await running.app.inject({
+        method: 'POST',
+        url: '/api/tasks/' + task.id + '/stop',
+        headers: auth(session.accessToken),
+      });
+      expect(stopped.statusCode).toBe(200);
+      expect(stopped.json()).toMatchObject({ isLive: false, status: 'completed', downloadedBytes: 4096 });
+    } finally {
+      await running.close();
+    }
+  }, 15_000);
 
   it('does not overwrite the final byte count when an in-flight live size scan finishes after stop', async () => {
     const running = await createHarness({ hangingRecorder: true });

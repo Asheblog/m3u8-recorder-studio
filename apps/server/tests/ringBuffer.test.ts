@@ -251,6 +251,20 @@ describe('LogRingBuffer', () => {
     expect(lines[1]).toBe('Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps');
   });
 
+  it('splits a padded live frame with a multi-field description and hour counter', () => {
+    const logs = new LogRingBuffer();
+    const frame = 'Vid 1280x720 | 175 Kbps | 30 01h00m01s/01h00m20s 2/15 Recording 13% -';
+    expect(logs.appendChunk('13:01:36.154 WARN : set refresh interval to 28 seconds   ' + frame + '\n'))
+      .toEqual(['13:01:36.154 WARN : set refresh interval to 28 seconds', frame]);
+  });
+
+  it('splits DEBUG and ERROR prefixes off engine progress and log output', () => {
+    const logs = new LogRingBuffer();
+    const frame = 'Vid Kbps 00m00s/01m00s 1/15 Recording 6% 175.37KBps';
+    expect(logs.appendChunk(frame + '   13:01:37.572 DEBUG: Reading data13:01:37.573 ERROR: Retrying\n'))
+      .toEqual([frame, '13:01:37.572 DEBUG: Reading data', '13:01:37.573 ERROR: Retrying']);
+  });
+
   it('never splits a VOD frame that merely contains a title', () => {
     const logs = new LogRingBuffer({ capacity: 40 });
     // `Vid Kbps | 20 Segments` has no `NNmNNs/` counter, so it must stay intact.

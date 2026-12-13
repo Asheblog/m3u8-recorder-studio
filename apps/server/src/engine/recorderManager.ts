@@ -120,7 +120,7 @@ const TRANSFER_RE = /(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([K
  * command echo) and marked every task as muxing immediately.
  */
 const MERGE_START_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+Muxing to\s/;
-const LIVE_START_RE = /\bWARN\s*:\s+(?:Live stream found|set refresh interval to \d+ seconds)\b/;
+const LIVE_START_RE = /^\s*\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+(?:Live stream found|set refresh interval to \d+ seconds)$/;
 /** Minimum speed delta worth a websocket frame (~256 KiB/s). */
 const SPEED_EMIT_STEP_BYTES = 256 * 1024;
 

@@ -192,19 +192,11 @@ function rawRequest(proxy, requestText) {
  * real container recording an IPTV channel.
  */
 const GLUED_LIVE_RECORDER_SCRIPT = `#!/usr/bin/env node
-const fs = require('node:fs');
-const path = require('node:path');
 const args = process.argv.slice(2);
 if (args.includes('--version')) {
   console.log('N_m3u8DL-RE v0.6.0-beta (glued fake)');
   process.exit(0);
 }
-const valueOf = (flag) => {
-  const index = args.indexOf(flag);
-  return index === -1 ? undefined : args[index + 1];
-};
-const saveDir = valueOf('--save-dir');
-const saveName = valueOf('--save-name') || 'out';
 console.log(
   '13:01:36.153 INFO : Vid Kbps | 20 Segments | ~01m20s' +
   '13:01:36.153 WARN : Live stream found' +
@@ -214,15 +206,7 @@ console.log(
   '13:01:36.154 WARN : set refresh interval to 28 seconds' +
   'Vid Kbps 00m00s/01m00s 0/15 Recording   0% -',
 );
-setInterval(() => {
-  try {
-    fs.mkdirSync(saveDir, { recursive: true });
-    fs.writeFileSync(path.join(saveDir, saveName + '.mp4'), Buffer.alloc(4096, 3));
-    console.log('Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps');
-  } catch (error) {
-    console.error('ERROR: glued fake recorder failed: ' + error.message);
-  }
-}, 200);
+setInterval(() => console.log('Vid Kbps 00m00s/01m00s 1/15 Recording   6% 175.37KBps'), 200);
 `;
 
 /** A recorder stand-in that hangs, so the stop path can be exercised. */
@@ -235,7 +219,12 @@ if (args.includes('--version')) {
 console.log('INFO: downloading forever');
 const live = args[0].endsWith('/live-stream.m3u8');
 if (live) console.log('12:34:56.789 WARN : Live stream found');
-const frame = live ? 'Vid 1280x720 | 1.0MB / 1.0MB (100.0%) 0.5MB/s'
+if (args[0].endsWith('/vod-with-warning-text.m3u8')) {
+  console.log('12:34:56.789 INFO : Aud en | Name: WARN : Live stream found | 20 Segments');
+}
+const frame = args[0].endsWith('/live-without-warning.m3u8')
+  ? 'Vid Kbps 00m00s/01m00s 1/15 Recording 6% 175.37KBps'
+  : live ? 'Vid 1280x720 | 1.0MB / 1.0MB (100.0%) 0.5MB/s'
   : 'Vid 1280x720 | 1.0MB / 9.9MB (10.0%) 0.5MB/s';
 setInterval(() => console.log(frame),
   200);
@@ -254,9 +243,7 @@ export interface HarnessOptions {
   /** Use the hanging recorder to test cancellation. */
   readonly hangingRecorder?: boolean;
   /**
-   * Use a recorder that emits the production glued log format and keeps writing a
-   * playable file, so live detection plus "manual stop keeps the recording" can be
-   * asserted end to end.
+   * Use a hanging recorder that emits the production glued log format.
    */
   readonly gluedLiveRecorder?: boolean;
   /**
