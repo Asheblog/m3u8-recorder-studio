@@ -99,6 +99,49 @@ describe('buildRecorderArgs', () => {
     expect(expectedFileName).toMatch(/\.ts$/);
   });
 
+  /* -------------------------------------------------------------------- */
+  /* ffmpeg wiring (production regression: `ffmpeg not found`)            */
+  /* -------------------------------------------------------------------- */
+
+  it('passes --mux-after-done without the bogus muxer_bin key and an absolute ffmpeg path', () => {
+    const { args } = buildRecorderArgs({ ...baseInput, ffmpegBin: '/usr/bin/ffmpeg' });
+    const muxValue = args[args.indexOf('--mux-after-done') + 1] ?? '';
+    expect(muxValue).toBe('format=mp4:muxer=ffmpeg');
+    expect(muxValue).not.toContain('muxer_bin');
+    expect(args[args.indexOf('--ffmpeg-binary-path') + 1]).toBe('/usr/bin/ffmpeg');
+  });
+
+  it('omits --ffmpeg-binary-path for a bare binary name so the engine resolves it from PATH', () => {
+    // `N_m3u8DL-RE` validates the flag with File.Exists (no PATH search), so a bare
+    // `ffmpeg` used to abort every MP4 recording with FileNotFoundException.
+    const { args } = buildRecorderArgs({ ...baseInput, ffmpegBin: 'ffmpeg' });
+    expect(args[args.indexOf('--mux-after-done') + 1]).toBe('format=mp4:muxer=ffmpeg');
+    expect(args).not.toContain('--ffmpeg-binary-path');
+  });
+
+  /* -------------------------------------------------------------------- */
+  /* Live recording (regression: NO_OUTPUT on a capped live stream)        */
+  /* -------------------------------------------------------------------- */
+
+  it('implies --live-real-time-merge whenever a live record limit is set', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { liveRecordLimit: '00:00:10' },
+    });
+    expect(args).toContain('--live-record-limit');
+    expect(args).toContain('--live-real-time-merge');
+    // Segments are merged as they arrive, so they must not be kept around.
+    expect(args[args.indexOf('--live-keep-segments') + 1]).toBe('false');
+  });
+
+  it('honours an explicit liveRealTimeMerge:false opt-out', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { liveRecordLimit: '00:00:10', liveRealTimeMerge: false },
+    });
+    expect(args).not.toContain('--live-real-time-merge');
+  });
+
   it('strips path separators and traversal from saveName', () => {
     const { args, expectedFileName } = buildRecorderArgs({
       ...baseInput,

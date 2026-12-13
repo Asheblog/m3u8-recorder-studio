@@ -225,7 +225,7 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
               <Input value={draft.customProxy} onChange={(e) => setDraft({ ...draft, customProxy: e.target.value })} mono placeholder="可选" />
             </Field>
           </div>
-          <div className="mt-2.5 grid gap-2 sm:grid-cols-3">
+          <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5">
             <Switch checked={draft.liveRealTimeMerge} onChange={(v) => setDraft({ ...draft, liveRealTimeMerge: v })} label="实时合并" />
             <Switch checked={draft.liveKeepSegments} onChange={(v) => setDraft({ ...draft, liveKeepSegments: v })} label="保留分片" />
             <Switch checked={draft.autoSelect} onChange={(v) => setDraft({ ...draft, autoSelect: v })} label="自动选流" />

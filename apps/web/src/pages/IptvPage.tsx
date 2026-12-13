@@ -20,6 +20,7 @@ import {
   ChevronRight,
   CirclePlay,
   Layers,
+  MonitorPlay,
   Pencil,
   Plus,
   Radio,
@@ -42,6 +43,7 @@ import { ApiError } from '@/lib/apiClient';
 import { iptvApi } from '@/lib/api';
 import { useIptvAccess, useIptvChannels, useIptvChannelGroups, useIptvSources, useRecordChannels, useRefreshIptvSource, useDeleteIptvSource, useUpdateSystemSettings } from '@/hooks/queries';
 import { getAccessToken } from '@/lib/tokenStore';
+import { desktopFiles, isDesktop } from '@/lib/desktopBridge';
 import { Badge } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -264,6 +266,9 @@ export function IptvPage(): React.JSX.Element {
   const user = useAuthStore((state) => state.user);
   const isAdmin = useAuthStore((state) => state.isAdmin());
   const openTab = useTerminalStore((state) => state.openTab);
+  // Token for the same-origin media relay: a `<video>` request cannot carry a
+  // bearer header, so it travels as `?token=` on that route only.
+  const accessToken = getAccessToken();
 
   const sources = useIptvSources();
   const access = useIptvAccess();
@@ -471,7 +476,7 @@ export function IptvPage(): React.JSX.Element {
           </p>
         </Card>
       ) : (
-        <div className="grid gap-3 lg:grid-cols-[200px_minmax(0,1fr)] xl:grid-cols-[200px_minmax(0,1fr)_minmax(380px,460px)]">
+        <div className="grid gap-3 lg:grid-cols-[224px_minmax(0,1fr)] xl:grid-cols-[224px_minmax(0,1fr)_minmax(340px,410px)]">
           {/* Sources -------------------------------------------------- */}
           <Card className="order-2 h-fit lg:order-1">
             <div className="mb-1.5 flex items-center gap-1.5">
@@ -537,7 +542,11 @@ export function IptvPage(): React.JSX.Element {
           {/* Stage ---------------------------------------------------- */}
           <div className="order-1 lg:order-2 xl:sticky xl:top-0 xl:z-10 xl:h-fit xl:order-3">
             <HlsPlayer
-              src={selectedChannel?.url ?? null}
+              src={
+                selectedChannel !== null
+                  ? iptvApi.streamProxyUrl(selectedChannel.id, accessToken)
+                  : null
+              }
               title={selectedChannel?.name}
               placeholder={
                 <span>
@@ -547,33 +556,56 @@ export function IptvPage(): React.JSX.Element {
                 </span>
               }
               overlay={
-                selectedChannel !== null ? (
-                  <>
-                    {selectedChannel.groupTitle !== null && selectedChannel.groupTitle !== undefined ? (
-                      <Badge className="!bg-black/50 !text-white/70 backdrop-blur">{selectedChannel.groupTitle}</Badge>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => void recordSelected([selectedChannel.id])}
-                      disabled={recordChannels.isPending}
-                      className="pointer-events-auto inline-flex items-center gap-1 rounded-[var(--radius-pill)] bg-[var(--status-recording)] px-2 py-[3px] text-[10px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                    >
-                      <CirclePlay size={11} />
-                      录制此频道
-                    </button>
-                  </>
+                selectedChannel !== null &&
+                selectedChannel.groupTitle !== null &&
+                selectedChannel.groupTitle !== undefined ? (
+                  <Badge className="!bg-black/50 !text-white/70 backdrop-blur">
+                    {selectedChannel.groupTitle}
+                  </Badge>
                 ) : undefined
               }
             />
 
             {selectedChannel !== null ? (
-              <div className="mt-1.5 flex items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
-                <span className="min-w-0 flex-1 truncate font-[family-name:var(--font-mono)] text-[10px] text-[var(--text-muted)]">
-                  {truncateMiddle(selectedChannel.url, 60)}
-                </span>
-                <IconButton label="关闭预览" size="sm" onClick={() => setSelectedChannel(null)}>
-                  <X size={12} />
-                </IconButton>
+              <div className="mt-1.5 flex flex-col gap-1.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="min-w-0 flex-1 truncate font-[family-name:var(--font-mono)] text-[10px] text-[var(--text-muted)]">
+                    {truncateMiddle(selectedChannel.url, 60)}
+                  </span>
+                  <IconButton label="关闭预览" size="sm" onClick={() => setSelectedChannel(null)}>
+                    <X size={12} />
+                  </IconButton>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<CirclePlay size={12} />}
+                    loading={recordChannels.isPending}
+                    onClick={() => void recordSelected([selectedChannel.id])}
+                  >
+                    录制此频道
+                  </Button>
+                  {isDesktop() ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<MonitorPlay size={12} />}
+                      onClick={() => {
+                        void desktopFiles
+                          .openWithPlayer({ path: selectedChannel.url })
+                          .catch((error: unknown) => {
+                            toast.error(
+                              '无法打开本地播放器',
+                              error instanceof Error ? error.message : undefined,
+                            );
+                          });
+                      }}
+                    >
+                      本地播放器
+                    </Button>
+                  ) : null}
+                </div>
               </div>
             ) : null}
           </div>

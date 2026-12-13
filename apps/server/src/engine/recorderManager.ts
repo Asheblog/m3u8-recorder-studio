@@ -52,6 +52,8 @@ export interface RunningTask {
   lastEmittedLineCount: number;
   sizePollTimer: NodeJS.Timeout | null;
   killRequested: boolean;
+  /** Set when the task is being deleted: no produced file is kept. */
+  deleteRequested?: boolean;
 }
 
 export interface RecorderManagerDeps {
@@ -773,7 +775,7 @@ export class RecorderManager {
     buffer.flush();
 
     // Terminal state already written (stop/delete raced the close).
-    if (row.status === 'cancelled' || row.status === 'failed') {
+    if (row.status === 'completed' || row.status === 'cancelled' || row.status === 'failed') {
       this.emitTaskUpdate(taskId);
       this.kickScheduleSoon();
       return;
@@ -781,6 +783,21 @@ export class RecorderManager {
 
     const killRequested = entry?.killRequested === true;
     if (killRequested) {
+      // A stop of a LIVE recording still has real value on disk: with
+      // `--live-real-time-merge` the engine has already written a playable file.
+      // Keep it instead of discarding the recording the user just made.
+      if (entry?.deleteRequested !== true) {
+        const saveDirForStop = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
+        const stopCandidates = await this.findOutputFiles(saveDirForStop, row.fileName ?? '');
+        const stopProduced = stopCandidates[0];
+        if (stopProduced !== undefined) {
+          const registered = await this.finalizeProducedFile(taskId, row, stopProduced);
+          if (registered) {
+            this.kickScheduleSoon();
+            return;
+          }
+        }
+      }
       this.finishTask(taskId, row.userId, 'cancelled', { errorCode: null, errorMessage: null });
       this.kickScheduleSoon();
       return;
@@ -821,6 +838,25 @@ export class RecorderManager {
       return;
     }
 
+    // Register the produced media file (shared with the manual-stop path).
+    await this.finalizeProducedFile(taskId, row, produced);
+    this.kickScheduleSoon();
+  }
+
+  /**
+   * Register an already-produced media file and mark the task completed.
+   *
+   * Shared by the natural `close` path and the manual-stop path: a stopped LIVE
+   * recording has a real, playable file on disk (`--live-real-time-merge`), which
+   * must land in the library instead of being thrown away.
+   *
+   * @returns `true` when the file was registered and the task marked completed.
+   */
+  private async finalizeProducedFile(
+    taskId: string,
+    row: typeof tasks.$inferSelect,
+    produced: { name: string; path: string; size: number },
+  ): Promise<boolean> {
     try {
       const stat = await fsp.stat(produced.path);
       const extension = produced.name.split('.').pop()?.toLowerCase() ?? (row.muxFormat as string);
@@ -879,6 +915,8 @@ export class RecorderManager {
           finishedAt,
           updatedAt: finishedAt,
           pid: null,
+          errorCode: null,
+          errorMessage: null,
         })
         .where(eq(tasks.id, taskId))
         .run();
@@ -893,16 +931,15 @@ export class RecorderManager {
         details: { fileName: produced.name, sizeBytes: stat.size },
       });
 
-      // Clean the scratch directory of this task now that the file is final.
       await this.deps.storage.removeDirectory(this.deps.storage.userTaskTempDir(row.userId, taskId));
+      return true;
     } catch (error) {
       this.finishTask(taskId, row.userId, 'failed', {
         errorCode: 'OUTPUT_PROBE_FAILED',
         errorMessage: (error as Error).message,
       });
+      return false;
     }
-
-    this.kickScheduleSoon();
   }
 
   /** Find the produced media file(s) in the task directory, newest first. */
@@ -981,11 +1018,44 @@ export class RecorderManager {
     }
 
     entry.killRequested = true;
-    const status = reason === 'delete' ? 'cancelled' : 'cancelled';
+    if (reason === 'delete') entry.deleteRequested = true;
+
+    // Do NOT mark the task terminal before the process tree is gone: with
+    // `--live-real-time-merge` the engine flushes a playable file while it is
+    // being stopped, and `handleCloseInner` / the probe below must be able to see
+    // a non-terminal row in order to keep that recording.
+    const result = await killProcessTree(entry.child, {
+      gracePeriodMs: this.deps.killGracePeriodMs ?? 5000,
+      onLog: (message) => this.log(message),
+    });
+    this.log(`[recorder] task ${taskId} stop requested (${reason}): ${result.detail}`);
+
+    // Let the `close` handler finish first when it wins the race.
+    const afterKill = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (!afterKill) return true;
+    if (afterKill.status === 'completed') {
+      this.emitTaskUpdate(taskId);
+      return true;
+    }
+
+    // A stopped live recording already has bytes on disk: keep them.
+    if (reason !== 'delete' && afterKill.status !== 'failed') {
+      const saveDir = this.deps.storage.userTaskDownloadDir(afterKill.userId, taskId);
+      const candidates = await this.findOutputFiles(saveDir, afterKill.fileName ?? '');
+      const produced = candidates[0];
+      if (produced !== undefined) {
+        const registered = await this.finalizeProducedFile(taskId, afterKill, produced);
+        if (registered) {
+          this.kickScheduleSoon();
+          return true;
+        }
+      }
+    }
+
     this.dbh.db
       .update(tasks)
       .set({
-        status,
+        status: 'cancelled',
         speedBytesPerSecond: 0,
         finishedAt: nowIso(),
         updatedAt: nowIso(),
@@ -995,12 +1065,8 @@ export class RecorderManager {
       .where(eq(tasks.id, taskId))
       .run();
 
-    const result = await killProcessTree(entry.child, {
-      gracePeriodMs: this.deps.killGracePeriodMs ?? 5000,
-      onLog: (message) => this.log(message),
-    });
-    this.log(`[recorder] task ${taskId} stop requested (${reason}): ${result.detail}`);
     this.emitTaskUpdate(taskId);
+    this.kickScheduleSoon();
     return true;
   }
 

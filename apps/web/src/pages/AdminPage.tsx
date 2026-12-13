@@ -1392,7 +1392,7 @@ export function AdminPage(): React.JSX.Element {
       </div>
 
       {/* Tabs -------------------------------------------------------- */}
-      <div className="sf-scroll-thin flex items-center gap-0.5 overflow-x-auto border-b border-[var(--border-subtle)]">
+      <div className="sf-scroll-thin flex items-center gap-0.5 overflow-x-auto overflow-y-hidden border-b border-[var(--border-subtle)]">
         {ALL_TABS.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
@@ -1422,7 +1422,7 @@ export function AdminPage(): React.JSX.Element {
                 </span>
               ) : null}
               {active ? (
-                <span className="absolute inset-x-1 -bottom-px h-[2px] rounded-full bg-[var(--accent-primary)]" />
+                <span className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-[var(--accent-primary)]" />
               ) : null}
             </button>
           );

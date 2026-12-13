@@ -209,8 +209,20 @@ export function buildRecorderArgs(input: BuildArgsInput): BuiltArgs {
   }
 
   // ---- live recording -----------------------------------------------------
-  if (options.liveRealTimeMerge === true) {
+  // `--live-record-limit` on its own does NOT merge recorded segments: without
+  // `--live-real-time-merge` the engine only writes per-segment files into the
+  // temp dir, so `handleClose` finds no output and fails the task with
+  // `NO_OUTPUT` (observed against a live IPTV stream in production). A live cap
+  // therefore implies real-time merging unless the caller explicitly opted out.
+  const liveRealTimeMerge =
+    options.liveRealTimeMerge === true ||
+    (options.liveRealTimeMerge !== false && options.liveRecordLimit !== undefined);
+  if (liveRealTimeMerge) {
     args.push('--live-real-time-merge');
+    // Merge as we go, then drop each segment: bounded disk usage.
+    if (options.liveKeepSegments !== true) {
+      args.push('--live-keep-segments', 'false');
+    }
   }
   if (options.liveRecordLimit !== undefined) {
     const limit = options.liveRecordLimit.trim();
@@ -227,16 +239,19 @@ export function buildRecorderArgs(input: BuildArgsInput): BuiltArgs {
   } else {
     // `ffmpeg-bin` is trusted configuration, never user input.
     const ffmpegBin = assertNotOptionLike(input.ffmpegBin, 'ffmpegBin');
-    args.push(
-      '--mux-after-done',
-      `format=${muxFormat}:muxer=ffmpeg:muxer_bin=${ffmpegBin}`,
-    );
-    args.push('--ffmpeg-binary-path', ffmpegBin);
+    args.push('--mux-after-done', `format=${muxFormat}:muxer=ffmpeg`);
+    // Only pass an explicit path when it really is one: `N_m3u8DL-RE` validates
+    // `--ffmpeg-binary-path` with `File.Exists` and never searches `PATH`, so a
+    // bare `ffmpeg` aborts the run with `FileNotFoundException`. Left unset, the
+    // engine resolves `ffmpeg` on `PATH` by itself.
+    if (path.isAbsolute(ffmpegBin) || ffmpegBin.includes('/') || ffmpegBin.includes('\\')) {
+      args.push('--ffmpeg-binary-path', ffmpegBin);
+    }
   }
 
   // Keep intermediate segments only when explicitly requested for live streams;
   // otherwise delete them so the temp directory cannot grow without bound.
-  const keepSegments = options.liveKeepSegments === true && options.liveRealTimeMerge === true;
+  const keepSegments = options.liveKeepSegments === true && liveRealTimeMerge;
   if (!keepSegments) {
     args.push('--del-after-done');
   }

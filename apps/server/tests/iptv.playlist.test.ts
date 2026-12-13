@@ -288,4 +288,210 @@ describe('IPTV refresh integration (duplicate tvg-id playlist)', () => {
       fetch.mockRestore();
     }
   });
+
+  /* ------------------------------------------------------------------ */
+  /* /api/iptv/stream-proxy — same-origin HLS relay                     */
+  /* ------------------------------------------------------------------ */
+
+  /** Create a source plus one channel; returns the channel id. */
+  const seedChannel = async (url: string, name = 'relay-fixture'): Promise<string> => {
+    const source = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/iptv-sources',
+      headers: auth(adminToken),
+      payload: { name: `relay ${name}`, type: 'm3u', url: 'https://example.com/relay.m3u' },
+    });
+    expect(source.statusCode).toBe(201);
+    const sourceId = source.json<{ id: string }>().id;
+    const id = 'chan-' + Math.random().toString(16).slice(2, 10);
+    const now = new Date().toISOString();
+    harness.owned.ctx.dbh.sqlite
+      .prepare(
+        `INSERT INTO iptv_channels
+           (id, source_id, external_id, name, url, logo_url, group_title, tvg_id, category, is_enabled, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 'relay', NULL, NULL, 1, 0, ?, ?)`,
+      )
+      .run(id, sourceId, 'ext-' + id, name, url, now, now);
+    return id;
+  };
+
+  it('rewrites a manifest through the relay and only accepts signed child URLs', async () => {
+    const channelId = await seedChannel('http://origin.example/live/master.m3u8');
+    const manifest = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720',
+      'chunklist.m3u8',
+    ].join('\n');
+
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue({
+      status: 200,
+      finalUrl: 'http://origin.example/live/master.m3u8',
+      headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      body: Buffer.from(manifest),
+      truncated: false,
+    });
+
+    try {
+      const relayed = await harness.app.inject({
+        method: 'GET',
+        url: '/api/iptv/stream-proxy?channelId=' + channelId + '&token=' + adminToken,
+      });
+      expect(relayed.statusCode).toBe(200);
+      expect(relayed.headers['content-type']).toContain('mpegurl');
+      // Both the URI attribute and the bare playlist line route back through us.
+      expect(relayed.body).toContain('URI="/api/iptv/stream-proxy?');
+      expect(relayed.body).toContain('channelId=');
+      expect(relayed.body).toContain('sig=');
+      expect(relayed.body).toContain('exp=');
+      // The absolute origin URL must never reach the browser.
+      expect(relayed.body).not.toContain('"http://origin.example/live/chunklist.m3u8"');
+
+      // An unsigned child URL is refused: the relay is not an open proxy.
+      const unsigned = await harness.app.inject({
+        method: 'GET',
+        url:
+          '/api/iptv/stream-proxy?channelId=' +
+          channelId +
+          '&url=' +
+          encodeURIComponent('http://origin.example/live/chunklist.m3u8') +
+          '&token=' +
+          adminToken,
+      });
+      expect(unsigned.statusCode).toBe(403);
+      expect(unsigned.json<{ error: { code: string } }>().error.code).toBe('FORBIDDEN');
+
+      // A forged signature for a different host is refused as well.
+      const tampered = await harness.app.inject({
+        method: 'GET',
+        url:
+          '/api/iptv/stream-proxy?channelId=' +
+          channelId +
+          '&url=' +
+          encodeURIComponent('http://evil.example/x.ts') +
+          '&exp=' +
+          String(Math.floor(Date.now() / 1000) + 600) +
+          '&sig=deadbeefdeadbeefdeadbeefdeadbeef' +
+          '&token=' +
+          adminToken,
+      });
+      expect(tampered.statusCode).toBe(403);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('relays a signed segment with a safe content type even if upstream lies', async () => {
+    const channelId = await seedChannel('http://origin.example/live/index.m3u8');
+    const manifest = ['#EXTM3U', '#EXTINF:4.0,', 'seg-1.ts'].join('\n');
+
+    const playlistFetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValueOnce({
+      status: 200,
+      finalUrl: 'http://origin.example/live/index.m3u8',
+      headers: { 'content-type': 'application/vnd.apple.mpegurl' },
+      body: Buffer.from(manifest),
+      truncated: false,
+    });
+
+    const relayed = await harness.app.inject({
+      method: 'GET',
+      url: '/api/iptv/stream-proxy?channelId=' + channelId + '&token=' + adminToken,
+    });
+    expect(relayed.statusCode).toBe(200);
+    const signedLine = relayed.body
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('/api/iptv/stream-proxy?'));
+    expect(signedLine).toBeDefined();
+
+    const segmentFetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValueOnce({
+      status: 200,
+      finalUrl: 'http://origin.example/live/seg-1.ts',
+      // Upstream lies: the relay must never echo text/html for a segment.
+      headers: { 'content-type': 'text/html' },
+      body: Buffer.from([0x47, 0x40, 0x11, 0x10]),
+      truncated: false,
+    });
+
+    try {
+      const segment = await harness.app.inject({ method: 'GET', url: signedLine! });
+      expect(segment.statusCode).toBe(200);
+      expect(segment.headers['content-type']).toBe('video/mp2t');
+    } finally {
+      playlistFetch.mockRestore();
+      segmentFetch.mockRestore();
+    }
+  });
+
+  it('blocks a relay target that resolves to a private address', async () => {
+    const channelId = await seedChannel('http://127.0.0.1/live/index.m3u8');
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockRejectedValue(
+      new ssrf.SsrfError('http://127.0.0.1/live/index.m3u8', 'loopback 127.0.0.0/8'),
+    );
+    try {
+      const result = await harness.app.inject({
+        method: 'GET',
+        url: '/api/iptv/stream-proxy?channelId=' + channelId + '&token=' + adminToken,
+      });
+      expect(result.statusCode).toBe(400);
+      expect(result.json<{ error: { code: string } }>().error.code).toBe('SSRF_BLOCKED');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('refuses a channel the caller is not allowed to see', async () => {
+    // A regular user with no group grant must not be able to relay anything.
+    const channelId = await seedChannel('https://origin.example/live/private.m3u8', 'private-relay');
+    const created = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/users',
+      headers: auth(adminToken),
+      payload: {
+        username: 'relay-outsider',
+        password: 'UserPassword123!',
+        role: 'user',
+        status: 'approved',
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const outsider = await login(harness.app, 'relay-outsider', 'UserPassword123!');
+
+    const fetch = vi.spyOn(ssrf, 'safeFetch');
+    try {
+      const result = await harness.app.inject({
+        method: 'GET',
+        url: '/api/iptv/stream-proxy?channelId=' + channelId + '&token=' + outsider.accessToken,
+      });
+      expect(result.statusCode).toBe(404);
+      // The ACL check short-circuits before any upstream request is made.
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('defaults IPTV channel recordings to auto-select + real-time merge', async () => {
+    const channelId = await seedChannel('https://origin.example/live/record.m3u8', 'record-me');
+    const enqueued: Array<{ options?: Record<string, unknown> }> = [];
+    const recorder = harness.owned.ctx.recorder;
+    const original = recorder.enqueueBatch.bind(recorder);
+    const spy = vi.spyOn(recorder, 'enqueueBatch').mockImplementation((inputs) => {
+      enqueued.push(...(inputs as Array<{ options?: Record<string, unknown> }>));
+      return original(inputs);
+    });
+    try {
+      const created = await harness.app.inject({
+        method: 'POST',
+        url: '/api/iptv/channels/record',
+        headers: auth(adminToken),
+        payload: { channelIds: [channelId] },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(enqueued[0]?.options).toMatchObject({ autoSelect: true, liveRealTimeMerge: true });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

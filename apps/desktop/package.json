@@ -10,7 +10,7 @@
   },
   "main": "dist/main.js",
   "scripts": {
-    "clean": "node -e \"const{f:require('fs')}=process;f.rmSync('dist',{recursive:true,force:true});f.rmSync('web-dist',{recursive:true,force:true});f.rmSync('release',{recursive:true,force:true})\"",
+    "clean": "node -e \"const fs=require('node:fs');for(const d of ['dist','web-dist','release'])fs.rmSync(d,{recursive:true,force:true});\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest",

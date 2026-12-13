@@ -8,6 +8,7 @@ import { bootstrapFirstRun } from './services/bootstrap.js';
 import { SettingsService } from './services/settings.js';
 import { StorageService } from './services/storage.js';
 import { TicketService } from './services/tickets.js';
+import { resolveExecutableOnPath } from './lib/executable.js';
 import { TokenService } from './security/jwt.js';
 import { buildRbac } from './security/rbac.js';
 import { SsrfProxy } from './security/ssrfProxy.js';
@@ -148,15 +149,21 @@ export async function createContext(options: CreateContextOptions): Promise<Crea
     log,
   });
 
+  // Resolve the configured binaries to absolute paths before the recorder can
+  // spawn anything: `N_m3u8DL-RE` checks `--ffmpeg-binary-path` with `File.Exists`
+  // and ignores `PATH`, so a bare `ffmpeg` would abort every MP4/MKV recording.
+  const recorderBin = resolveExecutableOnPath(options.env.recorderBin);
+  const ffmpegBin = resolveExecutableOnPath(options.env.ffmpegBin);
+
   const recorder = new RecorderManager({
     dbh: handle,
     storage,
     settings,
     audit,
     hub,
-    recorderBin: options.env.recorderBin,
+    recorderBin,
     recorderArgs: options.env.recorderArgs,
-    ffmpegBin: options.env.ffmpegBin,
+    ffmpegBin,
     globalConcurrency,
     // Every recording child (and its ffmpeg grandchild) is forced through this
     // loopback proxy, which re-validates each host at connect time.

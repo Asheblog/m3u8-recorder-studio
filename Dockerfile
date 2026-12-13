@@ -163,7 +163,9 @@ ENV NODE_ENV=production \
     DATA_DIR=/app/data \
     DOWNLOADS_DIR=/app/downloads \
     TEMP_DIR=/app/temp \
-    STATIC_DIR=/app/web-dist
+    STATIC_DIR=/app/web-dist \
+    RECORDER_BIN=/usr/local/bin/N_m3u8DL-RE \
+    FFMPEG_BIN=/usr/bin/ffmpeg
 
 EXPOSE 3000
 

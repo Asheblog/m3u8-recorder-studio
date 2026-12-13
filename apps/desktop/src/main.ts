@@ -85,6 +85,32 @@ const TRAY_ICON_DATA_URL =
 
 const PLAYER_KINDS: ReadonlySet<string> = new Set(['potplayer', 'mpv', 'vlc', 'custom']);
 
+/**
+ * App/tray icon.
+ *
+ * The embedded 16x16 PNG is only a last-resort fallback: scaling it up makes the
+ * taskbar button and tray glyph blurry on every modern display. Real ICO/PNG
+ * assets ship in `resources/` (and in `extraResources` when packaged).
+ */
+function loadAppIcon(): Electron.NativeImage {
+  const candidates = [
+    path.join(process.resourcesPath, 'icon.ico'),
+    path.join(process.resourcesPath, 'icon.png'),
+    path.resolve(__dirname, '..', 'resources', 'icon.ico'),
+    path.resolve(__dirname, '..', 'resources', 'icon.png'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const image = nativeImage.createFromPath(candidate);
+      if (!image.isEmpty()) return image;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
+}
+
 /* -------------------------------------------------------------------------- */
 /* State                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -228,7 +254,7 @@ function createMainWindow(): BrowserWindow {
     titleBarStyle: 'hidden',
     ...(process.platform === 'win32' ? { thickFrame: true } : {}),
     autoHideMenuBar: true,
-    icon: nativeImage.createFromDataURL(TRAY_ICON_DATA_URL),
+    icon: loadAppIcon(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       /* --- hardening -------------------------------------------------- */
@@ -338,8 +364,9 @@ function showMainWindow(): void {
 /* -------------------------------------------------------------------------- */
 
 function createTray(): Tray {
-  const image = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
-  const created = new Tray(image);
+  const image = loadAppIcon();
+  const trayImage = image.getSize().width > 16 ? image.resize({ width: 16, height: 16 }) : image;
+  const created = new Tray(trayImage);
 
 
   created.setToolTip(`${APP_NAME} — m3u8 recording studio`);
@@ -825,6 +852,10 @@ function registerIpcHandlers(): void {
 
 function bootstrap(): void {
   app.setAppUserModelId(APP_USER_MODEL_ID);
+
+  // `preload.ts` reads this so the renderer can show the real app version; it is
+  // not injected by the build, so publish it here before the window is created.
+  process.env.STREAMFORGE_DESKTOP_VERSION = app.getVersion();
 
   mkdirSync(app.getPath('userData'), { recursive: true });
   configPath = path.join(app.getPath('userData'), 'config.json');

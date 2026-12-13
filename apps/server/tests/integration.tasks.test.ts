@@ -754,6 +754,68 @@ describe('task cancellation', () => {
       await hanging.close();
     }
   }, 45_000);
+
+  it('keeps the partial live recording when a stopped task already wrote output', async () => {
+    // With `--live-real-time-merge` a stopped live recording is a playable file:
+    // discarding it would throw away the recording the user just made.
+    const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
+    try {
+      const session = await login(hanging.app, 'admin', hanging.adminPassword);
+      const created = await hanging.app.inject({
+        method: 'POST',
+        url: '/api/tasks',
+        headers: auth(session.accessToken),
+        payload: { url: 'https://example.com/live/partial.m3u8', title: 'partial' },
+      });
+      expect(created.statusCode).toBe(201);
+      const taskId = created.json<{ id: string }>().id;
+
+      await waitFor(async () => {
+        const response = await hanging.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return response.json<{ status: string }>().status === 'running';
+      }, 15_000);
+
+      // Simulate the engine's real-time merged output already on disk.
+      const dir = hanging.owned.ctx.storage.userTaskDownloadDir(session.userId, taskId);
+      const fileName = 'partial.ts';
+      fs.writeFileSync(`${dir}/${fileName}`, Buffer.alloc(4096, 7));
+
+      const stopped = await hanging.app.inject({
+        method: 'POST',
+        url: `/api/tasks/${taskId}/stop`,
+        headers: auth(session.accessToken),
+      });
+      expect(stopped.statusCode).toBe(200);
+
+      await waitFor(async () => {
+        const response = await hanging.app.inject({
+          method: 'GET',
+          url: `/api/tasks/${taskId}`,
+          headers: auth(session.accessToken),
+        });
+        return response.json<{ status: string }>().status === 'completed';
+      }, 20_000);
+
+      const files = await hanging.app.inject({
+        method: 'GET',
+        url: '/api/files',
+        headers: auth(session.accessToken),
+      });
+      expect(files.statusCode).toBe(200);
+      const registered = files
+        .json<Array<{ taskId: string; sizeBytes: number; extension: string }>>()
+        .find((file) => file.taskId === taskId);
+      expect(registered).toBeDefined();
+      expect(registered!.extension).toBe('ts');
+      expect(registered!.sizeBytes).toBeGreaterThan(0);
+    } finally {
+      await hanging.close();
+    }
+  }, 45_000);
 });
 
 describe('recording child-process egress isolation (layer 2)', () => {
