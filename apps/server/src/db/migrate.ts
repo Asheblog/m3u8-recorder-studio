@@ -300,6 +300,10 @@ export const MIGRATIONS: readonly Migration[] = [
         ON scheduled_recordings(is_enabled, next_run_at);
     `,
   },
+  {
+    name: '003-task-live-detection',
+    sql: 'ALTER TABLE tasks ADD COLUMN is_live INTEGER NOT NULL DEFAULT 0;',
+  },
 ];
 
 export interface MigrationResult {

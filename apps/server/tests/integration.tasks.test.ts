@@ -755,7 +755,7 @@ describe('task cancellation', () => {
     }
   }, 45_000);
 
-  it.each(['stop', 'delete'] as const)('handles partial live output on %s', async (action) => {
+  it.each(['stop', 'delete-task', 'delete-files'] as const)('handles partial live output on %s', async (action) => {
     // With `--live-real-time-merge` a stopped live recording is a playable file:
     // discarding it would throw away the recording the user just made.
     const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
@@ -766,7 +766,7 @@ describe('task cancellation', () => {
         url: '/api/tasks',
         headers: auth(session.accessToken),
         payload: {
-          url: 'https://example.com/live/partial.m3u8',
+          url: 'https://example.com/live-stream.m3u8',
           title: 'partial',
           options: { liveRealTimeMerge: true },
         },
@@ -782,6 +782,7 @@ describe('task cancellation', () => {
         });
         return response.json<{ status: string }>().status === 'running';
       }, 15_000);
+      await waitFor(() => hanging.owned.ctx.recorder.getLogLines(taskId).some((line) => line.endsWith('Live stream found')));
 
       // Simulate the engine's real-time merged output already on disk.
       const dir = hanging.owned.ctx.storage.userTaskDownloadDir(session.userId, taskId);
@@ -794,7 +795,7 @@ describe('task cancellation', () => {
         headers: auth(session.accessToken),
       }) : await hanging.app.inject({
         method: 'DELETE',
-        url: `/api/tasks/${taskId}`,
+        url: '/api/tasks/' + taskId + (action === 'delete-files' ? '?deleteFiles=true' : ''),
         headers: auth(session.accessToken),
       });
 
@@ -805,16 +806,20 @@ describe('task cancellation', () => {
       });
       expect(files.statusCode).toBe(200);
       const registered = files
-        .json<Array<{ taskId: string; sizeBytes: number; extension: string }>>()
-        .filter((file) => file.taskId === taskId);
-      if (action === 'delete') {
+        .json<Array<{ name: string; sizeBytes: number; extension: string }>>()
+        .filter((file) => file.name === fileName);
+      if (action === 'delete-files') {
         expect(stopped.statusCode).toBe(204);
         expect(registered).toEqual([]);
         expect(fs.existsSync(dir)).toBe(false);
-      } else {
+      } else if (action === 'stop') {
         expect(stopped.statusCode).toBe(200);
         expect(stopped.json()).toMatchObject({ status: 'completed' });
         expect(hanging.owned.ctx.recorder.isRunning(taskId)).toBe(false);
+        expect(registered).toEqual([expect.objectContaining({ extension: 'ts', sizeBytes: 4096 })]);
+      } else {
+        expect(stopped.statusCode).toBe(204);
+        expect(fs.existsSync(dir)).toBe(true);
         expect(registered).toEqual([expect.objectContaining({ extension: 'ts', sizeBytes: 4096 })]);
       }
     } finally {

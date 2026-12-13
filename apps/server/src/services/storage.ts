@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { assertRelativePath, isWithin, resolveWithin } from '../security/paths.js';
+import { assertRelativePath, isWithin, PathEscapeError, resolveWithin } from '../security/paths.js';
 
 /**
  * Filesystem layout + storage accounting.
@@ -38,16 +38,24 @@ export class StorageService {
 
   /** `<downloads>/<userId>/<taskId>` */
   userTaskDownloadDir(userId: string, taskId: string): string {
-    const dir = resolveWithin(this.layout.downloadsDir, sanitizeSegment(userId), sanitizeSegment(taskId));
+    const dir = this.userTaskDownloadPath(userId, taskId);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   }
 
+  userTaskDownloadPath(userId: string, taskId: string): string {
+    return resolveWithin(this.layout.downloadsDir, sanitizeSegment(userId), sanitizeSegment(taskId));
+  }
+
   /** `<temp>/<userId>/<taskId>` */
   userTaskTempDir(userId: string, taskId: string): string {
-    const dir = resolveWithin(this.layout.tempDir, sanitizeSegment(userId), sanitizeSegment(taskId));
+    const dir = this.userTaskTempPath(userId, taskId);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
+  }
+
+  userTaskTempPath(userId: string, taskId: string): string {
+    return resolveWithin(this.layout.tempDir, sanitizeSegment(userId), sanitizeSegment(taskId));
   }
 
   /** `<downloads>/<userId>` */
@@ -71,12 +79,18 @@ export class StorageService {
     return resolveWithin(this.layout.downloadsDir, ...normalised.split('/'));
   }
 
+  /** Old rows rewrote the basename; the stored parent and recorded name stay valid after task deletion. */
+  resolveMediaFile(file: { relativePath: string; name: string }): string {
+    const parent = path.posix.dirname(assertRelativePath(file.relativePath));
+    return this.resolveStoredFile(path.posix.join(parent, storedFileName(file.name)));
+  }
+
   /**
    * Relative storage path for a freshly created file.
    *
    * The *file name* segment keeps every character the recorder actually wrote
-   * (spaces, parentheses, CJK) — only characters that are genuinely invalid in a
-   * path segment are replaced. Sanitising with {@link sanitizeSegment} here used
+   * (spaces, parentheses, CJK) and rejects a name that is not a single safe
+   * path segment. Sanitising with {@link sanitizeSegment} here used
    * to rewrite `ABN China (720p).ts` into `ABN_China__720p_.ts`, so the DB row
    * pointed at a path that never existed on disk and every download of such a
    * file failed with `File is no longer on disk`.
@@ -85,7 +99,7 @@ export class StorageService {
     return path.posix.join(
       sanitizeSegment(userId),
       sanitizeSegment(taskId),
-      sanitizeStoredFileName(fileName),
+      storedFileName(fileName),
     );
   }
 
@@ -341,28 +355,13 @@ export function sanitizeSegment(value: string): string {
   return cleaned.length === 0 ? '_' : cleaned.slice(0, 128);
 }
 
-/**
- * Make an arbitrary file name safe to use as **one** path segment while keeping
- * it recognisable.
- *
- * Unlike {@link sanitizeSegment} (which is for opaque ids), this deliberately
- * preserves Unicode, spaces, parentheses and dots: those are the names the
- * recorder produces for real channels (`CCTV-1 综合 (1080p).ts`) and rewriting
- * them would break the download path. Only characters that can change the
- * meaning of a path are replaced.
- */
-export function sanitizeStoredFileName(value: string): string {
-  const base = String(value).split(/[\\/]/).pop() ?? '';
-  const cleaned = base
-    // eslint-disable-next-line no-control-regex -- NUL and other control chars are invalid in paths
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/^[.\s]+/, '')
-    .trim();
-  if (cleaned.length === 0 || cleaned === '.' || cleaned === '..') return 'recording';
-  // Windows refuses trailing dots/spaces; trim them so the same path works there.
-  const trimmed = cleaned.replace(/[.\s]+$/, '');
-  const result = trimmed.length === 0 ? 'recording' : trimmed;
-  return result.length > 240 ? result.slice(0, 240) : result;
+/** The engine already wrote this basename. Validate it rather than inventing another name. */
+function storedFileName(value: string): string {
+  // eslint-disable-next-line no-control-regex -- NUL and other control characters are invalid in paths
+  if (!value || value === '.' || value === '..' || /[\\/:\u0000-\u001f\u007f]/.test(value)) {
+    throw new PathEscapeError('<storage>', value, 'expected one valid file name');
+  }
+  return value;
 }
 
 /** Best-effort MIME type from an extension. */

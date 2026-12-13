@@ -164,6 +164,8 @@ export function buildRecorderArgs(input: BuildArgsInput): BuiltArgs {
 
   // Never let the recorder ask an interactive question in a headless container.
   args.push('--no-log');
+  // The supervisor reads engine status messages, independently of host locale.
+  args.push('--ui-language', 'en-US');
 
   // ---- concurrency / retries ---------------------------------------------
   if (options.threadCount !== undefined) {

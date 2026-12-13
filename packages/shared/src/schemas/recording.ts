@@ -287,6 +287,8 @@ export const TaskRecordSchema = z
     title: z.string().max(200).nullable().optional(),
     groupId: IdSchema.nullable().optional(),
     status: TaskStatusSchema,
+    /** The recorder detected live media on the current attempt. */
+    isLive: z.boolean().optional(),
     progress: z.number().min(0).max(100),
     /** 0-100 while `queued`, `null` once terminal. */
     speedBytesPerSecond: BytesSchema.nullable().optional(),

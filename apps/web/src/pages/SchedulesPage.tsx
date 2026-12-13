@@ -8,7 +8,7 @@
  */
 
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   CalendarClock,
   CirclePlay,
@@ -57,48 +57,48 @@ const LAST_STATUS_META: Record<
 
 /** `3600` -> `1 小时`, `5400` -> `1 小时 30 分钟`. */
 function formatDurationLabel(seconds: number): string {
-  const total = Math.max(0, Math.round(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.round((total % 3600) / 60);
-  if (hours === 0) return `${minutes} 分钟`;
-  if (minutes === 0) return `${hours} 小时`;
-  return `${hours} 小时 ${minutes} 分钟`;
+  return [
+    [Math.floor(seconds / 3600), '小时'],
+    [Math.floor((seconds % 3600) / 60), '分钟'],
+    [seconds % 60, '秒'],
+  ].filter(([value]) => value !== 0).map(([value, unit]) => `${value} ${unit}`).join(' ');
 }
 
 /** Human summary of the recurrence rule. */
 export function describeSchedule(schedule: Pick<
   ScheduledRecording,
-  'scheduleType' | 'runAt' | 'timeOfDay' | 'daysOfWeek' | 'cronExpr' | 'durationSeconds'
+  'scheduleType' | 'runAt' | 'timeOfDay' | 'daysOfWeek' | 'cronExpr' | 'durationSeconds' | 'timezone'
 >): string {
-  const duration = `录制 ${formatDurationLabel(schedule.durationSeconds)}`;
+  const details = `${schedule.timezone} · 录制 ${formatDurationLabel(schedule.durationSeconds)}`;
   switch (schedule.scheduleType) {
     case 'once':
       return schedule.runAt
-        ? `单次 · ${formatDateTime(schedule.runAt)} · ${duration}`
-        : `单次 · 未设置时间 · ${duration}`;
+        ? `单次 · ${formatDateTime(schedule.runAt, schedule.timezone)} · ${details}`
+        : `单次 · 未设置时间 · ${details}`;
     case 'daily':
-      return `每天 ${schedule.timeOfDay ?? '--:--'} · ${duration}`;
+      return `每天 ${schedule.timeOfDay ?? '--:--'} · ${details}`;
     case 'weekly': {
       const days = (schedule.daysOfWeek ?? [])
         .slice()
         .sort((a, b) => a - b)
         .map((day) => WEEKDAY_SHORT[day] ?? '?')
         .join('、');
-      return `每周 ${days || '未选择'} ${schedule.timeOfDay ?? '--:--'} · ${duration}`;
+      return `每周 ${days || '未选择'} ${schedule.timeOfDay ?? '--:--'} · ${details}`;
     }
     case 'cron':
     default:
-      return `Cron「${schedule.cronExpr ?? '—'}」· ${duration}`;
+      return `Cron「${schedule.cronExpr ?? '—'}」· ${details}`;
   }
 }
 
 function nextRunLabel(schedule: ScheduledRecording): string {
   if (!schedule.enabled) return '已暂停';
   if (schedule.nextRunAt === null || schedule.nextRunAt === undefined) return '未排期';
-  return formatDateTime(schedule.nextRunAt);
+  return formatDateTime(schedule.nextRunAt, schedule.timezone);
 }
 
 export function SchedulesPage(): React.JSX.Element {
+  const navigate = useNavigate();
   const schedules = useSchedules();
   const updateSchedule = useUpdateSchedule();
   const deleteSchedule = useDeleteSchedule();
@@ -110,6 +110,11 @@ export function SchedulesPage(): React.JSX.Element {
   const [deleting, setDeleting] = useState<ScheduledRecording | null>(null);
 
   const list = schedules.data ?? [];
+
+  const viewLogs = (taskId: string): void => {
+    openTab(taskId);
+    void navigate('/');
+  };
 
   const openCreate = (): void => {
     setEditing(null);
@@ -134,8 +139,8 @@ export function SchedulesPage(): React.JSX.Element {
     void runNow
       .mutateAsync({ id: schedule.id })
       .then((result) => {
-        toast.success('已开始录制', schedule.name);
-        if (result.task !== null) openTab(result.task.id);
+        toast.success('已提交录制任务', schedule.name);
+        if (result.task !== null) viewLogs(result.task.id);
       })
       .catch((error: unknown) =>
         toast.error('启动失败', error instanceof Error ? error.message : undefined),
@@ -174,7 +179,6 @@ export function SchedulesPage(): React.JSX.Element {
             size="sm"
             variant="ghost"
             icon={<Clock size={12} />}
-            loading={schedules.isFetching}
             onClick={() => void schedules.refetch()}
           >
             刷新
@@ -217,11 +221,9 @@ export function SchedulesPage(): React.JSX.Element {
             <Button size="sm" variant="primary" icon={<Plus size={12} />} onClick={openCreate}>
               新建定时任务
             </Button>
-            <Link to="/iptv">
-              <Button size="sm" variant="secondary">
-                从直播频道创建
-              </Button>
-            </Link>
+            <Button size="sm" variant="secondary" onClick={() => void navigate('/iptv')}>
+              从直播频道创建
+            </Button>
           </div>
         </Card>
       ) : (
@@ -272,7 +274,7 @@ export function SchedulesPage(): React.JSX.Element {
                     </span>
                     {schedule.lastRunAt !== null && schedule.lastRunAt !== undefined ? (
                       <span className="text-[10px] tabular-nums text-[var(--text-muted)]">
-                        上次 {formatDateTime(schedule.lastRunAt)}
+                        上次 {formatDateTime(schedule.lastRunAt, schedule.timezone)}
                       </span>
                     ) : null}
                     <div className="flex items-center gap-0.5">
@@ -294,7 +296,7 @@ export function SchedulesPage(): React.JSX.Element {
                         <IconButton
                           label="查看上次录制的日志"
                           size="sm"
-                          onClick={() => openTab(schedule.lastTaskId as string)}
+                          onClick={() => viewLogs(schedule.lastTaskId as string)}
                         >
                           <TerminalSquare size={13} />
                         </IconButton>

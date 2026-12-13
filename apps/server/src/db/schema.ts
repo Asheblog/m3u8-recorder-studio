@@ -158,6 +158,7 @@ export const tasks = sqliteTable(
       .notNull()
       .default('queued'),
     progress: integer('progress').notNull().default(0),
+    isLive: integer('is_live', { mode: 'boolean' }).notNull().default(false),
     speedBytesPerSecond: integer('speed_bytes_per_second'),
     downloadedBytes: integer('downloaded_bytes').notNull().default(0),
     totalBytes: integer('total_bytes'),

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   auth,
@@ -154,7 +154,7 @@ describe('download of unusual file names', () => {
   }, 40_000);
 
   it('still serves a legacy row whose stored path was over-sanitised', async () => {
-    const { produced } = await runTaskToCompletion(adminToken, 'Legacy Name (1)');
+    const { taskId, produced } = await runTaskToCompletion(adminToken, 'Legacy Name (1)');
     const absolute = absolutePathOf(produced);
     expect(fs.existsSync(absolute)).toBe(true);
 
@@ -164,6 +164,12 @@ describe('download of unusual file names', () => {
     harness.owned.ctx.dbh.sqlite
       .prepare('UPDATE media_files SET relative_path = ? WHERE id = ?')
       .run(legacyPath, produced.id);
+
+    await harness.owned.ctx.recorder.reconcileOnBoot();
+    const taskRemoval = await harness.app.inject({
+      method: 'DELETE', url: `/api/tasks/${taskId}`, headers: auth(adminToken),
+    });
+    expect(taskRemoval.statusCode).toBe(204);
 
     const ticketResponse = await harness.app.inject({
       method: 'POST',
@@ -179,10 +185,38 @@ describe('download of unusual file names', () => {
     // The fallback to `<downloads>/<userId>/<taskId>/<name>` is what rescues it.
     expect(download.statusCode).toBe(200);
     expect(download.rawPayload.byteLength).toBe(2048);
+
+    const fileRemoval = await harness.app.inject({
+      method: 'DELETE', url: `/api/files/${produced.id}`, headers: auth(adminToken),
+    });
+    expect(fileRemoval.statusCode).toBe(204);
+    expect(fs.existsSync(absolute)).toBe(false);
   }, 40_000);
 });
 
 describe('DELETE /api/tasks/:id — file handling', () => {
+  it('keeps the task and media record when the output directory cannot be removed', async () => {
+    const { taskId, produced } = await runTaskToCompletion(adminToken, 'Locked File');
+    const absolute = absolutePathOf(produced);
+    const storage = harness.owned.ctx.storage;
+    const original = storage.removeDirectory.bind(storage);
+    const remove = vi.spyOn(storage, 'removeDirectory').mockImplementation(async (dir) =>
+      dir === path.dirname(absolute) ? { freedBytes: 0, removed: false } : original(dir),
+    );
+    try {
+      const response = await harness.app.inject({
+        method: 'DELETE', url: `/api/tasks/${taskId}?deleteFiles=true`, headers: auth(adminToken),
+      });
+      expect(response.statusCode).toBe(500);
+      expect(fs.existsSync(absolute)).toBe(true);
+      expect(harness.owned.ctx.dbh.sqlite.prepare('SELECT is_deleted FROM media_files WHERE id = ?')
+        .get(produced.id)).toEqual({ is_deleted: 0 });
+      expect(harness.owned.ctx.dbh.sqlite.prepare('SELECT id FROM tasks WHERE id = ?')
+        .get(taskId)).toEqual({ id: taskId });
+    } finally {
+      remove.mockRestore();
+    }
+  }, 40_000);
   it('removes the task only, keeping the produced file and its library row', async () => {
     const { taskId, produced } = await runTaskToCompletion(adminToken, 'Keep This File');
 

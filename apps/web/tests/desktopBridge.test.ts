@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   __resetDesktopBridgeForTests,
+  desktopFiles,
   desktopServers,
   desktopSettings,
   isDesktop,
@@ -107,6 +108,13 @@ beforeEach(() => {
 afterEach(() => {
   delete window.streamForgeDesktop;
   __resetDesktopBridgeForTests();
+});
+
+it('does not confuse a native save failure with cancelling the dialog', async () => {
+  const chooseSaveFile = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('IPC failed'));
+  installBridge({ chooseSaveFile });
+  await expect(desktopFiles.chooseSaveFile('晚间新闻.mp4')).resolves.toBeNull();
+  await expect(desktopFiles.chooseSaveFile('晚间新闻.mp4')).rejects.toThrow('IPC failed');
 });
 
 describe('desktopSettings', () => {

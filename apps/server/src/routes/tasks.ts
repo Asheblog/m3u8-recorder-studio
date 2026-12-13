@@ -1,6 +1,4 @@
 import type { FastifyPluginAsync } from 'fastify';
-import fsp from 'node:fs/promises';
-import path from 'node:path';
 import { and, eq, sql } from 'drizzle-orm';
 import {
   BatchCreateTasksSchema,
@@ -23,7 +21,6 @@ import { assertCustomProxyPermission, assertEgressAllowed } from '../security/eg
 import { requireUser } from '../security/rbac.js';
 import { SsrfError } from '../security/ssrf.js';
 import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
-import { sanitizeStoredFileName } from '../services/storage.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
 
 /**
@@ -59,6 +56,7 @@ const PatchTaskSchema = z
   .strict();
 
 const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts) => {
+  const deletingTasks = new Set<string>();
   const { ctx } = opts;
 
   /* ---------------------------------------------------------------------- */
@@ -511,6 +509,8 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .get();
     if (!row) throw new AppError('NOT_FOUND', 'Task not found');
 
+    if (deletingTasks.has(id)) throw new AppError('CONFLICT', 'Task deletion in progress');
+
     if (row.status === 'running' || row.status === 'muxing' || row.status === 'queued') {
       throw new AppError('CONFLICT', 'Task is already active; stop it before retrying');
     }
@@ -521,6 +521,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .set({
         status: 'queued',
         progress: 0,
+        isLive: false,
         downloadedBytes: 0,
         totalBytes: null,
         speedBytesPerSecond: null,
@@ -563,86 +564,51 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       .get();
     if (!row) throw new AppError('NOT_FOUND', 'Task not found');
 
-    // Stop first: deleting under a live process would orphan the tree.
-    if (row.status === 'running' || row.status === 'muxing') {
-      await ctx.recorder.stopTask(id, 'delete');
-    }
-
-    let deletedFiles = 0;
-    const relatedFiles = ctx.dbh.db
-      .select()
-      .from(mediaFiles)
-      .where(and(eq(mediaFiles.taskId, id), eq(mediaFiles.isDeleted, false)))
-      .all();
-
-    if (deleteFiles) {
-      for (const file of relatedFiles) {
-        ctx.tickets.revokeForFile(file.id);
-        const candidates = new Set<string>();
-        try {
-          candidates.add(ctx.storage.resolveStoredFile(file.relativePath));
-        } catch {
-          /* legacy/invalid relative path: fall back to the physical name below */
-        }
-        try {
-          candidates.add(
-            path.join(
-              ctx.storage.userTaskDownloadDir(file.userId, id),
-              sanitizeStoredFileName(file.name),
-            ),
-          );
-        } catch {
-          /* ignore */
-        }
-        for (const candidate of candidates) {
-          try {
-            await fsp.rm(candidate, { force: true });
-            deletedFiles += 1;
-          } catch {
-            /* a missing or locked file must not abort the delete */
-          }
-        }
+    if (deletingTasks.has(id)) throw new AppError('CONFLICT', 'Task deletion in progress');
+    deletingTasks.add(id);
+    try {
+      // Cancel queued tasks as well: cleanup awaits filesystem I/O, during which
+      // the queue could otherwise start a recorder in the directory being swept.
+      if (row.status === 'running' || row.status === 'muxing' || row.status === 'queued') {
+        await ctx.recorder.stopTask(id, deleteFiles ? 'delete' : 'user');
       }
 
-      // Sweep the whole task download directory: it can also hold leftovers such
-      // as a pre-mux `.ts` next to the final `.mp4`.
-      try {
-        await fsp.rm(ctx.storage.userTaskDownloadDir(row.userId, id), {
-          recursive: true,
-          force: true,
-        });
-      } catch {
-        /* best effort */
+      const scratch = await ctx.storage.removeDirectory(ctx.storage.userTaskTempPath(user.id, id));
+      let removedBytes = 0;
+      let mediaRecords = 0;
+      if (deleteFiles) {
+        if (!scratch.removed) throw new AppError('INTERNAL_ERROR', 'Could not remove recording segments');
+        const output = await ctx.storage.removeDirectory(ctx.storage.userTaskDownloadPath(user.id, id));
+        if (!output.removed) throw new AppError('INTERNAL_ERROR', 'Could not remove recording files');
+        removedBytes = output.freedBytes;
       }
 
-      if (relatedFiles.length > 0) {
-        ctx.dbh.db
-          .update(mediaFiles)
-          .set({ isDeleted: true, updatedAt: nowIso() })
-          .where(and(eq(mediaFiles.taskId, id), eq(mediaFiles.isDeleted, false)))
-          .run();
-      }
+      ctx.dbh.db.transaction((tx) => {
+        if (deleteFiles) {
+          const ownedFiles = and(eq(mediaFiles.taskId, id), eq(mediaFiles.userId, user.id), eq(mediaFiles.isDeleted, false));
+          const relatedFiles = tx.select({ id: mediaFiles.id }).from(mediaFiles).where(ownedFiles).all();
+          for (const file of relatedFiles) ctx.tickets.revokeForFile(file.id);
+          mediaRecords = tx.update(mediaFiles).set({ isDeleted: true, updatedAt: nowIso() })
+            .where(ownedFiles).run().changes;
+        }
+        tx.delete(tasks).where(eq(tasks.id, id)).run();
+      });
+      ctx.recorder.forgetLogs(id);
+      ctx.hub.dropTaskSubscriptions(id);
+      if (deleteFiles) ctx.recorder.recalcUserUsage(user.id);
+
+      ctx.audit.record({
+        userId: user.id,
+        username: user.username,
+        action: 'task.deleted',
+        targetType: 'task',
+        targetId: id,
+        details: { deleteFiles, removedBytes, mediaRecords },
+        ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
+      });
+    } finally {
+      deletingTasks.delete(id);
     }
-
-    ctx.dbh.db.delete(tasks).where(eq(tasks.id, id)).run();
-    ctx.recorder.forgetLogs(id);
-    ctx.hub.dropTaskSubscriptions(id);
-
-    await ctx.storage.removeDirectory(ctx.storage.userTaskTempDir(user.id, id)).catch(() => undefined);
-
-    if (deleteFiles) {
-      ctx.recorder.recalcUserUsage(user.id);
-    }
-
-    ctx.audit.record({
-      userId: user.id,
-      username: user.username,
-      action: 'task.deleted',
-      targetType: 'task',
-      targetId: id,
-      details: { deleteFiles, deletedFiles, mediaRecords: relatedFiles.length },
-      ipAddress: clientIp(request.headers as Record<string, unknown>, request.ip),
-    });
 
     return reply.code(204).send();
   });

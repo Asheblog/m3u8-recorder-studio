@@ -255,9 +255,7 @@ export interface StreamForgeDesktopBridge {
    * Native "Save as…" dialog for a finished recording.
    *
    * Returns the chosen directory and file name, or `null` when the user cancels.
-   * The chosen directory is remembered by the main process so the subsequent
-   * `downloadToLocal` may write there even though it is outside the default
-   * archive folder.
+   * The main process approves only the selected file for the next download.
    */
   chooseSaveFile(defaultFileName?: string | null): Promise<SaveFileChoice | null>;
   detectLocalPlayers(): Promise<LocalPlayerAvailability>;

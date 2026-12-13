@@ -13,7 +13,7 @@ import { AppError } from '../lib/errors.js';
 import { nowIso } from '../lib/time.js';
 import { requireUser } from '../security/rbac.js';
 import { toMediaFile } from '../services/mappers.js';
-import { mimeTypeFor, sanitizeStoredFileName } from '../services/storage.js';
+import { mimeTypeFor } from '../services/storage.js';
 import { clientIp } from '../services/audit.js';
 
 /**
@@ -177,44 +177,20 @@ const fileRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
 
     const { file, ticketHash } = ctx.tickets.resolve(ticket);
 
-    const candidates: string[] = [];
+    let absolutePath: string;
     try {
-      candidates.push(ctx.storage.resolveStoredFile(file.relativePath));
+      absolutePath = ctx.storage.resolveMediaFile(file);
     } catch {
       throw new AppError('NOT_FOUND', 'File path is invalid');
     }
-    // Legacy rows were stored with an over-eager sanitiser that rewrote spaces,
-    // parentheses and CJK characters, so `relativePath` may not match the file
-    // the recorder actually produced. Fall back to the physical file name.
-    if (file.taskId) {
-      try {
-        candidates.push(
-          path.join(
-            ctx.storage.userTaskDownloadDir(file.userId, file.taskId),
-            sanitizeStoredFileName(file.name),
-          ),
-        );
-      } catch {
-        /* ignore: the primary candidate is still attempted below */
-      }
-    }
-
-    let absolutePath = candidates[0] as string;
-    let stat: fs.Stats | null = null;
-    for (const candidate of candidates) {
-      try {
-        const candidateStat = await fsp.stat(candidate);
-        if (candidateStat.isFile() && candidateStat.size > 0) {
-          absolutePath = candidate;
-          stat = candidateStat;
-          break;
-        }
-      } catch {
-        /* try the next candidate */
-      }
-    }
-    if (stat === null) {
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(absolutePath);
+    } catch {
       throw new AppError('NOT_FOUND', 'File is no longer on disk');
+    }
+    if (!stat.isFile() || stat.size <= 0) {
+      throw new AppError('NOT_FOUND', 'File is empty or not a regular file');
     }
 
     // Range negotiation happens **before** any content header is set: once
@@ -296,10 +272,9 @@ const fileRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     ctx.tickets.revokeForFile(file.id);
 
     try {
-      const absolutePath = ctx.storage.resolveStoredFile(file.relativePath);
+      const absolutePath = ctx.storage.resolveMediaFile(file);
       await fsp.rm(absolutePath, { force: true });
-      const dir = absolutePath.slice(0, Math.max(0, absolutePath.lastIndexOf('/')));
-      if (dir.length > 0) await fsp.rmdir(dir).catch(() => undefined);
+      await fsp.rmdir(path.dirname(absolutePath)).catch(() => undefined);
     } catch {
       /* the DB row still gets soft-deleted */
     }

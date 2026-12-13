@@ -78,7 +78,7 @@ interface UserWithGroupRow {
   groupCanUseProxy: boolean | null;
 }
 
-function loadUser(dbh: DbHandle, userId: string): AuthenticatedUser | null {
+export function loadUser(dbh: DbHandle, userId: string): AuthenticatedUser | null {
   const row = dbh.sqlite
     .prepare(
       `SELECT u.id, u.username, u.role, u.status, u.is_active AS isActive, u.email,

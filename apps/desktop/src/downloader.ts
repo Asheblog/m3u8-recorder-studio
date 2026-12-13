@@ -12,7 +12,7 @@
  * - The suggested file name is sanitized and the resolved path is re-validated
  *   against the archive directory (`paths.ts`): no traversal, no absolute
  *   paths, no writes outside the user-chosen folder.
- * - Partial downloads are written to `<name>.part` and only renamed on success,
+ * - Partial downloads use a unique sibling `.part` file and are only renamed on success,
  *   so a cancelled transfer can never masquerade as a finished recording.
  */
 
@@ -120,12 +120,12 @@ export class DownloadManager {
   }
 
   /**
-   * Download a ticketed file to the local archive directory.
+   * Download to the archive, or to an exact path approved by the native save dialog.
    *
    * @throws {Error} for an invalid URL, an unwritable directory, an HTTP error
    *   status, or an interrupted transfer (partial `.part` file is removed).
    */
-  public async download(request: DownloadRequest): Promise<DownloadResult> {
+  public async download(request: DownloadRequest, approvedSavePath?: string): Promise<DownloadResult> {
     const url = buildTicketUrl(request);
     const parsedUrl = new URL(url);
 
@@ -137,20 +137,25 @@ export class DownloadManager {
     }
 
     const settings = this.options.getSettings();
-    const targetDir = request.saveDir ?? resolveDownloadDir(settings, true);
+    const targetDir = approvedSavePath
+      ? path.dirname(approvedSavePath)
+      : request.saveDir ?? resolveDownloadDir(settings, true);
     mkdirSync(targetDir, { recursive: true });
 
-    const suggestedName = suggestFileName(request.fileName, parsedUrl);
-    const finalPath = uniqueTargetPath(
+    const finalPath = approvedSavePath ?? uniqueTargetPath(
       targetDir,
-      suggestedName,
+      suggestFileName(request.fileName, parsedUrl),
       (candidate) => existsSync(candidate) || this.reservedPaths.has(pathKey(candidate)),
     );
+    if (this.reservedPaths.has(pathKey(finalPath))) {
+      throw new Error('A download to this file is already in progress.');
+    }
     this.reservedPaths.add(pathKey(finalPath));
-    const partPath = `${finalPath}.part`;
+    const id = randomUUID();
+    const partPath = path.join(targetDir, `.${id}.part`);
 
     const download: ActiveDownload = {
-      id: randomUUID(),
+      id,
       fileName: path.basename(finalPath),
       request: null,
       abortController: new AbortController(),

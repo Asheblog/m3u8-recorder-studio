@@ -51,7 +51,7 @@ setTimeout(() => {
     fs.mkdirSync(saveDir, { recursive: true });
     const target = path.join(saveDir, saveName + '.mp4');
     fs.writeFileSync(target, Buffer.alloc(2048, 7));
-    console.log('INFO: muxing with ffmpeg started');
+    console.log('12:34:56.789 WARN : Muxing to ' + target);
     console.log('Vid 1280x720 | 4.0MB / 4.0MB (100.0%) 1.0MB/s');
     console.log('INFO: done');
     process.exit(0);
@@ -191,7 +191,11 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 console.log('INFO: downloading forever');
-setInterval(() => console.log('Vid 1280x720 | 1.0MB / 9.9MB (10.0%) 0.5MB/s'),
+const live = args[0].endsWith('/live-stream.m3u8');
+if (live) console.log('12:34:56.789 WARN : Live stream found');
+const frame = live ? 'Vid 1280x720 | 1.0MB / 1.0MB (100.0%) 0.5MB/s'
+  : 'Vid 1280x720 | 1.0MB / 9.9MB (10.0%) 0.5MB/s';
+setInterval(() => console.log(frame),
   200);
 `;
 

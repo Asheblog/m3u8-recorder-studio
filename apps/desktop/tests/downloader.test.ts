@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -175,6 +175,21 @@ describe('DownloadManager.download', () => {
 
     expect(second.savedPath).not.toBe(first.savedPath);
     expect(second.fileName).toBe('dup (1).mp4');
+  });
+
+  it('uses the exact native Save As path after the user confirms replacing it', async () => {
+    const manager = makeManager();
+    const chosen = path.join(archiveDir, '片段..重命名 (1).mp4');
+    writeFileSync(chosen, 'old recording');
+    writeFileSync(chosen + '.part', 'unrelated file');
+    const result = await manager.download({
+      url: `${baseUrl}/file/ok`,
+      fileName: path.basename(chosen),
+    }, chosen);
+
+    expect(result.savedPath).toBe(chosen);
+    expect(readFileSync(chosen)).toEqual(PAYLOAD);
+    expect(readFileSync(chosen + '.part', 'utf8')).toBe('unrelated file');
   });
 
   it('keeps concurrent downloads of the same name apart', async () => {

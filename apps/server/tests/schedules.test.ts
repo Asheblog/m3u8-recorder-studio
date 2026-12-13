@@ -14,6 +14,7 @@ import {
   createHarness,
   createUserAndLogin,
   login,
+  waitFor,
   type TestHarness,
 } from './helpers/harness.js';
 
@@ -239,6 +240,43 @@ const DAILY_BODY = {
 };
 
 describe('/api/schedules CRUD', () => {
+  it('enforces the task proxy permission on create and edit', async () => {
+    const headers = auth(userToken);
+    const options = { customProxy: 'http://93.184.215.14:8080' };
+    const rejected = await harness.app.inject({ method: 'POST', url: '/api/schedules', headers, payload: { ...DAILY_BODY, options } });
+    expect(rejected.statusCode).toBe(403);
+    const created = await harness.app.inject({ method: 'POST', url: '/api/schedules', headers, payload: DAILY_BODY });
+    const edited = await harness.app.inject({ method: 'PATCH', url: '/api/schedules/' + created.json().id, headers, payload: { options } });
+    expect(edited.statusCode).toBe(403);
+  });
+
+  it('rejects an enabled one-time schedule in the past, including when re-enabled', async () => {
+    const headers = auth(userToken);
+    const payload = { ...DAILY_BODY, scheduleType: 'once', runAt: '2020-01-01T00:00:00.000Z' };
+    const rejected = await harness.app.inject({ method: 'POST', url: '/api/schedules', headers, payload });
+    expect(rejected.statusCode).toBe(400);
+    const paused = await harness.app.inject({ method: 'POST', url: '/api/schedules', headers, payload: { ...payload, enabled: false } });
+    expect(paused.statusCode).toBe(201);
+    const edited = await harness.app.inject({ method: 'PATCH', url: '/api/schedules/' + paused.json().id, headers, payload: { enabled: true } });
+    expect(edited.statusCode).toBe(400);
+  });
+
+  it('keeps a due occurrence when only the schedule name changes', async () => {
+    const headers = auth(userToken);
+    const created = await harness.app.inject({ method: 'POST', url: '/api/schedules', headers, payload: DAILY_BODY });
+    const { id } = created.json();
+    const due = '2020-01-01T00:00:00.000Z';
+    harness.owned.ctx.dbh.db.update(scheduledRecordings).set({ nextRunAt: due }).where(eq(scheduledRecordings.id, id)).run();
+    const edited = await harness.app.inject({ method: 'PATCH', url: '/api/schedules/' + id, headers, payload: { name: 'renamed' } });
+    expect(edited.json().nextRunAt).toBe(due);
+    harness.owned.ctx.dbh.db.delete(scheduledRecordings).where(eq(scheduledRecordings.id, id)).run();
+  });
+
+  it('skips a non-existent wall-clock time on the DST gap day', () => {
+    expect(computeNextRunAt({ scheduleType: 'daily', timeOfDay: '02:30', timezone: 'America/New_York' }, new Date('2026-03-08T00:00:00Z')))
+      .toBe('2026-03-09T06:30:00.000Z');
+  });
+
   it('creates, lists, updates and deletes a schedule', async () => {
     const created = await harness.app.inject({
       method: 'POST',
@@ -374,6 +412,8 @@ describe('POST /api/schedules/:id/run-now', () => {
     expect(body.task?.title).toContain('立即执行测试');
     // The run length is translated into the recorder's own cap format.
     expect(body.task?.options.liveRecordLimit).toBe('00:01:00');
+    await waitFor(() => harness.owned.ctx.dbh.db.select().from(scheduledRecordings)
+      .where(eq(scheduledRecordings.id, id)).get()?.lastStatus === 'success');
 
     await harness.app.inject({
       method: 'DELETE',

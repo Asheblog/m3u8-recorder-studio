@@ -11,11 +11,12 @@ export function cn(...values: Array<string | false | null | undefined>): string 
 export { formatBytes, formatDuration, maskUrl } from '@m3u8-studio/shared';
 
 /** `2025-01-05 14:03` in the user's locale, or `—`. */
-export function formatDateTime(iso: string | null | undefined): string {
+export function formatDateTime(iso: string | null | undefined, timeZone?: string): string {
   if (iso === null || iso === undefined || iso === '') return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';
   return new Intl.DateTimeFormat('zh-CN', {
+    timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

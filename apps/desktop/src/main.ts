@@ -55,7 +55,7 @@ import {
 } from './tlsPolicy.js';
 import { DownloadManager, type DownloadProgressEvent } from './downloader.js';
 import { detectLocalPlayers, openWithLocalPlayer } from './player.js';
-import { assertPathInsideAnyDir } from './paths.js';
+import { assertPathInsideAnyDir, sanitizeFileName } from './paths.js';
 import { isAllowedNavigation } from './navigation.js';
 import type {
   DesktopPlatformInfo,
@@ -119,8 +119,8 @@ function loadAppIcon(): Electron.NativeImage {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
-/** Folders the user explicitly chose in this session's native save dialog. */
-const approvedSaveDirs = new Set<string>();
+/** Paths explicitly approved by the native save dialog, usable once. */
+const approvedSavePaths = new Set<string>();
 /** Show the "minimised to tray" hint at most once per launch. */
 let trayHintShown = false;
 
@@ -207,10 +207,6 @@ function allowedPathRoots(): string[] {
   const roots = [defaultDownloadDir(), app.getPath('userData')];
   const configured = config.settings.downloadDir;
   if (configured && path.isAbsolute(configured)) roots.unshift(configured);
-  // A folder the user picked in the native "Save as…" dialog for this session.
-  // Without it, "下载 → 另存为" could never write outside the default archive
-  // folder because `assertPathInsideAnyDir` would reject the target.
-  roots.push(...approvedSaveDirs);
   return roots;
 }
 
@@ -784,38 +780,26 @@ function registerIpcHandlers(): void {
    * Native "Save as…" for a finished recording.
    *
    * The renderer passes only a *suggested* name; the real path comes back from the
-   * OS dialog, and its directory is whitelisted for this session so the follow-up
-   * `download:start` may write there.
+   * OS dialog, and only that exact path is approved for the follow-up download.
    */
   handle<[unknown], { saveDir: string; fileName: string } | null>(
     IPC.dialogSaveFile,
     async (defaultFileName) => {
-      const suggested =
-        typeof defaultFileName === 'string' && defaultFileName.trim().length > 0
-          ? defaultFileName.trim()
-          : 'recording';
-      // Never trust a path from the renderer: keep the base name only, and strip
-      // the characters Windows forbids in a file name (including control chars).
-      // eslint-disable-next-line no-control-regex -- control chars are exactly what we strip
-      const safeName = path.basename(suggested).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
-
+      const suggestedName = sanitizeFileName(typeof defaultFileName === 'string' ? defaultFileName : '');
+      const options = {
+        title: '保存录制文件',
+        defaultPath: path.join(currentDownloadDir(true), suggestedName),
+        buttonLabel: '保存',
+      };
       const result =
         mainWindow && !mainWindow.isDestroyed()
-          ? await dialog.showSaveDialog(mainWindow, {
-              title: '保存录制文件',
-              defaultPath: path.join(currentDownloadDir(true), safeName || 'recording'),
-              buttonLabel: '保存',
-            })
-          : await dialog.showSaveDialog({
-              title: '保存录制文件',
-              defaultPath: path.join(currentDownloadDir(true), safeName || 'recording'),
-              buttonLabel: '保存',
-            });
+          ? await dialog.showSaveDialog(mainWindow, options)
+          : await dialog.showSaveDialog(options);
       if (result.canceled || !result.filePath) return null;
 
-      const saveDir = path.dirname(result.filePath);
-      approvedSaveDirs.add(saveDir);
-      return { saveDir, fileName: path.basename(result.filePath) };
+      const chosenPath = path.resolve(result.filePath);
+      approvedSavePaths.add(chosenPath);
+      return { saveDir: path.dirname(chosenPath), fileName: path.basename(chosenPath) };
     },
   );
 
@@ -843,6 +827,14 @@ function registerIpcHandlers(): void {
     const fileName = requireString(raw.fileName, 'fileName', 512);
 
     const ticket = typeof raw.ticket === 'string' ? raw.ticket : null;
+    const openWhenDone = raw.openWhenDone === true;
+    if (typeof raw.saveDir === 'string' && path.isAbsolute(raw.saveDir) &&
+        typeof raw.fileName === 'string' && path.basename(raw.fileName) === raw.fileName) {
+      const selected = path.join(raw.saveDir, raw.fileName);
+      if (approvedSavePaths.delete(selected)) {
+        return requireDownloads().download({ url, fileName, ticket, openWhenDone }, selected);
+      }
+    }
     const requestedDir =
       typeof raw.saveDir === 'string' && raw.saveDir.trim().length > 0
         ? raw.saveDir.trim()
@@ -861,7 +853,7 @@ function registerIpcHandlers(): void {
       fileName,
       ticket,
       saveDir: requestedDir,
-      openWhenDone: raw.openWhenDone === true,
+      openWhenDone,
     };
 
     return requireDownloads().download(payload);

@@ -68,16 +68,8 @@ export type TaskPhase = 'live-open' | 'live-limited' | 'muxing' | 'vod';
 
 export function taskPhase(task: TaskRecord): TaskPhase {
   if (task.status === 'muxing') return 'muxing';
-  const limit = task.options.liveRecordLimit;
-  const hasLimit = limit !== undefined && limit !== null && limit !== '';
-  // `liveRealTimeMerge` must be *explicitly* true: an ordinary VOD task leaves it
-  // undefined, and treating "not false" as live would hide its real percentage.
-  const live = task.options.liveRealTimeMerge === true || hasLimit;
-  if (!live) return 'vod';
-  if (!hasLimit) {
-    return task.status === 'running' ? 'live-open' : 'vod';
-  }
-  return 'live-limited';
+  if (task.status !== 'running' || task.isLive !== true) return 'vod';
+  return parseLimitSeconds(task.options.liveRecordLimit) === null ? 'live-open' : 'live-limited';
 }
 
 /** Parse `HH:MM:SS` or plain seconds into seconds; `null` when unbounded. */
@@ -88,7 +80,7 @@ export function parseLimitSeconds(limit: string | undefined): number | null {
     const seconds = Number(trimmed);
     return seconds > 0 ? seconds : null;
   }
-  const match = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(trimmed);
+  const match = /^(\d{1,2}):([0-5]\d):([0-5]\d)$/.exec(trimmed);
   if (match === null) return null;
   const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
   return seconds > 0 ? seconds : null;
@@ -118,7 +110,8 @@ export function phaseHint(task: TaskRecord, model: TaskRowModel, nowMs: number):
   }
   if (phase === 'live-open') {
     const elapsed = formatElapsed((nowMs - Date.parse(task.startedAt ?? task.createdAt)) / 1000);
-    return `已录 ${elapsed} · 实时合并，停止即保存`;
+    const saveHint = task.options.liveRealTimeMerge === true ? ' · 实时合并，停止即保存' : '';
+    return `已录 ${elapsed}${saveHint}`;
   }
   if (phase === 'live-limited') {
     const limit = parseLimitSeconds(task.options.liveRecordLimit);
@@ -142,7 +135,8 @@ function estimateEta(task: TaskRecord): number | null {
 }
 
 export function buildTaskRowModel(task: TaskRecord, liveSize?: string): TaskRowModel {
-  const live = liveSize ?? getFileSizeLabel(task.id);
+  const isActive = task.status === 'running' || task.status === 'muxing';
+  const live = isActive ? liveSize ?? getFileSizeLabel(task.id) : undefined;
   return {
     task,
     title: taskDisplayTitle(task.title, task.url),
@@ -154,7 +148,7 @@ export function buildTaskRowModel(task: TaskRecord, liveSize?: string): TaskRowM
         : formatBytes(task.downloadedBytes)),
     progress: clampPercent(task.progress),
     etaSeconds: estimateEta(task),
-    isActive: task.status === 'running' || task.status === 'muxing',
+    isActive,
     canRetry: task.status === 'failed' || task.status === 'cancelled',
     canStop: task.status === 'running' || task.status === 'queued' || task.status === 'muxing',
     canDelete: task.status !== 'running' && task.status !== 'muxing',

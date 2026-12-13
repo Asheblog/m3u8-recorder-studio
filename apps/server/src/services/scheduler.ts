@@ -5,13 +5,17 @@ import { scheduledRecordings, taskPresets, type ScheduledRecordingRow } from '..
 import type { AuditService } from './audit.js';
 import {
   ScheduledRecordingSchema,
+  utcFromWallClock,
+  wallClockIn,
   type RecordingOptions,
   type ScheduleType,
 } from '@m3u8-studio/shared';
 import { parseOptions } from './mappers.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
-import { assertEgressAllowed } from '../security/egressGuard.js';
+import { assertCustomProxyPermission, assertEgressAllowed } from '../security/egressGuard.js';
+import { loadUser } from '../security/rbac.js';
+import { AppError } from '../lib/errors.js';
 import { SsrfError } from '../security/ssrf.js';
 import type { RecorderManager } from '../engine/recorderManager.js';
 import type { SettingsService } from './settings.js';
@@ -59,84 +63,6 @@ export function isValidTimezone(timezone: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Wall-clock fields of an instant, as seen in `timezone`. */
-interface WallClock {
-  year: number;
-  month: number; // 1-12
-  day: number; // 1-31
-  hour: number; // 0-23
-  minute: number; // 0-59
-  /** 0 = Sunday .. 6 = Saturday (matches the shared `WeekdaySchema`). */
-  weekday: number;
-}
-
-const WEEKDAY_INDEX: Record<string, number> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-};
-
-/**
- * Read the wall clock in `timezone`.
- *
- * `Intl.DateTimeFormat` has no direct "give me the UTC offset" API, so the offset
- * is derived by formatting the same instant as if it were UTC and comparing the
- * two — this is the standard, DST-correct technique.
- */
-export function wallClockIn(timestamp: Date, timezone: string): WallClock {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    hour12: false,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-  });
-  const parts = formatter.formatToParts(timestamp);
-  const pick = (type: string): string => parts.find((part) => part.type === type)?.value ?? '';
-  const hour = Number(pick('hour'));
-  return {
-    year: Number(pick('year')),
-    month: Number(pick('month')),
-    day: Number(pick('day')),
-    // `hour12: false` can yield "24" at midnight in some ICU versions.
-    hour: hour === 24 ? 0 : hour,
-    minute: Number(pick('minute')),
-    weekday: WEEKDAY_INDEX[pick('weekday')] ?? new Date(timestamp).getUTCDay(),
-  };
-}
-
-/** Minutes a zone is ahead of UTC at the given instant. */
-function zoneOffsetMinutes(timestamp: Date, timezone: string): number {
-  const wall = wallClockIn(timestamp, timezone);
-  const asUtc = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
-  const truncated = Math.floor(timestamp.getTime() / MINUTE_MS) * MINUTE_MS;
-  return Math.round((asUtc - truncated) / MINUTE_MS);
-}
-
-/**
- * Convert a wall-clock time in `timezone` back to the matching UTC instant.
- *
- * Two passes: the first estimate may land on the wrong side of a DST boundary, so
- * the offset is re-measured at the estimate and applied once more.
- */
-export function utcFromWallClock(
-  wall: { year: number; month: number; day: number; hour: number; minute: number },
-  timezone: string,
-): Date {
-  const guess = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute);
-  const firstOffset = zoneOffsetMinutes(new Date(guess), timezone);
-  const adjusted = guess - firstOffset * MINUTE_MS;
-  const secondOffset = zoneOffsetMinutes(new Date(adjusted), timezone);
-  return new Date(guess - secondOffset * MINUTE_MS);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -253,13 +179,13 @@ export function computeNextRunAt(input: NextRunInput, fromDate: Date = new Date(
       const dayAnchor = new Date(
         Date.UTC(startWall.year, startWall.month - 1, startWall.day + dayOffset, 12, 0),
       );
-      const wall = wallClockIn(dayAnchor, timezone);
+      const wall = { year: dayAnchor.getUTCFullYear(), month: dayAnchor.getUTCMonth() + 1, day: dayAnchor.getUTCDate(), weekday: dayAnchor.getUTCDay() };
       if (weekly && !days.has(wall.weekday)) continue;
       const candidate = utcFromWallClock(
         { year: wall.year, month: wall.month, day: wall.day, hour, minute },
         timezone,
       );
-      if (candidate.getTime() >= startMs) return candidate.toISOString();
+      if (candidate !== null && candidate.getTime() >= startMs) return candidate.toISOString();
     }
     return null;
   }
@@ -283,7 +209,7 @@ export function computeNextRunAt(input: NextRunInput, fromDate: Date = new Date(
     const dayAnchor = new Date(
       Date.UTC(startWall.year, startWall.month - 1, startWall.day + dayOffset, 12, 0),
     );
-    const wall = wallClockIn(dayAnchor, timezone);
+    const wall = { year: dayAnchor.getUTCFullYear(), month: dayAnchor.getUTCMonth() + 1, day: dayAnchor.getUTCDate(), weekday: dayAnchor.getUTCDay() };
     if (!cron.months.has(wall.month)) continue;
     if (dayRestricted) {
       // Standard cron semantics: when both day fields are restricted, either match
@@ -303,7 +229,7 @@ export function computeNextRunAt(input: NextRunInput, fromDate: Date = new Date(
           { year: wall.year, month: wall.month, day: wall.day, hour, minute },
           timezone,
         );
-        if (candidate.getTime() >= startMs) return candidate.toISOString();
+        if (candidate !== null && candidate.getTime() >= startMs) return candidate.toISOString();
       }
     }
   }
@@ -405,20 +331,23 @@ export class ScheduleManager {
     const now = options.now ?? new Date();
 
     if (!manual) {
+      if (this.stopped || row.nextRunAt === null) return false;
       const nextRunAt =
         row.scheduleType === 'once'
           ? null
           : computeNextRunAt(parseScheduleRow(row), now);
-      this.deps.dbh.db
+      const claimed = this.deps.dbh.db
         .update(scheduledRecordings)
         .set({
           // A one-off run disables itself once fired.
-          isEnabled: row.scheduleType === 'once' ? false : row.isEnabled,
+          isEnabled: nextRunAt !== null,
           nextRunAt,
           updatedAt: nowIso(),
         })
-        .where(eq(scheduledRecordings.id, row.id))
+        .where(and(eq(scheduledRecordings.id, row.id), eq(scheduledRecordings.nextRunAt, row.nextRunAt),
+          eq(scheduledRecordings.isEnabled, true), eq(scheduledRecordings.updatedAt, row.updatedAt)))
         .run();
+      if (claimed.changes === 0) return false;
     }
 
     // `durationSeconds` is a NOT NULL integer column, so `Number()` is always
@@ -431,19 +360,29 @@ export class ScheduleManager {
       ),
     );
 
+    const recordingOptions = this.buildOptions(row, durationSeconds);
+    const allowPrivate = this.deps.settings.get().iptvAllowPrivateProxy;
     try {
       await assertEgressAllowed(
-        { url: row.url, customProxy: parseOptions(row.optionsJson).customProxy },
-        this.deps.settings.get().iptvAllowPrivateProxy === true,
+        { url: row.url, customProxy: recordingOptions.customProxy },
+        allowPrivate,
       );
     } catch (error) {
       if (!(error instanceof SsrfError)) throw error;
-      this.recordFailure(row, `目标地址被安全策略拒绝：${error.reason}`);
+      if (!this.stopped) this.recordFailure(row, `目标地址被安全策略拒绝：${error.reason}`);
       return false;
     }
 
+    if (this.stopped) return false;
+    const current = this.deps.dbh.db.select().from(scheduledRecordings).where(eq(scheduledRecordings.id, row.id)).get();
+    if (!current || current.url !== row.url || current.optionsJson !== row.optionsJson || current.presetId !== row.presetId ||
+      (!manual && row.scheduleType !== 'once' && !current.isEnabled)) return false;
     try {
-      const options = this.buildOptions(row, durationSeconds);
+      const owner = loadUser(this.deps.dbh, row.userId);
+      if (!owner || !owner.isActive || owner.status !== 'approved') {
+        throw new AppError('FORBIDDEN', 'Schedule owner can no longer record');
+      }
+      assertCustomProxyPermission(recordingOptions.customProxy, owner.canUseProxy, allowPrivate);
       const title = `${row.name}-${timestampLabel(now, row.timezone)}`;
       const { task } = this.deps.recorder.enqueue({
         userId: row.userId,
@@ -452,7 +391,7 @@ export class ScheduleManager {
         groupId: row.groupId,
         presetId: row.presetId,
         autoStart: true,
-        options,
+        options: recordingOptions,
       });
 
       this.deps.dbh.db
@@ -487,6 +426,7 @@ export class ScheduleManager {
       return true;
     } catch (error) {
       this.recordFailure(row, (error as Error).message);
+      if (manual && error instanceof AppError && error.code === 'FORBIDDEN') throw error;
       return false;
     }
   }

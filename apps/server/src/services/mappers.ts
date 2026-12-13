@@ -106,6 +106,7 @@ export function toTaskRecord(row: TaskRow): TaskRecord {
     title: row.title ?? null,
     groupId: row.groupId ?? null,
     status: row.status,
+    isLive: row.isLive,
     progress: Math.min(100, Math.max(0, num(row.progress))),
     speedBytesPerSecond: numOrNull(row.speedBytesPerSecond),
     downloadedBytes: num(row.downloadedBytes),

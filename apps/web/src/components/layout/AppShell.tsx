@@ -14,7 +14,7 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { LogOut, Server, ShieldCheck } from 'lucide-react';
+import { LogOut, Server } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 import { isDesktop } from '@/lib/desktopBridge';
@@ -116,7 +116,7 @@ export function AppShell({ children }: AppShellProps): React.JSX.Element {
           {mobileOverflowItems(isAdmin).length > 0 ? (
             <div>
               <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--text-muted)]">
-                管理
+                功能
               </p>
               <ul className="flex flex-col gap-1">
                 {mobileOverflowItems(isAdmin).map((item) => {
@@ -133,7 +133,6 @@ export function AppShell({ children }: AppShellProps): React.JSX.Element {
                       >
                         <Icon size={15} />
                         <span className="flex-1">{item.label}</span>
-                        <ShieldCheck size={12} className="text-[var(--text-muted)]" />
                       </button>
                     </li>
                   );

@@ -12,8 +12,8 @@ import { scheduledRecordings, taskGroups, taskPresets, tasks } from '../db/schem
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
-import { assertEgressAllowed } from '../security/egressGuard.js';
-import { requireAdminUser, requireUser } from '../security/rbac.js';
+import { assertCustomProxyPermission, assertEgressAllowed } from '../security/egressGuard.js';
+import { loadUser, requireAdminUser, requireUser } from '../security/rbac.js';
 import { SsrfError } from '../security/ssrf.js';
 import { clientIp } from '../services/audit.js';
 import { parseOptions, toScheduledRecording, toTaskRecord } from '../services/mappers.js';
@@ -92,6 +92,7 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
     });
     if (shapeError !== null) throw new AppError('VALIDATION_FAILED', shapeError);
 
+    let customProxy = payload.options.customProxy;
     if (payload.presetId) {
       const preset = ctx.dbh.db
         .select()
@@ -102,6 +103,7 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
       if (preset.userId !== null && preset.userId !== user.id) {
         throw new AppError('NOT_FOUND', 'Preset not found');
       }
+      customProxy ??= parseOptions(preset.optionsJson).customProxy;
     }
 
     if (payload.groupId) {
@@ -113,10 +115,12 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
       if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
     }
 
+    const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy;
+    assertCustomProxyPermission(customProxy, user.canUseProxy, allowPrivate);
     try {
       await assertEgressAllowed(
-        { url: payload.url, customProxy: payload.options.customProxy },
-        ctx.settings.get().iptvAllowPrivateProxy === true,
+        { url: payload.url, customProxy },
+        allowPrivate,
       );
     } catch (error) {
       assertUrlAllowedOrThrow(error);
@@ -134,6 +138,9 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
           timezone: payload.timezone,
         })
       : null;
+    if (payload.enabled && nextRunAt === null) {
+      throw new AppError('VALIDATION_FAILED', 'No future occurrence for this schedule');
+    }
 
     ctx.dbh.db
       .insert(scheduledRecordings)
@@ -245,29 +252,31 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
     const nextUrl = patch.url ?? existing.url;
     // Re-check the effective proxy: if only the URL changes, the proxy stored on
     // the row must still be validated against the new target's policy.
-    const effectiveProxy =
+    let effectiveProxy =
       patch.options !== undefined
         ? patch.options.customProxy
         : parseOptions(existing.optionsJson).customProxy;
-    try {
-      await assertEgressAllowed(
-        { url: nextUrl, customProxy: effectiveProxy },
-        ctx.settings.get().iptvAllowPrivateProxy === true,
-      );
-    } catch (error) {
-      assertUrlAllowedOrThrow(error);
-    }
 
-    if (patch.presetId !== undefined && patch.presetId !== null) {
+    const presetId = patch.presetId === undefined ? existing.presetId : patch.presetId;
+    if (presetId !== null) {
       const preset = ctx.dbh.db
         .select()
         .from(taskPresets)
-        .where(eq(taskPresets.id, patch.presetId))
+        .where(eq(taskPresets.id, presetId))
         .get();
-      if (!preset) throw new AppError('NOT_FOUND', 'Preset not found');
-      if (preset.userId !== null && preset.userId !== user.id) {
+      if ((!preset && patch.presetId !== undefined) || (preset?.userId && preset.userId !== existing.userId)) {
         throw new AppError('NOT_FOUND', 'Preset not found');
       }
+      if (preset) effectiveProxy ??= parseOptions(preset.optionsJson).customProxy;
+    }
+
+    const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy;
+    const owner = existing.userId === user.id ? user : loadUser(ctx.dbh, existing.userId);
+    assertCustomProxyPermission(effectiveProxy, owner?.canUseProxy === true, allowPrivate);
+    try {
+      await assertEgressAllowed({ url: nextUrl, customProxy: effectiveProxy }, allowPrivate);
+    } catch (error) {
+      assertUrlAllowedOrThrow(error);
     }
 
     if (patch.groupId !== undefined && patch.groupId !== null) {
@@ -279,10 +288,17 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
       if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
     }
 
-    const enabled = patch.enabled ?? existing.isEnabled === true;
-    const nextRunAt = enabled
+    const enabled = patch.enabled ?? existing.isEnabled;
+    const daysOfWeekJson = daysOfWeek === null ? null : JSON.stringify(daysOfWeek);
+    const timingChanged = scheduleType !== existing.scheduleType || runAt !== existing.runAt ||
+      timeOfDay !== existing.timeOfDay || daysOfWeekJson !== existing.daysOfWeekJson ||
+      cronExpr !== existing.cronExpr || timezone !== existing.timezone || enabled !== existing.isEnabled;
+    const nextRunAt = timingChanged && enabled
       ? computeNextRunAt({ scheduleType, runAt, timeOfDay, daysOfWeek, cronExpr, timezone })
       : null;
+    if (timingChanged && enabled && nextRunAt === null) {
+      throw new AppError('VALIDATION_FAILED', 'No future occurrence for this schedule');
+    }
 
     const updatedAt = nowIso();
     ctx.dbh.db
@@ -292,21 +308,13 @@ const scheduleRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, 
         ...(patch.description !== undefined ? { description: patch.description } : {}),
         ...(patch.url !== undefined ? { url: patch.url } : {}),
         ...(patch.channelId !== undefined ? { channelId: patch.channelId } : {}),
-        scheduleType,
-        runAt,
-        timeOfDay,
-        daysOfWeekJson:
-          daysOfWeek === null ? null : JSON.stringify(daysOfWeek),
-        cronExpr,
-        timezone,
+        ...(timingChanged ? { scheduleType, runAt, timeOfDay, daysOfWeekJson, cronExpr, timezone, isEnabled: enabled, nextRunAt } : {}),
         ...(patch.durationSeconds !== undefined
           ? { durationSeconds: patch.durationSeconds }
           : {}),
         ...(patch.groupId !== undefined ? { groupId: patch.groupId } : {}),
         ...(patch.presetId !== undefined ? { presetId: patch.presetId } : {}),
         ...(patch.options !== undefined ? { optionsJson: JSON.stringify(patch.options) } : {}),
-        isEnabled: enabled,
-        nextRunAt,
         updatedAt,
       })
       .where(eq(scheduledRecordings.id, existing.id))

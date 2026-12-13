@@ -13,7 +13,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { CalendarClock } from 'lucide-react';
-import type { CreateScheduledRecording, ScheduleType, ScheduledRecording } from '@m3u8-studio/shared';
+import { utcFromWallClock, wallClockIn, type CreateScheduledRecording, type ScheduleType, type ScheduledRecording } from '@m3u8-studio/shared';
 
 import { useCreateSchedule, usePresets, useTaskGroups, useUpdateSchedule } from '@/hooks/queries';
 import { cn } from '@/lib/utils';
@@ -63,7 +63,14 @@ const TIMEZONES = [
   { value: 'UTC', label: '协调世界时 (UTC)' },
 ] as const;
 
-/** `HH:MM:SS` -> seconds (used to seed the duration editor from an existing row). */
+const timezoneOptions: { value: string; label: string }[] = [
+  ...TIMEZONES,
+  ...Intl.supportedValuesOf('timeZone')
+    .filter((value) => !TIMEZONES.some((option) => option.value === value))
+    .map((value) => ({ value, label: value })),
+];
+
+/** Seconds -> HH:MM:SS. */
 function secondsToHms(seconds: number): string {
   const total = Math.max(0, Math.round(seconds));
   const h = Math.floor(total / 3600);
@@ -73,19 +80,18 @@ function secondsToHms(seconds: number): string {
 }
 
 /** ISO timestamp -> the `YYYY-MM-DDTHH:mm` a `datetime-local` input expects. */
-function isoToLocalInput(iso: string | null | undefined): string {
-  if (iso === null || iso === undefined || iso === '') return '';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
+function isoToLocalInput(iso: string, timezone: string): string {
+  const { year, month, day, hour, minute } = wallClockIn(new Date(iso), timezone);
   const pad = (value: number): string => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}`;
 }
 
 /** `datetime-local` value -> UTC ISO. */
-function localInputToIso(value: string): string | null {
-  if (value.trim().length === 0) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+function localInputToIso(value: string, timezone: string): string | null {
+  const match = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})$/.exec(value);
+  if (match === null) return null;
+  const [year, month, day, hour, minute] = match.slice(1).map(Number);
+  return utcFromWallClock({ year: year!, month: month!, day: day!, hour: hour!, minute: minute! }, timezone)?.toISOString() ?? null;
 }
 
 export function ScheduleDialog({
@@ -120,14 +126,14 @@ export function ScheduleDialog({
       setName(editing.name);
       setUrl(editing.url);
       setScheduleType(editing.scheduleType);
-      setRunAt(isoToLocalInput(editing.runAt));
+      setRunAt(editing.runAt ? isoToLocalInput(editing.runAt, editing.timezone) : '');
       setTimeOfDay(editing.timeOfDay ?? '20:00');
       setDaysOfWeek(editing.daysOfWeek !== null && editing.daysOfWeek !== undefined && editing.daysOfWeek.length > 0
         ? [...editing.daysOfWeek]
         : [1, 3, 5]);
       setCronExpr(editing.cronExpr ?? '0 20 * * *');
       setTimezone(editing.timezone || 'Asia/Shanghai');
-      setDurationMinutes(Math.max(1, Math.round(editing.durationSeconds / 60)));
+      setDurationMinutes(editing.durationSeconds / 60);
       setPresetId(editing.presetId ?? '');
       setGroupId(editing.groupId ?? '');
       setEnabled(editing.enabled);
@@ -180,7 +186,23 @@ export function ScheduleDialog({
       return;
     }
 
-    const durationSeconds = Math.max(10, Math.round(durationMinutes * 60));
+    let runAtIso: string | null = null;
+    if (scheduleType === 'once') {
+      const previousRunAt = editing?.runAt;
+      runAtIso = previousRunAt && editing.timezone === timezone && isoToLocalInput(previousRunAt, timezone) === runAt
+        ? previousRunAt
+        : localInputToIso(runAt, timezone);
+      if (runAtIso === null || (enabled && (editing?.enabled !== true || runAtIso !== previousRunAt) && Date.parse(runAtIso) <= Date.now())) {
+        toast.warning('请选择此时区中有效的执行时间，启用时须晚于当前时间');
+        return;
+      }
+    }
+    if (scheduleType === 'weekly' && daysOfWeek.length === 0) {
+      toast.warning('请至少选择一个执行日');
+      return;
+    }
+
+    const durationSeconds = Math.round(durationMinutes * 60);
     const payload: CreateScheduledRecording = {
       name: trimmedName,
       url: trimmedUrl,
@@ -194,9 +216,9 @@ export function ScheduleDialog({
         : editing?.channelId !== null && editing?.channelId !== undefined
           ? { channelId: editing.channelId }
           : {}),
-      ...(presetId === '' ? {} : { presetId }),
-      ...(groupId === '' ? {} : { groupId }),
-      ...(scheduleType === 'once' ? { runAt: localInputToIso(runAt) } : {}),
+      presetId: presetId || null,
+      groupId: groupId || null,
+      ...(scheduleType === 'once' ? { runAt: runAtIso } : {}),
       ...(scheduleType === 'daily' || scheduleType === 'weekly' ? { timeOfDay } : {}),
       ...(scheduleType === 'weekly' ? { daysOfWeek } : {}),
       ...(scheduleType === 'cron' ? { cronExpr: cronExpr.trim() } : {}),
@@ -286,7 +308,9 @@ export function ScheduleDialog({
           <Field label="时区" htmlFor="schedule-tz" hint="时间按此时区解释。">
             <Select
               id="schedule-tz"
-              options={[...TIMEZONES]}
+              options={timezoneOptions.some((option) => option.value === timezone)
+                ? timezoneOptions
+                : [...timezoneOptions, { value: timezone, label: timezone }]}
               value={timezone}
               onChange={(event) => setTimezone(event.target.value)}
             />
@@ -383,21 +407,23 @@ export function ScheduleDialog({
                 </button>
               );
             })}
-            <span className="ml-1 flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
+            <label className="ml-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-[var(--text-muted)]">
               自定义
-              <Input
-                type="number"
-                min={1}
-                max={720}
-                value={durationMinutes}
-                onChange={(event) => {
-                  const parsed = Number(event.target.value);
-                  setDurationMinutes(Number.isFinite(parsed) ? Math.min(720, Math.max(1, parsed)) : 60);
-                }}
-                className="h-[28px] w-[74px] text-center"
-              />
+              <span className="w-[74px]">
+                <Input
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={durationMinutes}
+                  onChange={(event) => {
+                    const parsed = Number(event.target.value);
+                    setDurationMinutes(Number.isFinite(parsed) ? Math.min(720, Math.max(1, parsed)) : 60);
+                  }}
+                  className="h-[28px] text-center"
+                />
+              </span>
               分钟
-            </span>
+            </label>
           </div>
         </Field>
 

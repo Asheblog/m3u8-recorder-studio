@@ -8,7 +8,7 @@ import type { RecordingOptions, TaskRecord, TaskStatus } from '@m3u8-studio/shar
 import { formatBytes } from '@m3u8-studio/shared';
 
 import type { DbHandle } from '../db/client.js';
-import { mediaFiles, tasks } from '../db/schema.js';
+import { mediaFiles, scheduledRecordings, tasks } from '../db/schema.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
@@ -55,8 +55,8 @@ interface RunningTask {
   lastEmittedLineCount: number;
   sizePollTimer: NodeJS.Timeout | null;
   readonly liveMerge: boolean;
-  /** True when the source is a live stream (implies real-time merging). */
-  readonly isLive: boolean;
+  /** First live-stream notice for this attempt, not process startup. */
+  liveStartedAt: number | null;
   /** Cap for a limited live recording, in seconds; `null` = unlimited. */
   readonly liveLimitSeconds: number | null;
   readonly closed: Promise<void>;
@@ -119,7 +119,8 @@ const TRANSFER_RE = /(\d+(?:\.\d+)?)\s*([KMGT]?i?B)\s*\/\s*(\d+(?:\.\d+)?)\s*([K
  * earlier, looser test matched the start banner (`ffmpeg` appears in the
  * command echo) and marked every task as muxing immediately.
  */
-const MERGE_START_RE = /\b(?:muxing\s+(?:to|into)|muxing\s+with|remuxing|merging\s+(?:to|into)|start(?:ed|ing)?\s+mux)\b/i;
+const MERGE_START_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+Muxing to\s/;
+const LIVE_START_RE = /^\d{2}:\d{2}:\d{2}\.\d{3}\s+WARN\s*:\s+Live stream found\s*$/;
 /** Minimum speed delta worth a websocket frame (~256 KiB/s). */
 const SPEED_EMIT_STEP_BYTES = 256 * 1024;
 
@@ -507,8 +508,10 @@ export class RecorderManager {
       .update(tasks)
       .set({
         status: 'running',
+        isLive: false,
         progress: 0,
         downloadedBytes: 0,
+        totalBytes: null,
         errorCode: null,
         errorMessage: null,
         startedAt,
@@ -550,9 +553,7 @@ export class RecorderManager {
       lastEmittedLineCount: 0,
       sizePollTimer: null,
       liveMerge: args.includes('--live-real-time-merge'),
-      isLive:
-        args.includes('--live-real-time-merge') ||
-        (options.liveRecordLimit !== undefined && options.liveRealTimeMerge !== false),
+      liveStartedAt: null,
       liveLimitSeconds: parseDurationToSeconds(options.liveRecordLimit),
       closed,
       closing: false,
@@ -595,7 +596,6 @@ export class RecorderManager {
       this.kickScheduleSoon();
     });
 
-    this.startSizePolling(entry, taskId);
     return true;
   }
 
@@ -685,6 +685,8 @@ export class RecorderManager {
     let downloaded: number | null = null;
     let total: number | null = null;
     let sawMuxing = false;
+    const liveStartedAt = entry.liveStartedAt === null && lines.some((line) => LIVE_START_RE.test(line)) ? Date.now() : null;
+    if (liveStartedAt !== null) entry.liveStartedAt = liveStartedAt;
 
     for (const line of lines) {
       const percent = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(line);
@@ -710,16 +712,18 @@ export class RecorderManager {
 
     const patch: Record<string, unknown> = { updatedAt: nowIso() };
     if (speed !== null) patch.speedBytesPerSecond = speed;
-    if (downloaded !== null) patch.downloadedBytes = downloaded;
-    if (total !== null && total > 0) patch.totalBytes = total;
-
-    // A live stream has no total size: never show the engine's fake 100%.
-    const elapsedSeconds = Math.max(0, (Date.now() - entry.startedAt) / 1000);
-    if (entry.isLive) {
-      if (entry.liveLimitSeconds !== null && entry.liveLimitSeconds > 0) {
-        progress = Math.min(100, (elapsedSeconds / entry.liveLimitSeconds) * 100);
-      } else {
+    if (entry.liveStartedAt === null) {
+      if (downloaded !== null) patch.downloadedBytes = downloaded;
+      if (total !== null && total > 0) patch.totalBytes = total;
+    } else {
+      // Live renderer percentages describe a segment batch, not the recording.
+      progress = null;
+      if (liveStartedAt !== null) {
+        patch.isLive = true;
+        patch.downloadedBytes = 0;
+        patch.totalBytes = null;
         progress = 0;
+        this.startSizePolling(entry, liveStartedAt);
       }
     }
     if (progress !== null) patch.progress = Math.round(progress);
@@ -743,7 +747,7 @@ export class RecorderManager {
       const currentSpeed = speed ?? lastSpeed;
       const speedChanged =
         speed !== null && Math.abs(currentSpeed - lastSpeed) >= SPEED_EMIT_STEP_BYTES;
-      if (nextStatus !== null || currentProgress !== lastProgress || speedChanged) {
+      if (liveStartedAt !== null || nextStatus !== null || currentProgress !== lastProgress || speedChanged) {
         this.lastEmittedProgress.set(taskId, currentProgress);
         if (speed !== null) this.lastEmittedSpeed.set(taskId, speed);
         this.emitTaskUpdate(taskId);
@@ -763,57 +767,42 @@ export class RecorderManager {
    * probed first and the temp segment directory is used as a fallback, so a
    * figure is available from the first polling tick.
    */
-  private startSizePolling(entry: RunningTask, taskId: string): void {
-    const stop = (): void => {
-      if (entry.sizePollTimer) {
-        clearInterval(entry.sizePollTimer);
-        entry.sizePollTimer = null;
-      }
+  private startSizePolling(entry: RunningTask, liveStartedAt: number): void {
+    const { taskId, userId, liveLimitSeconds } = entry;
+    const { storage } = this.deps;
+    const outputPath = storage.userTaskDownloadPath(userId, taskId);
+    const tempPath = storage.userTaskTempPath(userId, taskId);
+    const active = (): boolean =>
+      !this.disposed && !entry.closing && entry.status === 'running' && this.running.get(taskId) === entry;
+    const schedule = (): void => {
+      entry.sizePollTimer = setTimeout(() => {
+        void poll();
+      }, SIZE_POLL_INTERVAL_MS).unref();
     };
-    entry.sizePollTimer = setInterval(() => {
-      void (async () => {
-        try {
-          const row = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-          if (!row || row.status === 'completed' || row.status === 'failed' || row.status === 'cancelled') {
-            stop();
-            return;
-          }
+    const poll = async (): Promise<void> => {
+      if (!active()) return;
+      const size = await storage.directorySize(outputPath) || await storage.directorySize(tempPath);
+      if (!active()) return;
 
-          let size = 0;
-          const dir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
-          // Measure the whole directory, not `fileName`: with a live real-time
-          // merge the engine streams into `<name>.ts` and only muxes to `.mp4`
-          // at the end, so probing the final name reads 0 for the entire run.
-          size = await this.deps.storage.directorySize(dir);
-          if (size === 0) {
-            const tempDir = this.deps.storage.userTaskTempDir(row.userId, taskId);
-            size = await this.deps.storage.directorySize(tempDir);
-          }
-          if (size <= 0) return;
-
-          const previous = row.downloadedBytes ?? 0;
-          if (size !== previous) {
-            this.dbh.db
-              .update(tasks)
-              .set({ downloadedBytes: size, updatedAt: nowIso() })
-              .where(eq(tasks.id, taskId))
-              .run();
-            this.emitTaskUpdate(taskId);
-          }
-
-          this.deps.hub?.broadcastToTaskSubscribers(taskId, {
-            type: 'file_size_update',
-            taskId,
-            fileSizeBytes: size,
-            formattedSize: formatBytes(size),
-          });
-        } catch {
-          /* polling is best-effort */
-        }
-      })();
-    }, SIZE_POLL_INTERVAL_MS);
-    entry.sizePollTimer.unref?.();
-    this.running.set(taskId, entry);
+      const row = this.requireTaskRow(taskId);
+      const elapsedSeconds = Math.max(0, (Date.now() - liveStartedAt) / 1000);
+      const progress = liveLimitSeconds === null
+        ? 0
+        : Math.min(99, Math.floor(elapsedSeconds / liveLimitSeconds * 100));
+      const downloadedBytes = size || row.downloadedBytes;
+      if (downloadedBytes !== row.downloadedBytes || progress !== row.progress) {
+        this.dbh.db.update(tasks).set({ downloadedBytes, progress, updatedAt: nowIso() })
+          .where(eq(tasks.id, taskId)).run();
+        this.emitTaskUpdate(taskId);
+      }
+      if (size > 0) {
+        this.deps.hub?.broadcastToTaskSubscribers(taskId, {
+          type: 'file_size_update', taskId, fileSizeBytes: size, formattedSize: formatBytes(size),
+        });
+      }
+      schedule();
+    };
+    schedule();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -829,7 +818,7 @@ export class RecorderManager {
     if (this.disposed) return;
     const { taskId } = entry;
     entry.closing = true;
-    if (entry.sizePollTimer) clearInterval(entry.sizePollTimer);
+    if (entry.sizePollTimer) clearTimeout(entry.sizePollTimer);
     this.lastEmittedProgress.delete(taskId);
     this.lastEmittedSpeed.delete(taskId);
     try {
@@ -861,8 +850,7 @@ export class RecorderManager {
     // A concurrent delete can take priority while the output probe is pending.
     const reason = entry.stopReason;
     if (reason !== null) {
-      if (reason === 'delete') await this.deps.storage.removeDirectory(saveDir);
-      if ((reason === 'user' || reason === 'admin') && entry.liveMerge && produced !== undefined) {
+      if ((reason === 'user' || reason === 'admin') && entry.liveStartedAt !== null && entry.liveMerge && produced !== undefined) {
         this.finalizeProducedFile(taskId, row, produced);
       } else if (!this.disposed) {
         this.finishTask(taskId, row.userId, 'cancelled', {
@@ -964,6 +952,7 @@ export class RecorderManager {
 
     this.emitTaskUpdate(taskId);
     this.log(`[recorder] task ${taskId} completed: ${relativePath} (${formatBytes(produced.size)})`);
+    this.recordScheduleOutcome(taskId, 'success', null, finishedAt);
     this.deps.audit.record({
       userId: row.userId,
       action: 'task.completed',
@@ -1098,6 +1087,7 @@ export class RecorderManager {
 
     this.emitTaskUpdate(taskId);
 
+    this.recordScheduleOutcome(taskId, status === 'failed' ? 'failed' : status === 'completed' ? 'success' : 'skipped', extra.errorMessage, finishedAt);
     if (status === 'failed') {
       this.deps.audit.record({
         userId,
@@ -1110,6 +1100,11 @@ export class RecorderManager {
     void this.deps.storage
       .removeDirectory(this.deps.storage.userTaskTempDir(userId, taskId))
       .catch(() => undefined);
+  }
+
+  private recordScheduleOutcome(taskId: string, status: 'success' | 'failed' | 'skipped', lastError: string | null, updatedAt: string): void {
+    this.dbh.db.update(scheduledRecordings).set({ lastStatus: status, lastError, updatedAt })
+      .where(eq(scheduledRecordings.lastTaskId, taskId)).run();
   }
 
   /** Cancel every task of a task-group. Returns how many were affected. */
@@ -1207,17 +1202,11 @@ export class RecorderManager {
     // Wipe scratch trees that no live task owns.
     const cleanedTemp = await this.deps.storage.cleanTemp((id) => this.isRunning(id));
 
-    // Recompute usage for every user so the quota view is truthful after a crash.
-    const userIds = this.dbh.sqlite.prepare(`SELECT id FROM users`).all() as Array<{ id: string }>;
-    for (const user of userIds) {
-      this.recalcUserUsage(user.id);
-    }
-
     // Drop rows whose file vanished from disk (manual deletion).
     const fileRows = this.dbh.db.select().from(mediaFiles).where(eq(mediaFiles.isDeleted, false)).all();
     for (const file of fileRows) {
       try {
-        const full = this.deps.storage.resolveStoredFile(file.relativePath);
+        const full = this.deps.storage.resolveMediaFile(file);
         if (!fs.existsSync(full)) {
           this.dbh.db
             .update(mediaFiles)
@@ -1232,6 +1221,12 @@ export class RecorderManager {
           .where(eq(mediaFiles.id, file.id))
           .run();
       }
+    }
+
+    // Recompute usage for every user so the quota view is truthful after a crash.
+    const userIds = this.dbh.sqlite.prepare(`SELECT id FROM users`).all() as Array<{ id: string }>;
+    for (const user of userIds) {
+      this.recalcUserUsage(user.id);
     }
 
     if (failedTasks > 0 || cleanedTemp.removedDirs > 0) {
@@ -1282,7 +1277,7 @@ export class RecorderManager {
       this.scheduleTimer = null;
     }
     for (const entry of this.running.values()) {
-      if (entry.sizePollTimer) clearInterval(entry.sizePollTimer);
+      if (entry.sizePollTimer) clearTimeout(entry.sizePollTimer);
     }
     this.running.clear();
     this.logs.clear();

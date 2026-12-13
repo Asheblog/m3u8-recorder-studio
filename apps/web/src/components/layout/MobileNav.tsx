@@ -109,7 +109,7 @@ export function MobileTabBar({ isAdmin }: MobileTabBarProps): React.JSX.Element 
   );
 }
 
-/** Admin entry that does not fit in the 4-tab bar; lives in the mobile menu. */
+/** Destinations in the mobile menu rather than the tab bar. */
 export function mobileOverflowItems(isAdmin: boolean) {
   return navItemsFor(isAdmin).filter((item) => item.mobile !== true);
 }

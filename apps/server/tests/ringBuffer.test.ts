@@ -142,6 +142,19 @@ describe('LogRingBuffer', () => {
     expect(logs.toArray()).toEqual(['Vid 1280x720 5.0MB']);
   });
 
+  it('emits a repaint frame immediately even when there is no newline', () => {
+    const logs = new LogRingBuffer();
+    expect(logs.appendChunk('Vid 10.0MB\u001b[1')).toEqual([]);
+    expect(logs.appendChunk('A\u001b[2KVid 20.0MB')).toEqual(['Vid 10.0MB']);
+    expect(logs.flush()).toEqual(['Vid 20.0MB']);
+  });
+
+  it('does not deduplicate warnings that mention recording or a percentage', () => {
+    const logs = new LogRingBuffer();
+    const warning = 'WARN Recording reached 90% of its storage quota';
+    expect(logs.appendChunk(`${warning}\n${warning}\n`)).toEqual([warning, warning]);
+  });
+
   it('splits glued Vid/Aud/Sub progress blocks', () => {
     const logs = new LogRingBuffer({ capacity: 20 });
     logs.appendChunk(

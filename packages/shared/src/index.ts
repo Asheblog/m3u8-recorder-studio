@@ -249,6 +249,7 @@ export type {
 /* -------------------------------------------------------------------------- */
 
 export { formatBytes, formatDuration, maskLogLine, maskUrl } from './utils/format.js';
+export { utcFromWallClock, wallClockIn } from './utils/wallClock.js';
 export {
   DEFAULT_FILE_NAME,
   MAX_FILE_NAME_LENGTH,

@@ -1067,7 +1067,7 @@ const adminRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opt
       .get();
     if (!file) throw new AppError('NOT_FOUND', 'File not found');
 
-    const absolutePath = ctx.storage.resolveStoredFile(file.relativePath);
+    const absolutePath = ctx.storage.resolveMediaFile(file);
     await fsp.rm(absolutePath, { force: true });
     ctx.tickets.revokeForFile(file.id);
     await fsp.rmdir(path.dirname(absolutePath)).catch(() => undefined);

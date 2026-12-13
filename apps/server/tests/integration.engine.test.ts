@@ -1,4 +1,5 @@
 import dns from 'node:dns';
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -20,6 +21,81 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await harness.close();
+});
+
+describe('recording progress', () => {
+  it.each([
+    { stream: 'live-stream', options: {}, live: true, limited: false },
+    { stream: 'live-stream', options: { liveRecordLimit: '00:01:00', liveRealTimeMerge: false }, live: true, limited: true },
+    { stream: 'vod', options: { liveRealTimeMerge: true }, live: false, limited: false },
+  ])('uses engine detection and disk size only for live sources ($stream, limited=$limited)', async ({ stream, options, live, limited }) => {
+    const running = await createHarness({ hangingRecorder: true });
+    try {
+      const session = await login(running.app, 'admin', running.adminPassword);
+      const { recorder, storage } = running.owned.ctx;
+      const { task } = recorder.enqueue({ userId: session.userId, url: 'https://93.184.215.14/' + stream + '.m3u8', options });
+      const getTask = async () => (await running.app.inject({
+        method: 'GET', url: '/api/tasks/' + task.id, headers: auth(session.accessToken),
+      })).json();
+      await waitFor(() => recorder.getLogLines(task.id).some((line) => line.startsWith('Vid ')));
+      const initial = await getTask();
+      expect(initial).toMatchObject({ isLive: live, status: 'running' });
+      if (limited) expect(initial.progress).toBeLessThan(100);
+      else expect(initial.progress).toBe(live ? 0 : 10);
+
+      // Live size comes from the temp segments when the final directory is empty.
+      const dir = storage.userTaskTempDir(session.userId, task.id);
+      fs.writeFileSync(dir + '/segment.ts', Buffer.alloc(4096));
+      if (live) {
+        await waitFor(async () => (await getTask()).downloadedBytes === 4096, 5_000);
+        const update = await getTask();
+        expect(update.totalBytes).toBeNull();
+        if (limited) expect(update.progress).toBeGreaterThan(0);
+        else expect(update.progress).toBe(0);
+      } else {
+        expect((await getTask()).downloadedBytes).toBe(1024 * 1024);
+      }
+    } finally {
+      await running.close();
+    }
+  }, 15_000);
+
+  it('does not overwrite the final byte count when an in-flight live size scan finishes after stop', async () => {
+    const running = await createHarness({ hangingRecorder: true });
+    try {
+      const session = await login(running.app, 'admin', running.adminPassword);
+      const { recorder, storage } = running.owned.ctx;
+      const { task } = recorder.enqueue({
+        userId: session.userId, url: 'https://93.184.215.14/live-stream.m3u8', options: { liveRealTimeMerge: true },
+      });
+      const dir = storage.userTaskDownloadPath(session.userId, task.id);
+      const directorySize = storage.directorySize.bind(storage);
+      let entered = false;
+      let release!: (size: number) => void;
+      const pending = new Promise<number>((resolve) => { release = resolve; });
+      const scan = vi.spyOn(storage, 'directorySize').mockImplementation((path) => {
+        if (path !== dir) return directorySize(path);
+        entered = true;
+        return pending;
+      });
+      try {
+        await waitFor(() => entered, 5_000);
+        fs.writeFileSync(dir + '/partial.ts', Buffer.alloc(4096));
+        await recorder.stopTask(task.id);
+        release(512);
+        await pending;
+        const result = await running.app.inject({
+          method: 'GET', url: '/api/tasks/' + task.id, headers: auth(session.accessToken),
+        });
+        expect(result.json()).toMatchObject({ status: 'completed', progress: 100, downloadedBytes: 4096 });
+      } finally {
+        release(512);
+        scan.mockRestore();
+      }
+    } finally {
+      await running.close();
+    }
+  }, 15_000);
 });
 
 describe('concurrency limits', () => {

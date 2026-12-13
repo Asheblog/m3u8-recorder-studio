@@ -482,17 +482,14 @@ export const desktopFiles = {
   /**
    * Ask the OS for a target location (native "Save as…" dialog).
    *
-   * Returns `null` in a plain browser, on cancel, and when the bridge predates
-   * this method — callers should fall back to a normal browser download.
+   * Returns `null` only when the user cancels. Call from the desktop download flow.
    */
   async chooseSaveFile(defaultFileName?: string | null): Promise<SaveFileChoice | null> {
     const bridge = requireBridge();
-    if (bridge === null || typeof bridge.chooseSaveFile !== 'function') return null;
-    try {
-      return await bridge.chooseSaveFile(defaultFileName ?? null);
-    } catch {
-      return null;
+    if (bridge === null || typeof bridge.chooseSaveFile !== 'function') {
+      throw new Error('当前客户端不支持另存为，请更新桌面客户端后重试。');
     }
+    return bridge.chooseSaveFile(defaultFileName ?? null);
   },
 
   /**
