@@ -435,7 +435,10 @@ export async function assertHostAllowed(
     }
   }
 
-  const preferred = addresses[0]!;
+  // Prefer a validated IPv4 address on dual-stack hosts so IPv4-only Docker
+  // bridge networks do not fail with `ENETUNREACH` when DNS returns AAAA first.
+  // Every returned address has already passed the policy checks above.
+  const preferred = addresses.find((entry) => entry.family === 4) ?? addresses[0]!;
   return { hostname: bare, address: preferred.address, family: preferred.family === 6 ? 6 : 4 };
 }
 

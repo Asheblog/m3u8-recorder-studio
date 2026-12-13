@@ -1,0 +1,229 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { parseM3uPlaylist, parseTxtPlaylist } from '../src/routes/iptv.js';
+import * as ssrf from '../src/security/ssrf.js';
+
+import { auth, createHarness, login, type TestHarness } from './helpers/harness.js';
+
+/**
+ * Regression coverage for the real-world IPTV playlist import failures:
+ *
+ *  - `https://live.zbds.top/tv/iptv4.m3u` repeats the same `tvg-id` dozens of
+ *    times, so a naive `externalId = tvg-id` import aborts the whole refresh
+ *    transaction with `SQLITE_CONSTRAINT_UNIQUE` (surfaced to the UI as
+ *    `Failed to fetch or import the playlist`, HTTP 502).
+ *  - `tvg-id=""` / `tvg-logo=""` used to leak empty strings into the DB.
+ *  - TXT playlists reuse URLs and use `<group>,#genre#` headers.
+ */
+
+const join = (...lines: string[]): string => lines.join('\n');
+
+describe('parseM3uPlaylist', () => {
+  it('deduplicates repeated tvg-id values so every channel keeps a unique externalId', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-1 综合',
+      'http://a.example/cctv1.m3u8',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-2 财经',
+      'http://a.example/cctv2.m3u8',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-3 综艺',
+      'http://a.example/cctv3.m3u8',
+    );
+    const channels = parseM3uPlaylist(content);
+    expect(channels).toHaveLength(3);
+    const ids = channels.map((channel) => channel.externalId);
+    expect(new Set(ids).size).toBe(3);
+    // The first occurrence keeps the raw tvg-id so re-syncs stay stable.
+    expect(ids[0]).toBe('1');
+    // Every channel is preserved (no rows dropped to satisfy the index).
+    expect(channels.map((channel) => channel.name)).toEqual([
+      'CCTV-1 综合',
+      'CCTV-2 财经',
+      'CCTV-3 综艺',
+    ]);
+  });
+
+  it('deduplicates an exact duplicate row (same tvg-id and same URL)', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="dup",镜像频道',
+      'http://a.example/same.m3u8',
+      '#EXTINF:-1 tvg-id="dup",镜像频道',
+      'http://a.example/same.m3u8',
+    );
+    const channels = parseM3uPlaylist(content);
+    expect(channels).toHaveLength(2);
+    expect(new Set(channels.map((channel) => channel.externalId)).size).toBe(2);
+  });
+
+  it('normalises empty attributes to null instead of empty strings', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="" tvg-logo="" group-title="",无属性频道',
+      'http://a.example/blank.m3u8',
+    );
+    const [channel] = parseM3uPlaylist(content);
+    expect(channel).toBeDefined();
+    expect(channel!.tvgId).toBeNull();
+    expect(channel!.logoUrl).toBeNull();
+    expect(channel!.groupTitle).toBeNull();
+    // Falls back to a deterministic URL-hash id, never the empty string.
+    expect(channel!.externalId).toMatch(/^ch_/);
+  });
+
+  it('drops non-http(s) and relative logos but keeps valid https logos', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="js" tvg-logo="javascript:alert(1)",JS Logo',
+      'http://a.example/js.m3u8',
+      '#EXTINF:-1 tvg-id="data" tvg-logo="data:image/png;base64,AAAA",Data Logo',
+      'http://a.example/data.m3u8',
+      '#EXTINF:-1 tvg-id="rel" tvg-logo="/relative.png",Rel Logo',
+      'http://a.example/rel.m3u8',
+      '#EXTINF:-1 tvg-id="ok" tvg-logo="https://cdn.example/logo.png",Ok Logo',
+      'http://a.example/ok.m3u8',
+    );
+    const channels = parseM3uPlaylist(content);
+    const byId = new Map(channels.map((channel) => [channel.tvgId, channel.logoUrl]));
+    expect(byId.get('js')).toBeNull();
+    expect(byId.get('data')).toBeNull();
+    expect(byId.get('rel')).toBeNull();
+    expect(byId.get('ok')).toBe('https://cdn.example/logo.png');
+  });
+
+  it('parses group-title and channel names that contain commas', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="c1" group-title="A, B",Channel 1, HD',
+      'http://a.example/c1.m3u8',
+    );
+    const [channel] = parseM3uPlaylist(content);
+    expect(channel!.groupTitle).toBe('A, B');
+    expect(channel!.name).toBe('Channel 1, HD');
+  });
+
+  it('uses #EXTGRP to populate groupTitle whether placed before or after #EXTINF', () => {
+    const content = join(
+      '#EXTM3U',
+      '#EXTGRP:央视频道',
+      '#EXTINF:-1 tvg-id="g1",CCTV-1',
+      'http://a.example/g1.m3u8',
+      '#EXTINF:-1 tvg-id="g2",湖南卫视',
+      '#EXTGRP:卫视频道',
+      'http://a.example/g2.m3u8',
+    );
+    const channels = parseM3uPlaylist(content);
+    expect(channels).toHaveLength(2);
+    expect(channels[0]!.groupTitle).toBe('央视频道');
+    expect(channels[1]!.groupTitle).toBe('卫视频道');
+  });
+
+  it('strips a leading UTF-8 BOM', () => {
+    const content = '\uFEFF#EXTM3U\n#EXTINF:-1 tvg-id="b1",BOM 频道\nhttp://a.example/b1.m3u8';
+    const channels = parseM3uPlaylist(content);
+    expect(channels).toHaveLength(1);
+    expect(channels[0]!.tvgId).toBe('b1');
+  });
+});
+
+describe('parseTxtPlaylist', () => {
+  it('recognises #genre# group headers and assigns groupTitle', () => {
+    const content = join(
+      '央视,#genre#',
+      'CCTV-1,http://a.example/cctv1.m3u8',
+      'CCTV-2,http://a.example/cctv2.m3u8',
+      '卫视,#genre#',
+      '湖南卫视,http://a.example/hunan.m3u8',
+    );
+    const channels = parseTxtPlaylist(content);
+    expect(channels.map((channel) => channel.name)).toEqual(['CCTV-1', 'CCTV-2', '湖南卫视']);
+    expect(channels.map((channel) => channel.groupTitle)).toEqual(['央视', '央视', '卫视']);
+  });
+
+  it('deduplicates repeated stream URLs', () => {
+    const content = join(
+      '央视,#genre#',
+      'CCTV-1,http://a.example/cctv1.m3u8',
+      'CCTV-1 备用,http://a.example/cctv1.m3u8',
+    );
+    const channels = parseTxtPlaylist(content);
+    expect(channels).toHaveLength(2);
+    expect(new Set(channels.map((channel) => channel.externalId)).size).toBe(2);
+  });
+});
+
+describe('IPTV refresh integration (duplicate tvg-id playlist)', () => {
+  let harness: TestHarness;
+  let adminToken: string;
+
+  beforeAll(async () => {
+    harness = await createHarness();
+    const admin = await login(harness.app, harness.adminUsername, harness.adminPassword);
+    adminToken = admin.accessToken;
+    const enabled = await harness.app.inject({
+      method: 'PATCH',
+      url: '/api/admin/settings',
+      headers: auth(adminToken),
+      payload: { iptvEnabled: true },
+    });
+    expect(enabled.statusCode).toBe(200);
+  });
+
+  afterAll(async () => {
+    await harness.close();
+  });
+
+  it('imports a playlist with duplicate tvg-id, empty attributes and duplicate URLs without a 502', async () => {
+    const source = await harness.app.inject({
+      method: 'POST',
+      url: '/api/admin/iptv-sources',
+      headers: auth(adminToken),
+      payload: { name: 'real-world dup fixture', type: 'm3u', url: 'https://live.zbds.top/tv/iptv4.m3u' },
+    });
+    expect(source.statusCode).toBe(201);
+    const { id } = source.json<{ id: string }>();
+
+    const playlist = join(
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-1 综合',
+      'http://a.example/cctv1.m3u8',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-2 财经',
+      'http://a.example/cctv2.m3u8',
+      '#EXTINF:-1 tvg-id="1" group-title="央视",CCTV-3 综艺',
+      'http://a.example/cctv3.m3u8',
+      '#EXTINF:-1 tvg-id="" tvg-logo="" group-title="",空白频道',
+      'http://a.example/blank.m3u8',
+      '#EXTINF:-1,重复频道',
+      'http://a.example/dup.m3u8',
+      '#EXTINF:-1,重复频道',
+      'http://a.example/dup.m3u8',
+    );
+
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue({
+      status: 200,
+      finalUrl: 'https://live.zbds.top/tv/iptv4.m3u',
+      headers: {},
+      body: Buffer.from(playlist),
+      truncated: false,
+    });
+    try {
+      const refreshed = await harness.app.inject({
+        method: 'POST',
+        url: '/api/iptv/sources/' + id + '/refresh',
+        headers: auth(adminToken),
+      });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json()).toMatchObject({ syncStatus: 'success', channelCount: 6 });
+
+      const channels = await harness.app.inject({
+        method: 'GET',
+        url: '/api/iptv/channels?sourceId=' + id,
+        headers: auth(adminToken),
+      });
+      expect(channels.statusCode).toBe(200);
+      expect(channels.json<unknown[]>().length).toBe(6);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+});

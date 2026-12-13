@@ -1,7 +1,8 @@
+import dns from 'node:dns';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   assertHostAllowed,
@@ -271,6 +272,44 @@ describe('assertHostAllowed', () => {
     await expect(
       assertHostAllowed('this-name-does-not-exist.invalid'),
     ).rejects.toMatchObject({ category: 'dns' });
+  });
+
+  it('prefers a validated IPv4 address on dual-stack hosts while still rejecting any private entry', async () => {
+    // `dns.promises.lookup` is overloaded; mocking the `{ all: true }` shape needs
+    // a loose handle so TypeScript does not pick the single-address overload.
+    const lookup = vi.spyOn(dns.promises, 'lookup') as unknown as {
+      mockResolvedValueOnce(value: unknown): void;
+      mockRestore(): void;
+    };
+    try {
+      // IPv6 listed first, IPv4 second — both public: must pick IPv4.
+      lookup.mockResolvedValueOnce([
+        { address: '2606:4700:4700::1111', family: 6 },
+        { address: '1.1.1.1', family: 4 },
+      ]);
+      await expect(assertHostAllowed('dualstack.example')).resolves.toEqual({
+        hostname: 'dualstack.example',
+        address: '1.1.1.1',
+        family: 4,
+      });
+
+      // IPv6-only public host: must still succeed with the IPv6 address.
+      lookup.mockResolvedValueOnce([{ address: '2606:4700:4700::1111', family: 6 }]);
+      await expect(assertHostAllowed('v6only.example')).resolves.toEqual({
+        hostname: 'v6only.example',
+        address: '2606:4700:4700::1111',
+        family: 6,
+      });
+
+      // Mixed public IPv4 + private IPv6: must still be refused (every entry checked).
+      lookup.mockResolvedValueOnce([
+        { address: 'fc00::1', family: 6 },
+        { address: '1.1.1.1', family: 4 },
+      ]);
+      await expect(assertHostAllowed('mixed.example')).rejects.toBeInstanceOf(SsrfError);
+    } finally {
+      lookup.mockRestore();
+    }
   });
 });
 

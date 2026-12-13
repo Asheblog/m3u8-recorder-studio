@@ -66,10 +66,103 @@ interface ParsedChannel {
   readonly tvgId: string | null;
 }
 
+/** Maximum length we persist for the external id column. */
+const MAX_EXTERNAL_ID_LENGTH = 256;
+/** Maximum length we persist for group / tvg id columns. */
+const MAX_LABEL_LENGTH = 128;
+/** Maximum length we persist for a logo / stream URL. */
+const MAX_URL_LENGTH = 2048;
+
+/**
+ * Produce a **guaranteed-unique** `externalId` for a channel within a single
+ * playlist import.
+ *
+ * Real-world playlists (e.g. `live.zbds.top`) reuse the same `tvg-id` many times
+ * (or emit duplicate `name,url` lines). Because `iptv_channels` has a
+ * `(source_id, external_id)` unique index, an import that reuses an id aborts the
+ * whole transaction with `SQLITE_CONSTRAINT_UNIQUE`. Every channel must therefore
+ * get its own id while still preserving the original (human-meaningful) id as the
+ * base so re-syncs stay stable where possible.
+ */
+function createUniqueExternalId(
+  seen: Set<string>,
+  preferredId: string | null,
+  url: string,
+): string {
+  const preferred = preferredId?.trim() ?? '';
+  const base =
+    preferred.length > 0
+      ? preferred.slice(0, 220)
+      : `ch_${hashString(url)}`;
+  if (!seen.has(base)) {
+    seen.add(base);
+    return base;
+  }
+  // Same tvg-id but a different URL: disambiguate with the URL hash so distinct
+  // backup streams keep their own ids.
+  const withHash = `${base}_${hashString(url)}`.slice(0, 240);
+  if (!seen.has(withHash)) {
+    seen.add(withHash);
+    return withHash;
+  }
+  // Exact duplicate (same id *and* same URL): still needs a unique row.
+  let suffix = 2;
+  for (;;) {
+    const candidate = `${withHash}_${suffix}`.slice(0, MAX_EXTERNAL_ID_LENGTH);
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      return candidate;
+    }
+    suffix += 1;
+  }
+}
+
+/**
+ * Normalise a `tvg-logo` value: only absolute `http(s)` URLs survive. Empty,
+ * relative or non-http schemes (`javascript:`, `data:`, `file:` ...) become `null`
+ * so the image proxy never receives an unusable / dangerous target.
+ */
+function sanitizeLogoUrl(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return trimmed.slice(0, MAX_URL_LENGTH);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract the display name from the part of an `#EXTINF` line that follows the
+ * leading `:` — the text after the **first comma that is outside** any
+ * double-quoted attribute value (channel names like `Channel 1, HD` and
+ * `group-title="A, B"` must not confuse the split).
+ */
+function extractExtinfDisplayName(attrs: string): string {
+  let inQuotes = false;
+  for (let i = 0; i < attrs.length; i += 1) {
+    const char = attrs[i];
+    if (char === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (char === ',' && !inQuotes) {
+      return attrs.slice(i + 1).trim();
+    }
+  }
+  return '';
+}
+
 /** Parse an extended M3U/M3U8 playlist into channels. */
 export function parseM3uPlaylist(content: string): ParsedChannel[] {
-  const lines = content.split(/\r?\n/);
+  const lines = content.replace(/^\uFEFF/, '').split(/\r?\n/);
   const channels: ParsedChannel[] = [];
+  const seenExternalIds = new Set<string>();
+  // `#EXTGRP:` can appear before or after its `#EXTINF`; carry it forward.
+  let pendingGroup: string | null = null;
   let pending: {
     name: string;
     logoUrl: string | null;
@@ -81,21 +174,42 @@ export function parseM3uPlaylist(content: string): ParsedChannel[] {
     const line = rawLine.trim();
     if (line.length === 0) continue;
 
+    if (/^#EXTGRP:/i.test(line)) {
+      const group = line.slice(line.indexOf(':') + 1).trim();
+      if (group.length > 0) {
+        const capped = group.slice(0, MAX_LABEL_LENGTH);
+        // Standard playlists put `#EXTGRP:` *after* its `#EXTINF`, so fill the
+        // pending entry first; otherwise carry it forward to the next channel.
+        if (pending !== null && pending.groupTitle === null) {
+          pending.groupTitle = capped;
+        } else {
+          pendingGroup = capped;
+        }
+      }
+      continue;
+    }
+
     if (line.startsWith('#EXTINF')) {
       const attrs = line.slice(line.indexOf(':') + 1);
       const attribute = (key: string): string | null => {
-        const match = new RegExp(`${key}="([^"]*)"`, 'i').exec(attrs);
-        return match?.[1]?.trim() ?? null;
+        const match = new RegExp(`(?:^|[\\s,])${key}="([^"]*)"`, 'i').exec(attrs);
+        const value = match?.[1]?.trim() ?? '';
+        // Never surface an empty string: `tvg-id=""` must become `null`, not `''`.
+        return value.length > 0 ? value : null;
       };
-      // The display name follows the first comma that is outside the attributes.
-      const lastComma = attrs.lastIndexOf(',');
-      const displayName = lastComma >= 0 ? attrs.slice(lastComma + 1).trim() : '';
+      const displayName = extractExtinfDisplayName(attrs);
+      const groupTitle = attribute('group-title') ?? pendingGroup;
+      const tvgId = attribute('tvg-id');
       pending = {
-        name: displayName.length > 0 ? displayName : (attribute('tvg-name') ?? '未命名频道'),
-        logoUrl: attribute('tvg-logo'),
-        groupTitle: attribute('group-title'),
-        tvgId: attribute('tvg-id'),
+        name:
+          displayName.length > 0
+            ? displayName
+            : (attribute('tvg-name') ?? '未命名频道'),
+        logoUrl: sanitizeLogoUrl(attribute('tvg-logo')),
+        groupTitle: groupTitle === null ? null : groupTitle.slice(0, MAX_LABEL_LENGTH),
+        tvgId: tvgId === null ? null : tvgId.slice(0, MAX_LABEL_LENGTH),
       };
+      pendingGroup = null;
       continue;
     }
 
@@ -104,17 +218,16 @@ export function parseM3uPlaylist(content: string): ParsedChannel[] {
     // A URL line: pair it with the preceding #EXTINF when present.
     if (!/^https?:\/\//i.test(line)) continue;
     const name = pending?.name ?? line.split('/').pop() ?? '未命名频道';
-    const externalId =
-      pending?.tvgId ?? `ch_${hashString(line)}`;
     channels.push({
-      externalId: externalId.slice(0, 256),
+      externalId: createUniqueExternalId(seenExternalIds, pending?.tvgId ?? null, line),
       name: name.slice(0, 200),
-      url: line.slice(0, 2048),
+      url: line.slice(0, MAX_URL_LENGTH),
       logoUrl: pending?.logoUrl ?? null,
-      groupTitle: pending?.groupTitle ?? null,
+      groupTitle: pending?.groupTitle ?? pendingGroup ?? null,
       tvgId: pending?.tvgId ?? null,
     });
     pending = null;
+    pendingGroup = null;
   }
 
   return channels;
@@ -123,20 +236,29 @@ export function parseM3uPlaylist(content: string): ParsedChannel[] {
 /** Parse `name,url` lines (the `txt` source type). */
 export function parseTxtPlaylist(content: string): ParsedChannel[] {
   const channels: ParsedChannel[] = [];
-  for (const rawLine of content.split(/\r?\n/)) {
+  const seenExternalIds = new Set<string>();
+  let currentGroup: string | null = null;
+  for (const rawLine of content.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line.length === 0 || line.startsWith('#')) continue;
     const parts = line.split(',');
     if (parts.length < 2) continue;
+    // Chinese TXT playlists use `<groupName>,#genre#` section headers.
+    const tail = parts[parts.length - 1]?.trim().toLowerCase() ?? '';
+    if (tail === '#genre#') {
+      const group = parts.slice(0, -1).join(',').trim();
+      currentGroup = group.length > 0 ? group.slice(0, MAX_LABEL_LENGTH) : null;
+      continue;
+    }
     const url = parts[parts.length - 1]?.trim() ?? '';
     const name = parts.slice(0, -1).join(',').trim();
     if (!/^https?:\/\//i.test(url)) continue;
     channels.push({
-      externalId: `ch_${hashString(url)}`.slice(0, 256),
+      externalId: createUniqueExternalId(seenExternalIds, null, url),
       name: (name.length > 0 ? name : url).slice(0, 200),
-      url: url.slice(0, 2048),
+      url: url.slice(0, MAX_URL_LENGTH),
       logoUrl: null,
-      groupTitle: null,
+      groupTitle: currentGroup,
       tvgId: null,
     });
   }
@@ -479,6 +601,11 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       if (!refreshed) throw new AppError('NOT_FOUND', 'IPTV source not found');
       return toIptvSource(refreshed, true);
     } catch (error) {
+      // Surface the real cause in server logs (never log credentials/proxy).
+      request.log.warn(
+        { err: error, sourceId: id, sourceType: source.type },
+        'IPTV source refresh failed',
+      );
       const message =
         error instanceof SsrfError
           ? `Blocked: ${error.reason}`
