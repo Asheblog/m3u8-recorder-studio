@@ -1,3 +1,4 @@
+import { AppError } from '../lib/errors.js';
 import { assertHostAllowed, assertUrlAllowed, SsrfError } from './ssrf.js';
 
 /**
@@ -28,6 +29,16 @@ import { assertHostAllowed, assertUrlAllowed, SsrfError } from './ssrf.js';
 
 /** Protocols `options.customProxy` may use (mirrors `CustomProxySchema`). */
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:']);
+
+/** Keep custom proxies opt-in regardless of which recording route is used. */
+export function assertCustomProxyPermission(customProxy: unknown, canUseProxy: boolean, allowPrivate: boolean): void {
+  if (customProxy !== undefined && !canUseProxy && !allowPrivate) {
+    throw new AppError(
+      'FORBIDDEN',
+      'Your user group is not allowed to use a custom proxy; ask an administrator to enable it',
+    );
+  }
+}
 
 /**
  * Validate a recording URL. Throws {@link SsrfError} for a policy violation; a

@@ -64,6 +64,7 @@ export const queryKeys = {
     sources: ['iptv', 'sources'] as const,
     channels: (params: Record<string, unknown> = {}) => ['iptv', 'channels', params] as const,
     channelGroups: (params: Record<string, unknown> = {}) => ['iptv', 'groups', params] as const,
+    streamTicket: (channelId: string | null) => ['iptv', 'stream-ticket', channelId] as const,
     access: ['iptv', 'access'] as const,
   },
   files: {

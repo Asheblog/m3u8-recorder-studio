@@ -47,6 +47,8 @@ extraResources:
     to: web-dist
     filter:
       - '**/*'
+  - from: resources/icon.png
+    to: icon.png
 
 win:
   target:

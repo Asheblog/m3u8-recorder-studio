@@ -394,6 +394,18 @@ export function useIptvChannels(
   });
 }
 
+export function useIptvStreamTicket(channelId: string | null): UseQueryResult<string> {
+  return useQuery({
+    queryKey: queryKeys.iptv.streamTicket(channelId),
+    queryFn: ({ signal }) => iptvApi.streamProxyUrl(channelId!, signal),
+    enabled: channelId !== null,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+}
+
 export function useIptvChannelGroups(
   params: NonNullable<Parameters<typeof iptvApi.listChannelGroups>[0]>,
   options: { enabled?: boolean } = {},

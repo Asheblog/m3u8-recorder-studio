@@ -59,8 +59,7 @@ export const endpoints = {
     myAccess: '/api/iptv/access/me',
     /** SSRF-checked image proxy; accepts `?url=` (+ optional `?token=`). */
     imageProxy: '/api/iptv/image-proxy',
-    /** SSRF-checked same-origin HLS relay; accepts `?channelId=` [+ `?url=`]. */
-    streamProxy: '/api/iptv/stream-proxy',
+    streamTicket: '/api/iptv/stream-ticket',
   },
 
   files: {

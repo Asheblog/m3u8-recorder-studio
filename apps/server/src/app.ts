@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
@@ -36,12 +36,31 @@ export const API_PREFIX = '/api';
 const isApiPath = (url: string): boolean =>
   url === API_PREFIX || url.startsWith(`${API_PREFIX}/`) || url === '/ws' || url.startsWith('/ws?');
 
+/** Media URLs can include credentials and signed upstream URLs. */
+function requestLogUrl(url: string): string {
+  const path = url.split('?', 1)[0];
+  return path === '/api/iptv/stream-proxy' || path === '/api/iptv/image-proxy' ? path : url;
+}
+
 export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
   const app = Fastify({
     logger: ctx.env.isTest
       ? false
       : {
           level: ctx.env.logLevel,
+          serializers: {
+            req: (request: FastifyRequest) => {
+              const version = request.headers['accept-version'];
+              return {
+                method: request.method,
+                url: requestLogUrl(request.url),
+                version: typeof version === 'string' ? version : undefined,
+                host: request.host,
+                remoteAddress: request.ip,
+                remotePort: request.socket.remotePort,
+              };
+            },
+          },
           redact: {
             paths: [
               'req.headers.authorization',
@@ -137,14 +156,14 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       request.log.error(
         {
           err: error,
-          url: request.url,
+          url: requestLogUrl(request.url),
           method: request.method,
           code: error instanceof AppError ? error.code : undefined,
         },
         'request failed',
       );
     } else if (!ctx.env.isTest) {
-      request.log.debug({ url: request.url, code: body.error.code }, body.error.message);
+      request.log.debug({ url: requestLogUrl(request.url), code: body.error.code }, body.error.message);
     }
     void reply.code(statusCode).send(body);
   });

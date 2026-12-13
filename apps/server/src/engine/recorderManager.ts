@@ -9,10 +9,11 @@ import { formatBytes } from '@m3u8-studio/shared';
 
 import type { DbHandle } from '../db/client.js';
 import { mediaFiles, tasks } from '../db/schema.js';
+import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { buildRecorderArgs, formatCommandForLog } from './argsBuilder.js';
-import { killProcessTree, spawnOptionsFor } from './processKiller.js';
+import { killProcessTree, spawnOptionsFor, type KillResult } from './processKiller.js';
 import { LogRingBuffer } from './ringBuffer.js';
 import { assertEgressAllowed } from '../security/egressGuard.js';
 import { SsrfError } from '../security/ssrf.js';
@@ -42,7 +43,9 @@ import { toIso } from '../lib/time.js';
  *   Windows `taskkill /t /f`).
  */
 
-export interface RunningTask {
+type StopReason = 'user' | 'admin' | 'shutdown' | 'delete';
+
+interface RunningTask {
   readonly taskId: string;
   readonly userId: string;
   readonly child: ChildProcess;
@@ -51,9 +54,11 @@ export interface RunningTask {
   status: TaskStatus;
   lastEmittedLineCount: number;
   sizePollTimer: NodeJS.Timeout | null;
-  killRequested: boolean;
-  /** Set when the task is being deleted: no produced file is kept. */
-  deleteRequested?: boolean;
+  readonly liveMerge: boolean;
+  readonly closed: Promise<void>;
+  closing: boolean;
+  stopReason: StopReason | null;
+  kill: Promise<KillResult> | null;
 }
 
 export interface RecorderManagerDeps {
@@ -512,6 +517,12 @@ export class RecorderManager {
       return false;
     }
 
+    // The same close handler owns both natural completion and manual stop.
+    const closed = new Promise<void>((resolve) => {
+      child.once('close', (code, signal) => {
+        resolve(this.handleClose(entry, code, signal, expectedFileName));
+      });
+    });
     const entry: RunningTask = {
       taskId,
       userId: row.userId,
@@ -521,7 +532,11 @@ export class RecorderManager {
       status: 'running',
       lastEmittedLineCount: 0,
       sizePollTimer: null,
-      killRequested: false,
+      liveMerge: args.includes('--live-real-time-merge'),
+      closed,
+      closing: false,
+      stopReason: null,
+      kill: null,
     };
     this.running.set(taskId, entry);
 
@@ -557,12 +572,6 @@ export class RecorderManager {
       this.failTask(taskId, 'SPAWN_FAILED', message);
       this.running.delete(taskId);
       this.kickScheduleSoon();
-    });
-
-    // `close` (not `exit`) guarantees the stdio streams have been flushed, so the
-    // log tail and the last progress line are complete when we probe the output.
-    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      void this.handleClose(taskId, code, signal, expectedFileName);
     });
 
     this.startSizePolling(entry, taskId);
@@ -737,69 +746,54 @@ export class RecorderManager {
   /* ---------------------------------------------------------------------- */
 
   private async handleClose(
-    taskId: string,
+    entry: RunningTask,
     code: number | null,
     signal: NodeJS.Signals | null,
     expectedFileName: string,
   ): Promise<void> {
-    // A `close` event can arrive after the manager (and the DB handle) has been
-    // disposed — during shutdown, or in tests that simulate a crash. Every DB
-    // access below is therefore guarded: an unhandled rejection here would escape
-    // into the event loop and crash the process.
     if (this.disposed) return;
+    const { taskId } = entry;
+    entry.closing = true;
+    if (entry.sizePollTimer) clearInterval(entry.sizePollTimer);
+    this.lastEmittedProgress.delete(taskId);
     try {
-      await this.handleCloseInner(taskId, code, signal, expectedFileName);
+      await this.handleCloseInner(entry, code, signal, expectedFileName);
     } catch (error) {
       this.log(`[recorder] task ${taskId} close handling failed: ${(error as Error).message}`);
+      if (!this.disposed) this.failTask(taskId, 'OUTPUT_PROBE_FAILED', (error as Error).message);
+    } finally {
+      this.running.delete(taskId);
+      this.kickScheduleSoon();
     }
   }
 
   private async handleCloseInner(
-    taskId: string,
+    entry: RunningTask,
     code: number | null,
     signal: NodeJS.Signals | null,
     expectedFileName: string,
   ): Promise<void> {
-    const entry = this.running.get(taskId);
-    if (entry?.sizePollTimer) clearInterval(entry.sizePollTimer);
-    this.running.delete(taskId);
-    this.lastEmittedProgress.delete(taskId);
-
+    const { taskId } = entry;
     const row = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!row) {
-      this.kickScheduleSoon();
-      return;
-    }
+    if (!row || row.status === 'completed' || row.status === 'cancelled' || row.status === 'failed') return;
 
-    const buffer = this.logsFor(taskId);
-    buffer.flush();
+    entry.logs.flush();
+    const saveDir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
+    const [produced] = await this.findOutputFiles(saveDir, expectedFileName);
+    if (this.disposed) return;
 
-    // Terminal state already written (stop/delete raced the close).
-    if (row.status === 'completed' || row.status === 'cancelled' || row.status === 'failed') {
-      this.emitTaskUpdate(taskId);
-      this.kickScheduleSoon();
-      return;
-    }
-
-    const killRequested = entry?.killRequested === true;
-    if (killRequested) {
-      // A stop of a LIVE recording still has real value on disk: with
-      // `--live-real-time-merge` the engine has already written a playable file.
-      // Keep it instead of discarding the recording the user just made.
-      if (entry?.deleteRequested !== true) {
-        const saveDirForStop = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
-        const stopCandidates = await this.findOutputFiles(saveDirForStop, row.fileName ?? '');
-        const stopProduced = stopCandidates[0];
-        if (stopProduced !== undefined) {
-          const registered = await this.finalizeProducedFile(taskId, row, stopProduced);
-          if (registered) {
-            this.kickScheduleSoon();
-            return;
-          }
-        }
+    // A concurrent delete can take priority while the output probe is pending.
+    const reason = entry.stopReason;
+    if (reason !== null) {
+      if (reason === 'delete') await this.deps.storage.removeDirectory(saveDir);
+      if ((reason === 'user' || reason === 'admin') && entry.liveMerge && produced !== undefined) {
+        this.finalizeProducedFile(taskId, row, produced);
+      } else if (!this.disposed) {
+        this.finishTask(taskId, row.userId, 'cancelled', {
+          errorCode: reason === 'shutdown' ? 'SERVER_SHUTDOWN' : null,
+          errorMessage: reason === 'shutdown' ? 'Cancelled because the server shut down.' : null,
+        });
       }
-      this.finishTask(taskId, row.userId, 'cancelled', { errorCode: null, errorMessage: null });
-      this.kickScheduleSoon();
       return;
     }
 
@@ -808,138 +802,101 @@ export class RecorderManager {
         errorCode: 'SIGNALED',
         errorMessage: `Recorder was terminated by signal ${signal}`,
       });
-      this.kickScheduleSoon();
-      return;
-    }
-
-    // Probe the output: N_m3u8DL-RE may exit 0 while producing only segments.
-    const saveDir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
-    const candidates = await this.findOutputFiles(saveDir, expectedFileName);
-    const produced = candidates[0];
-
-    if (code !== 0 && produced === undefined) {
-      const tail = buffer.last(5).join(' | ');
+    } else if (produced !== undefined) {
+      this.finalizeProducedFile(taskId, row, produced);
+    } else if (code !== 0) {
+      const tail = entry.logs.last(5).join(' | ');
       this.finishTask(taskId, row.userId, 'failed', {
         errorCode: `EXIT_${String(code ?? 'UNKNOWN')}`,
         errorMessage: tail.length > 0 ? tail.slice(0, 2000) : `Recorder exited with code ${String(code)}`,
       });
-      this.kickScheduleSoon();
-      return;
-    }
-
-    if (produced === undefined) {
+    } else {
       this.finishTask(taskId, row.userId, 'failed', {
         errorCode: 'NO_OUTPUT',
-        errorMessage:
-          'Recorder finished but no output file was found in the task directory. ' +
-          'Check the log for stream errors.',
+        errorMessage: 'Recorder finished but no output file was found in the task directory. Check the log for stream errors.',
       });
-      this.kickScheduleSoon();
-      return;
     }
-
-    // Register the produced media file (shared with the manual-stop path).
-    await this.finalizeProducedFile(taskId, row, produced);
-    this.kickScheduleSoon();
   }
 
-  /**
-   * Register an already-produced media file and mark the task completed.
-   *
-   * Shared by the natural `close` path and the manual-stop path: a stopped LIVE
-   * recording has a real, playable file on disk (`--live-real-time-merge`), which
-   * must land in the library instead of being thrown away.
-   *
-   * @returns `true` when the file was registered and the task marked completed.
-   */
-  private async finalizeProducedFile(
+  /** Register the output and publish the completed state without yielding between them. */
+  private finalizeProducedFile(
     taskId: string,
     row: typeof tasks.$inferSelect,
-    produced: { name: string; path: string; size: number },
-  ): Promise<boolean> {
-    try {
-      const stat = await fsp.stat(produced.path);
-      const extension = produced.name.split('.').pop()?.toLowerCase() ?? (row.muxFormat as string);
-      const relativePath = this.deps.storage.relativePathFor(row.userId, taskId, produced.name);
-      const finishedAt = nowIso();
+    produced: { name: string; size: number },
+  ): void {
+    const extension = produced.name.split('.').pop()?.toLowerCase() ?? row.muxFormat;
+    const relativePath = this.deps.storage.relativePathFor(row.userId, taskId, produced.name);
+    const finishedAt = nowIso();
 
-      const existing = this.dbh.db
-        .select()
-        .from(mediaFiles)
-        .where(and(eq(mediaFiles.taskId, taskId), eq(mediaFiles.isDeleted, false)))
-        .get();
+    const existing = this.dbh.db
+      .select()
+      .from(mediaFiles)
+      .where(and(eq(mediaFiles.taskId, taskId), eq(mediaFiles.isDeleted, false)))
+      .get();
 
-      if (existing) {
-        this.dbh.db
-          .update(mediaFiles)
-          .set({
-            name: produced.name,
-            relativePath,
-            sizeBytes: stat.size,
-            mimeType: mimeTypeFor(extension),
-            extension,
-            updatedAt: finishedAt,
-          })
-          .where(eq(mediaFiles.id, existing.id))
-          .run();
-      } else {
-        this.dbh.db
-          .insert(mediaFiles)
-          .values({
-            id: newId(),
-            userId: row.userId,
-            taskId,
-            name: produced.name,
-            relativePath,
-            sizeBytes: stat.size,
-            mimeType: mimeTypeFor(extension),
-            extension,
-            createdAt: finishedAt,
-            updatedAt: finishedAt,
-          })
-          .run();
-      }
-
-      this.recalcUserUsage(row.userId);
-
+    if (existing) {
       this.dbh.db
-        .update(tasks)
+        .update(mediaFiles)
         .set({
-          status: 'completed',
-          progress: 100,
-          speedBytesPerSecond: 0,
-          downloadedBytes: stat.size,
-          totalBytes: stat.size,
-          outputPath: relativePath,
-          fileName: produced.name,
-          finishedAt,
+          name: produced.name,
+          relativePath,
+          sizeBytes: produced.size,
+          mimeType: mimeTypeFor(extension),
+          extension,
           updatedAt: finishedAt,
-          pid: null,
-          errorCode: null,
-          errorMessage: null,
         })
-        .where(eq(tasks.id, taskId))
+        .where(eq(mediaFiles.id, existing.id))
         .run();
-
-      this.emitTaskUpdate(taskId);
-      this.log(`[recorder] task ${taskId} completed: ${relativePath} (${formatBytes(stat.size)})`);
-      this.deps.audit.record({
-        userId: row.userId,
-        action: 'task.completed',
-        targetType: 'task',
-        targetId: taskId,
-        details: { fileName: produced.name, sizeBytes: stat.size },
-      });
-
-      await this.deps.storage.removeDirectory(this.deps.storage.userTaskTempDir(row.userId, taskId));
-      return true;
-    } catch (error) {
-      this.finishTask(taskId, row.userId, 'failed', {
-        errorCode: 'OUTPUT_PROBE_FAILED',
-        errorMessage: (error as Error).message,
-      });
-      return false;
+    } else {
+      this.dbh.db
+        .insert(mediaFiles)
+        .values({
+          id: newId(),
+          userId: row.userId,
+          taskId,
+          name: produced.name,
+          relativePath,
+          sizeBytes: produced.size,
+          mimeType: mimeTypeFor(extension),
+          extension,
+          createdAt: finishedAt,
+          updatedAt: finishedAt,
+        })
+        .run();
     }
+
+    this.recalcUserUsage(row.userId);
+
+    this.dbh.db
+      .update(tasks)
+      .set({
+        status: 'completed',
+        progress: 100,
+        speedBytesPerSecond: 0,
+        downloadedBytes: produced.size,
+        totalBytes: produced.size,
+        outputPath: relativePath,
+        fileName: produced.name,
+        finishedAt,
+        updatedAt: finishedAt,
+        pid: null,
+        errorCode: null,
+        errorMessage: null,
+      })
+      .where(eq(tasks.id, taskId))
+      .run();
+
+    this.emitTaskUpdate(taskId);
+    this.log(`[recorder] task ${taskId} completed: ${relativePath} (${formatBytes(produced.size)})`);
+    this.deps.audit.record({
+      userId: row.userId,
+      action: 'task.completed',
+      targetType: 'task',
+      targetId: taskId,
+      details: { fileName: produced.name, sizeBytes: produced.size },
+    });
+
+    void this.deps.storage.removeDirectory(this.deps.storage.userTaskTempDir(row.userId, taskId));
   }
 
   /** Find the produced media file(s) in the task directory, newest first. */
@@ -997,76 +954,34 @@ export class RecorderManager {
   /* Stopping / failing                                                     */
   /* ---------------------------------------------------------------------- */
 
-  /** Request cancellation. Resolves once the process tree got its signal. */
-  async stopTask(taskId: string, reason: 'user' | 'admin' | 'shutdown' | 'delete' = 'user'): Promise<boolean> {
+  /** Stop the process and wait for its final task/file state. */
+  async stopTask(taskId: string, reason: StopReason = 'user'): Promise<boolean> {
     const entry = this.running.get(taskId);
     const row = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (!row) return false;
 
     if (!entry) {
-      // Not running: a `queued` task simply never starts.
-      if (row.status === 'queued') {
-        this.dbh.db
-          .update(tasks)
-          .set({ status: 'cancelled', finishedAt: nowIso(), updatedAt: nowIso(), speedBytesPerSecond: 0 })
-          .where(eq(tasks.id, taskId))
-          .run();
-        this.emitTaskUpdate(taskId);
-        return true;
-      }
-      return false;
-    }
-
-    entry.killRequested = true;
-    if (reason === 'delete') entry.deleteRequested = true;
-
-    // Do NOT mark the task terminal before the process tree is gone: with
-    // `--live-real-time-merge` the engine flushes a playable file while it is
-    // being stopped, and `handleCloseInner` / the probe below must be able to see
-    // a non-terminal row in order to keep that recording.
-    const result = await killProcessTree(entry.child, {
-      gracePeriodMs: this.deps.killGracePeriodMs ?? 5000,
-      onLog: (message) => this.log(message),
-    });
-    this.log(`[recorder] task ${taskId} stop requested (${reason}): ${result.detail}`);
-
-    // Let the `close` handler finish first when it wins the race.
-    const afterKill = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (!afterKill) return true;
-    if (afterKill.status === 'completed') {
-      this.emitTaskUpdate(taskId);
+      if (row.status !== 'queued') return false;
+      this.finishTask(taskId, row.userId, 'cancelled', { errorCode: null, errorMessage: null });
       return true;
     }
 
-    // A stopped live recording already has bytes on disk: keep them.
-    if (reason !== 'delete' && afterKill.status !== 'failed') {
-      const saveDir = this.deps.storage.userTaskDownloadDir(afterKill.userId, taskId);
-      const candidates = await this.findOutputFiles(saveDir, afterKill.fileName ?? '');
-      const produced = candidates[0];
-      if (produced !== undefined) {
-        const registered = await this.finalizeProducedFile(taskId, afterKill, produced);
-        if (registered) {
-          this.kickScheduleSoon();
-          return true;
-        }
+    if (entry.stopReason === null || reason === 'delete') entry.stopReason = reason;
+    if (!entry.closing) {
+      const gracePeriodMs = this.deps.killGracePeriodMs ?? 5000;
+      entry.kill ??= killProcessTree(entry.child, {
+        gracePeriodMs: reason === 'shutdown' ? Math.min(3000, gracePeriodMs) : gracePeriodMs,
+        onLog: (message) => this.log(message),
+      });
+      const result = await entry.kill;
+      this.log(`[recorder] task ${taskId} stop requested (${reason}): ${result.detail}`);
+      if (!result.ok && !entry.closing) {
+        entry.kill = null;
+        entry.stopReason = null;
+        throw new AppError('INTERNAL_ERROR', 'Could not stop the recording process');
       }
     }
-
-    this.dbh.db
-      .update(tasks)
-      .set({
-        status: 'cancelled',
-        speedBytesPerSecond: 0,
-        finishedAt: nowIso(),
-        updatedAt: nowIso(),
-        errorCode: reason === 'shutdown' ? 'SERVER_SHUTDOWN' : null,
-        errorMessage: reason === 'shutdown' ? 'Cancelled because the server shut down' : null,
-      })
-      .where(eq(tasks.id, taskId))
-      .run();
-
-    this.emitTaskUpdate(taskId);
-    this.kickScheduleSoon();
+    await entry.closed;
     return true;
   }
 
@@ -1271,33 +1186,9 @@ export class RecorderManager {
     this.log(`[recorder] shutting down: terminating ${entries.length} recording process tree(s)`);
 
     await Promise.all(
-      entries.map(async (entry) => {
-        entry.killRequested = true;
-        if (entry.sizePollTimer) clearInterval(entry.sizePollTimer);
-        const result = await killProcessTree(entry.child, {
-          gracePeriodMs: Math.min(3000, this.deps.killGracePeriodMs ?? 5000),
-          onLog: (message) => this.log(message),
-        });
-        try {
-          const finishedAt = nowIso();
-          this.dbh.db
-            .update(tasks)
-            .set({
-              status: 'cancelled',
-              speedBytesPerSecond: 0,
-              errorCode: 'SERVER_SHUTDOWN',
-              errorMessage: 'Cancelled because the server shut down.',
-              finishedAt,
-              updatedAt: finishedAt,
-              pid: null,
-            })
-            .where(eq(tasks.id, entry.taskId))
-            .run();
-        } catch {
-          /* the DB may already be gone */
-        }
-        this.log(`[recorder] task ${entry.taskId} terminated on shutdown: ${result.detail}`);
-      }),
+      entries.map(({ taskId }) => this.stopTask(taskId, 'shutdown').catch((error: unknown) => {
+        this.log(`[recorder] task ${taskId} shutdown stop failed: ${String(error)}`);
+      })),
     );
     this.running.clear();
     this.disposed = true;

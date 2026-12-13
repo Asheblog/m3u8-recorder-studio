@@ -1,5 +1,4 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
@@ -7,7 +6,6 @@ import {
   type GroupIptvAccess,
   type IptvChannel,
   type IptvSource,
-  type RecordingOptions,
 } from '@m3u8-studio/shared';
 
 import type { AppContext } from '../context.js';
@@ -15,10 +13,21 @@ import { groupIptvAccess, iptvChannels, iptvSources, taskGroups } from '../db/sc
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
-import { assertRecordingUrlAllowed } from '../security/egressGuard.js';
+import { assertCustomProxyPermission, assertEgressAllowed } from '../security/egressGuard.js';
 import { requireUser, extractBearerToken, type AuthenticatedUser } from '../security/rbac.js';
 import { safeFetch, safeFetchImage, SsrfError } from '../security/ssrf.js';
 import { clientIp } from '../services/audit.js';
+import {
+  buildStreamProxyUrl,
+  looksLikeHlsPlaylist,
+  MAX_PROXIED_SEGMENT_BYTES,
+  rewriteHlsPlaylist,
+  segmentContentType,
+  StreamProxyQuerySchema,
+  StreamTicketSchema,
+  STREAM_TICKET_TTL_SECONDS,
+  verifyStreamProxyTarget,
+} from '../services/iptvStream.js';
 import { parseStringArray } from '../services/mappers.js';
 
 /**
@@ -54,35 +63,11 @@ const RecordChannelsSchema = z
   .object({
     channelIds: z.array(z.string().trim().min(1).max(128)).min(1).max(100),
     groupId: z.string().trim().min(1).max(128).nullable().optional(),
-    options: z.record(z.unknown()).optional(),
+    options: RecordingOptionsSchema.optional(),
   })
   .strict();
 
-/**
- * Query for the authenticated stream relay.
- *
- * `url` is only ever taken from a rewritten playlist that the server itself
- * produced for a channel the caller may see; the channel row stays the authority
- * for the group ACL, so an `http://` channel can never be used to reach an
- * arbitrary host.
- */
-const StreamProxyQuerySchema = z
-  .object({
-    channelId: z.string().trim().min(1).max(128),
-    url: z.string().trim().min(1).max(4096).optional(),
-    /** Expiry (unix seconds) and HMAC for a rewritten child URL. */
-    exp: z.coerce.number().int().nonnegative().optional(),
-    sig: z.string().trim().max(128).optional(),
-    token: z.string().optional(),
-    access_token: z.string().optional(),
-  })
-  .passthrough();
-
 const MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;
-/** A rewritten playlist is text; anything larger is not a manifest. */
-const MAX_PROXIED_PLAYLIST_BYTES = 2 * 1024 * 1024;
-/** Single media segment / init section / key cap for the relay. */
-const MAX_PROXIED_SEGMENT_BYTES = 32 * 1024 * 1024;
 
 /* -------------------------------------------------------------------------- */
 /* Playlist parsing                                                           */
@@ -263,146 +248,6 @@ export function parseM3uPlaylist(content: string): ParsedChannel[] {
   }
 
   return channels;
-}
-
-/** How long a rewritten child URL stays valid (playlists refresh far sooner). */
-const STREAM_PROXY_SIGNATURE_TTL_SECONDS = 6 * 60 * 60;
-
-/** HMAC over `channelId + url + exp`, truncated to keep URLs readable. */
-export function signStreamProxyTarget(
-  secret: string,
-  channelId: string,
-  url: string,
-  exp: number,
-): string {
-  return createHmac('sha256', secret)
-    .update(`${channelId}\n${url}\n${exp}`)
-    .digest('hex')
-    .slice(0, 32);
-}
-
-/** Verify a child URL signature and its expiry. */
-export function verifyStreamProxyTarget(
-  secret: string,
-  channelId: string,
-  url: string,
-  sig: string | undefined,
-  exp: number | undefined,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): boolean {
-  if (!sig || exp === undefined) return false;
-  if (exp < nowSeconds) return false;
-  const expected = signStreamProxyTarget(secret, channelId, url, exp);
-  if (expected.length !== sig.length) return false;
-  return timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(sig, 'utf8'));
-}
-
-/**
- * Rewrite an HLS manifest so every child request goes back through this server.
- *
- * Two things must be rewritten: plain URI lines (segments, sub-playlists) and the
- * `URI="…"` attributes inside tags such as `#EXT-X-KEY`, `#EXT-X-MAP`,
- * `#EXT-X-MEDIA` and `#EXT-X-I-FRAME-STREAM-INF` (encryption keys and init
- * sections). Relative references are resolved against the manifest's own URL
- * first, because the browser would otherwise resolve them against our origin.
- *
- * Each child URL is HMAC-signed and given an expiry: without that, `?url=` would
- * turn the relay into an authenticated open proxy for any public host. The
- * signature is per channel, so a signature minted for one channel cannot be
- * replayed against another.
- *
- * Only `http(s)` targets are proxied; anything else is left untouched so a
- * malformed playlist cannot smuggle another scheme through the relay.
- */
-export function rewriteHlsPlaylist(
-  content: string,
-  baseUrl: string,
-  channelId: string,
-  token: string | null,
-  signingSecret: string,
-): string {
-  const exp = Math.floor(Date.now() / 1000) + STREAM_PROXY_SIGNATURE_TTL_SECONDS;
-
-  const proxyUrl = (target: string): string => {
-    let resolved: URL;
-    try {
-      resolved = new URL(target, baseUrl);
-    } catch {
-      return target;
-    }
-    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return target;
-    const query = new URLSearchParams({
-      channelId,
-      url: resolved.href,
-      exp: String(exp),
-      sig: signStreamProxyTarget(signingSecret, channelId, resolved.href, exp),
-    });
-    if (token !== null && token.length > 0) query.set('token', token);
-    return `/api/iptv/stream-proxy?${query.toString()}`;
-  };
-
-  const hasBom = content.startsWith('\uFEFF');
-  const body = hasBom ? content.slice(1) : content;
-
-  const rewritten = body
-    .split(/\r?\n/)
-    .map((line) => {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) return line;
-      if (trimmed.startsWith('#')) {
-        // Rewrite every quoted URI attribute on a tag line.
-        return line.replace(/URI="([^"]*)"/g, (whole, uri: string) => {
-          const next = proxyUrl(uri);
-          return next === uri ? whole : `URI="${next}"`;
-        });
-      }
-      return proxyUrl(trimmed);
-    })
-    .join('\n');
-
-  return hasBom ? `\uFEFF${rewritten}` : rewritten;
-}
-
-/** True when the response body looks like an HLS manifest rather than a segment. */
-export function looksLikeHlsPlaylist(body: Buffer, contentType: string, finalUrl: string): boolean {
-  const type = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (type.includes('mpegurl') || type === 'audio/x-m3u' || type === 'application/x-mpegurl') {
-    return true;
-  }
-  try {
-    if (/\.m3u8?$/i.test(new URL(finalUrl).pathname)) return true;
-  } catch {
-    /* a non-URL final target is simply not a playlist by path */
-  }
-  const head = body.subarray(0, 16).toString('latin1').replace(/^\uFEFF/, '');
-  return head.trimStart().startsWith('#EXTM3U');
-}
-
-/** Content type for a relayed media segment; never echoes an unsafe upstream type. */
-export function segmentContentType(pathname: string, upstream: string): string {
-  const extension = pathname.split('?')[0]?.split('.').pop()?.toLowerCase() ?? '';
-  switch (extension) {
-    case 'ts':
-      return 'video/mp2t';
-    case 'm4s':
-    case 'mp4':
-    case 'm4v':
-      return 'video/mp4';
-    case 'aac':
-      return 'audio/aac';
-    case 'mp3':
-      return 'audio/mpeg';
-    case 'vtt':
-      return 'text/vtt';
-    case 'key':
-      return 'application/octet-stream';
-    default: {
-      // Only forward a type that is safe to hand to a media element.
-      const type = upstream.split(';')[0]?.trim().toLowerCase() ?? '';
-      const safe = /^(video|audio)\/[a-z0-9.+-]+$/.test(type) || type === 'text/vtt';
-      return safe ? type : 'application/octet-stream';
-    }
-  }
 }
 
 /** Parse `name,url` lines (the `txt` source type). */
@@ -816,163 +661,104 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
   fastify.post('/sources/:id/refresh', { preHandler: fastify.requireAuth }, refreshHandler);
   fastify.post('/sources/:id/sync', { preHandler: fastify.requireAuth }, refreshHandler);
 
-  /* ---------------------------------------------------------------------- */
-  /* Media proxy authentication (shared by image-proxy / stream-proxy)      */
-  /* ---------------------------------------------------------------------- */
-
-  /**
-   * Resolve the caller of a media route.
-   *
-   * `<img src>` and hls.js cannot attach an `Authorization` header to every
-   * request, so these two routes also accept the access token as `?token=`.
-   * That fallback is scoped to this route only — it is never accepted by the
-   * rest of the API.
-   */
-  const resolveMediaProxyUser = (
-    request: FastifyRequest,
-    token: string | null,
-  ): { user: AuthenticatedUser; rawToken: string | null } => {
-    let user = request.authUser;
-    let rawToken: string | null = token;
-    if (!user) {
-      const headerToken = extractBearerToken(request);
-      const candidate = headerToken ?? token;
-      if (candidate === null || candidate.length === 0) {
-        throw new AppError('UNAUTHENTICATED', 'This media route requires authentication');
-      }
-      rawToken = candidate;
-      try {
-        const payload = ctx.tokens.verifyAccessToken(candidate);
-        user = ctx.rbacLoadUser(payload.sub);
-      } catch {
-        throw new AppError('UNAUTHENTICATED', 'Invalid access token');
-      }
-      if (!user) throw new AppError('UNAUTHENTICATED', 'Account no longer exists');
-      if (!user.isActive || user.status !== 'approved') {
-        throw new AppError('FORBIDDEN', 'Account is not active');
-      }
+  const requireMediaProxyUser = (userId: string): AuthenticatedUser => {
+    const user = ctx.rbacLoadUser(userId);
+    if (!user || !user.isActive || user.status !== 'approved') {
+      throw new AppError('FORBIDDEN', 'Account is not active');
     }
-    return { user, rawToken };
+    return user;
   };
 
-  /* ---------------------------------------------------------------------- */
-  /* GET /api/iptv/stream-proxy                                             */
-  /* ---------------------------------------------------------------------- */
+  const requirePlayableChannel = (user: AuthenticatedUser, id: string) => {
+    const channel = ctx.dbh.db.select().from(iptvChannels)
+      .where(and(...channelConditions(user, {}), eq(iptvChannels.id, id))).get();
+    if (!channel) throw new AppError('NOT_FOUND', 'Channel not found');
+    return channel;
+  };
 
-  /**
-   * Same-origin relay for HLS playback.
-   *
-   * A browser on `https://…` refuses to load an `http://…` playlist (mixed
-   * content) and a stream without CORS headers is unplayable too. Proxying the
-   * manifest *and* its children through this origin fixes both, while every hop
-   * still goes through `safeFetch`: protocol allow-list, DNS resolution checks,
-   * per-redirect re-validation, pinned socket and a byte cap.
-   */
+  /** Exchange API authentication for a credential limited to one channel. */
+  fastify.post('/stream-ticket', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    const parsed = StreamTicketSchema.safeParse(request.body);
+    if (!parsed.success) throw new AppError('VALIDATION_FAILED', 'A valid channelId is required');
+
+    const channel = requirePlayableChannel(user, parsed.data.channelId);
+    const exp = Math.floor(Date.now() / 1000) + STREAM_TICKET_TTL_SECONDS;
+    return reply.header('Cache-Control', 'no-store').send({
+      url: buildStreamProxyUrl(ctx.env.jwtSecret, channel.url, { channelId: channel.id, userId: user.id, exp }),
+    });
+  });
+
+  /** Same-origin HLS playback, including each playlist's signed children. */
   fastify.get('/stream-proxy', async (request, reply) => {
     requireIptvEnabled();
 
     const parsed = StreamProxyQuerySchema.safeParse(request.query);
-    if (!parsed.success) {
-      throw new AppError('VALIDATION_FAILED', 'A valid ?channelId= parameter is required');
+    if (!parsed.success) throw new AppError('FORBIDDEN', 'Invalid stream proxy signature');
+
+    const { channelId, userId, exp, url } = parsed.data;
+    const channel = requirePlayableChannel(requireMediaProxyUser(userId), channelId);
+    const secret = ctx.env.jwtSecret;
+    if (!verifyStreamProxyTarget(secret, channel.url, parsed.data)) {
+      throw new AppError('FORBIDDEN', 'Invalid or expired stream proxy signature');
     }
 
-    const { user, rawToken } = resolveMediaProxyUser(
-      request,
-      parsed.data.token ?? parsed.data.access_token ?? null,
-    );
-
-    // The channel row — filtered by the caller's group ACL — is the authority:
-    // `url=` may only point somewhere the playlist of *this* channel pointed.
-    const channel = ctx.dbh.db
-      .select()
-      .from(iptvChannels)
-      .where(
-        and(
-          ...channelConditions(user, {}),
-          eq(iptvChannels.id, parsed.data.channelId),
-        ),
-      )
-      .get();
-
-    if (!channel) throw new AppError('NOT_FOUND', 'Channel not found');
-
-    // A child URL (segment / init / key / sub-playlist) is only accepted when it
-    // carries a signature this server minted for THIS channel. Without it the
-    // relay would be an authenticated open proxy for arbitrary public hosts.
-    if (parsed.data.url !== undefined) {
-      const valid = verifyStreamProxyTarget(
-        ctx.env.jwtSecret,
-        channel.id,
-        parsed.data.url,
-        parsed.data.sig,
-        parsed.data.exp,
-      );
-      if (!valid) {
-        throw new AppError('FORBIDDEN', 'Invalid or expired stream proxy signature');
-      }
+    // The root manifest is always read in full. HLS byte-range segments and
+    // init sections request a single range of a shared media file.
+    const range = url === undefined ? undefined : request.headers.range;
+    if (range !== undefined && !/^bytes=(?:\d+-\d*|-\d+)$/i.test(range)) {
+      throw new AppError('VALIDATION_FAILED', 'Only a single byte range is supported');
     }
-
-    const target = parsed.data.url ?? channel.url;
-    const settings = ctx.settings.get();
 
     let upstream;
     try {
-      upstream = await safeFetch(target, {
-        allowPrivate: settings.iptvAllowPrivateProxy,
+      upstream = await safeFetch(url ?? channel.url, {
+        allowPrivate: ctx.settings.get().iptvAllowPrivateProxy,
         maxBytes: MAX_PROXIED_SEGMENT_BYTES,
         timeoutMs: 20_000,
         maxRedirects: 5,
+        ...(range === undefined ? {} : { headers: { range } }),
       });
     } catch (error) {
-      if (error instanceof SsrfError) {
-        throw new AppError('SSRF_BLOCKED', error.message);
-      }
-      throw new AppError('UPSTREAM_ERROR', `Playback relay failed: ${(error as Error).message}`);
+      if (error instanceof SsrfError) throw new AppError('SSRF_BLOCKED', error.reason);
+      throw new AppError('UPSTREAM_ERROR', 'Playback relay could not reach the upstream stream');
     }
 
+    const contentRange = upstream.headers['content-range'];
+    if (range !== undefined && upstream.status === 416 && /^bytes \*\/\d+$/i.test(contentRange ?? '')) {
+      return reply.code(416).header('Content-Range', contentRange).send();
+    }
     if (upstream.status < 200 || upstream.status >= 300) {
-      throw new AppError('UPSTREAM_ERROR', `Upstream stream responded with HTTP ${upstream.status}`);
+      throw new AppError('UPSTREAM_ERROR', 'Upstream stream responded with HTTP ' + upstream.status);
     }
-    if (upstream.truncated) {
-      throw new AppError('UPSTREAM_ERROR', 'Stream object exceeds the proxy size limit');
-    }
+    if (upstream.truncated) throw new AppError('UPSTREAM_ERROR', 'Stream object exceeds the proxy size limit');
 
-    const rawContentType = upstream.headers['content-type'];
-    const contentTypeHeader = Array.isArray(rawContentType) ? rawContentType[0] : rawContentType;
-    const contentType = contentTypeHeader ?? '';
-
-    if (looksLikeHlsPlaylist(upstream.body, contentType, upstream.finalUrl)) {
-      if (upstream.body.byteLength > MAX_PROXIED_PLAYLIST_BYTES) {
-        throw new AppError('UPSTREAM_ERROR', 'Playlist is too large to rewrite');
+    const partial = upstream.status === 206;
+    if (partial) {
+      if (range === undefined || !/^bytes \d+-\d+\/(?:\d+|\*)$/i.test(contentRange ?? '')) {
+        throw new AppError('UPSTREAM_ERROR', 'Invalid upstream byte-range response');
       }
-      const rewritten = rewriteHlsPlaylist(
-        upstream.body.toString('utf8'),
-        upstream.finalUrl,
-        channel.id,
-        rawToken,
-        ctx.env.jwtSecret,
+      reply.header('Content-Range', contentRange).header('Accept-Ranges', 'bytes');
+    }
+
+    const target = new URL(upstream.finalUrl);
+    const type = upstream.headers['content-type'] ?? '';
+    reply.header('X-Content-Type-Options', 'nosniff')
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
+      .header('Referrer-Policy', 'no-referrer');
+
+    if (!partial && looksLikeHlsPlaylist(upstream.body, type, target)) {
+      const playlist = rewriteHlsPlaylist(upstream.body, target, (child) =>
+        buildStreamProxyUrl(secret, channel.url, { channelId, userId, exp, url: child }),
       );
-      return reply
-        .code(200)
-        .header('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8')
-        .header('Cache-Control', 'no-store')
-        .header('X-Content-Type-Options', 'nosniff')
-        .send(rewritten);
+      return reply.type('application/vnd.apple.mpegurl; charset=utf-8')
+        .header('Cache-Control', 'no-store').send(playlist);
     }
 
-    let pathname = '';
-    try {
-      pathname = new URL(upstream.finalUrl).pathname;
-    } catch {
-      pathname = '';
-    }
-
-    return reply
-      .code(200)
-      .header('Content-Type', segmentContentType(pathname, contentType))
-      .header('Content-Length', String(upstream.body.byteLength))
+    return reply.code(partial ? 206 : 200)
+      .type(segmentContentType(target.pathname, type))
       .header('Cache-Control', 'private, max-age=10')
-      .header('X-Content-Type-Options', 'nosniff')
       .send(upstream.body);
   });
 
@@ -987,15 +773,13 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     // browsers load `<img src>` without custom headers, so we accept either an
     // `Authorization: Bearer` header (fetch+blob mode, preferred) or a `?token=`
     // access-token fallback valid on this route only.
-    const parsedQuery = ImageProxyQuerySchema.safeParse(request.query);
-    resolveMediaProxyUser(
-      request,
-      parsedQuery.success === true
-        ? (parsedQuery.data.token ?? parsedQuery.data.access_token ?? null)
-        : null,
-    );
-
     const parsed = ImageProxyQuerySchema.safeParse(request.query);
+    const token = extractBearerToken(request) ?? (parsed.success
+      ? parsed.data.token ?? parsed.data.access_token ?? null
+      : null);
+    if (!token) throw new AppError('UNAUTHENTICATED', 'Image proxy requires authentication');
+    const { sub } = ctx.tokens.verifyAccessToken(token);
+    requireMediaProxyUser(sub);
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', 'A valid ?url= parameter is required');
     }
@@ -1036,22 +820,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     if (!parsed.success) {
       throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid payload');
     }
-    const { channelIds, groupId } = parsed.data;
-
-    // Channel recordings are live by definition: always auto-select a stream and
-    // merge segments in real time, so stopping keeps a playable file. Caller
-    // options still win, so an explicit `muxFormat` / limit is honoured.
-    let recordingOptions: RecordingOptions = { autoSelect: true, liveRealTimeMerge: true };
-    if (parsed.data.options !== undefined) {
-      const options = RecordingOptionsSchema.safeParse(parsed.data.options);
-      if (!options.success) {
-        throw new AppError(
-          'VALIDATION_FAILED',
-          options.error.issues[0]?.message ?? 'Invalid recording options',
-        );
-      }
-      recordingOptions = { ...recordingOptions, ...options.data };
-    }
+    const { channelIds, groupId, options } = parsed.data;
 
     if (groupId) {
       const group = ctx.dbh.db
@@ -1079,10 +848,11 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     // target can legitimately appear here (or be planted in a hostile playlist).
     // The same SSRF gate that guards `POST /api/tasks` applies before any task is
     // created, so a blocked channel never reaches the queue.
-    const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy === true;
+    const allowPrivate = ctx.settings.get().iptvAllowPrivateProxy;
+    assertCustomProxyPermission(options?.customProxy, user.canUseProxy, allowPrivate);
     for (const row of rows) {
       try {
-        await assertRecordingUrlAllowed(row.url, allowPrivate);
+        await assertEgressAllowed({ url: row.url, customProxy: options?.customProxy }, allowPrivate);
       } catch (error) {
         if (error instanceof SsrfError) {
           throw new AppError(
@@ -1102,7 +872,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         title: row.name,
         groupId: groupId ?? null,
         priority: 50,
-        options: { autoSelect: true, liveRealTimeMerge: true, ...recordingOptions },
+        options: { autoSelect: true, liveRealTimeMerge: true, ...options },
       })),
     );
 

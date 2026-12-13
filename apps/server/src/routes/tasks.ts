@@ -17,7 +17,7 @@ import { tasks, taskGroups } from '../db/schema.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
-import { assertEgressAllowed } from '../security/egressGuard.js';
+import { assertCustomProxyPermission, assertEgressAllowed } from '../security/egressGuard.js';
 import { requireUser } from '../security/rbac.js';
 import { SsrfError } from '../security/ssrf.js';
 import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
@@ -133,7 +133,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
       if (!group) throw new AppError('NOT_FOUND', 'Task group not found');
     }
 
-    assertProxyAllowed(ctx, user.canUseProxy, payload.options);
+    assertCustomProxyPermission(payload.options?.customProxy, user.canUseProxy, ctx.settings.get().iptvAllowPrivateProxy);
 
     // SSRF gate (layer 1): the stream URL *and* any user-supplied proxy are
     // validated before the row exists, so a blocked target never burns a queue
@@ -191,7 +191,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         if (!group) throw new AppError('NOT_FOUND', `Task group ${item.groupId} not found`);
       }
       const merged = mergeOptions(sharedOptions, item.options);
-      assertProxyAllowed(ctx, user.canUseProxy, merged);
+      assertCustomProxyPermission(merged.customProxy, user.canUseProxy, ctx.settings.get().iptvAllowPrivateProxy);
       // `mergeOptions` returns a loose record; the schemas above already proved the
       // value is a `CustomProxy` string, so the cast only restores the static type.
       const mergedProxy = merged.customProxy;
@@ -412,7 +412,7 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
             ...(row.optionsJson ? (JSON.parse(row.optionsJson) as Record<string, unknown>) : {}),
             ...patch.options,
           });
-    if (mergedOptions) assertProxyAllowed(ctx, user.canUseProxy, mergedOptions);
+    assertCustomProxyPermission(mergedOptions?.customProxy, user.canUseProxy, ctx.settings.get().iptvAllowPrivateProxy);
 
     // SSRF gate (layer 1) for edits: only a *changed* URL or proxy needs a fresh
     // check (the stored value was validated when the task was created), but the
@@ -632,23 +632,6 @@ async function assertEgressAllowedAsync(
       throw new AppError('SSRF_BLOCKED', error.reason, { target: error.target });
     }
     throw error;
-  }
-}
-
-/** Custom proxies are an opt-in group capability. */
-function assertProxyAllowed(
-  ctx: AppContext,
-  canUseProxy: boolean,
-  options: { customProxy?: string | undefined } | Record<string, unknown> | undefined,
-): void {
-  const proxy = (options as { customProxy?: unknown } | undefined)?.customProxy;
-  if (proxy === undefined) return;
-  const allowBySetting = ctx.settings.get().iptvAllowPrivateProxy;
-  if (!canUseProxy && !allowBySetting) {
-    throw new AppError(
-      'FORBIDDEN',
-      'Your user group is not allowed to use a custom proxy; ask an administrator to enable it',
-    );
   }
 }
 

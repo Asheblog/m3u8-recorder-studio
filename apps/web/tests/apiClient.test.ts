@@ -11,6 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, apiClient, refreshAccessToken } from '@/lib/apiClient';
+import { iptvApi } from '@/lib/api';
 import { __resetRuntimeForTests, setRuntimeServer } from '@/lib/runtimeConfig';
 import { __resetTokensForTests, getTokens, setTokens } from '@/lib/tokenStore';
 
@@ -80,6 +81,22 @@ describe('apiClient', () => {
     await apiClient.get('/api/files');
 
     expect(calls[0]?.url).toBe('http://192.168.1.9:3000/api/files');
+  });
+
+  it('exchanges a Bearer token for a channel-only playback URL on the selected server', async () => {
+    setRuntimeServer({ id: 'srv-1', name: 'Home', baseUrl: 'https://studio.example' });
+    setTokens({ accessToken: 'access-1', refreshToken: 'refresh-1' });
+    const playbackPath = '/api/iptv/stream-proxy?channelId=channel-1&sig=ticket';
+    const { calls } = installFetch(() => jsonResponse(200, { url: playbackPath }));
+
+    await expect(iptvApi.streamProxyUrl('channel-1')).resolves.toBe('https://studio.example' + playbackPath);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe('https://studio.example/api/iptv/stream-ticket');
+    expect(calls[0]?.init).toMatchObject({
+      method: 'POST',
+      headers: { authorization: 'Bearer access-1' },
+      body: JSON.stringify({ channelId: 'channel-1' }),
+    });
   });
 
   it('strips null/undefined/empty query parameters but keeps zeros', async () => {

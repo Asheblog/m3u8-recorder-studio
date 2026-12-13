@@ -755,7 +755,7 @@ describe('task cancellation', () => {
     }
   }, 45_000);
 
-  it('keeps the partial live recording when a stopped task already wrote output', async () => {
+  it.each(['stop', 'delete'] as const)('handles partial live output on %s', async (action) => {
     // With `--live-real-time-merge` a stopped live recording is a playable file:
     // discarding it would throw away the recording the user just made.
     const hanging = await createHarness({ hangingRecorder: true, globalConcurrency: 1 });
@@ -765,7 +765,11 @@ describe('task cancellation', () => {
         method: 'POST',
         url: '/api/tasks',
         headers: auth(session.accessToken),
-        payload: { url: 'https://example.com/live/partial.m3u8', title: 'partial' },
+        payload: {
+          url: 'https://example.com/live/partial.m3u8',
+          title: 'partial',
+          options: { liveRealTimeMerge: true },
+        },
       });
       expect(created.statusCode).toBe(201);
       const taskId = created.json<{ id: string }>().id;
@@ -784,21 +788,15 @@ describe('task cancellation', () => {
       const fileName = 'partial.ts';
       fs.writeFileSync(`${dir}/${fileName}`, Buffer.alloc(4096, 7));
 
-      const stopped = await hanging.app.inject({
+      const stopped = action === 'stop' ? await hanging.app.inject({
         method: 'POST',
         url: `/api/tasks/${taskId}/stop`,
         headers: auth(session.accessToken),
+      }) : await hanging.app.inject({
+        method: 'DELETE',
+        url: `/api/tasks/${taskId}`,
+        headers: auth(session.accessToken),
       });
-      expect(stopped.statusCode).toBe(200);
-
-      await waitFor(async () => {
-        const response = await hanging.app.inject({
-          method: 'GET',
-          url: `/api/tasks/${taskId}`,
-          headers: auth(session.accessToken),
-        });
-        return response.json<{ status: string }>().status === 'completed';
-      }, 20_000);
 
       const files = await hanging.app.inject({
         method: 'GET',
@@ -808,10 +806,17 @@ describe('task cancellation', () => {
       expect(files.statusCode).toBe(200);
       const registered = files
         .json<Array<{ taskId: string; sizeBytes: number; extension: string }>>()
-        .find((file) => file.taskId === taskId);
-      expect(registered).toBeDefined();
-      expect(registered!.extension).toBe('ts');
-      expect(registered!.sizeBytes).toBeGreaterThan(0);
+        .filter((file) => file.taskId === taskId);
+      if (action === 'delete') {
+        expect(stopped.statusCode).toBe(204);
+        expect(registered).toEqual([]);
+        expect(fs.existsSync(dir)).toBe(false);
+      } else {
+        expect(stopped.statusCode).toBe(200);
+        expect(stopped.json()).toMatchObject({ status: 'completed' });
+        expect(hanging.owned.ctx.recorder.isRunning(taskId)).toBe(false);
+        expect(registered).toEqual([expect.objectContaining({ extension: 'ts', sizeBytes: 4096 })]);
+      }
     } finally {
       await hanging.close();
     }

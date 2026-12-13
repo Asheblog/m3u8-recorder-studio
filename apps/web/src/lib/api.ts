@@ -416,23 +416,15 @@ export const iptvApi = {
     return `${target}&token=${encodeURIComponent(token)}`;
   },
 
-  /**
-   * Same-origin playback URL for a channel.
-   *
-   * hls.js requests the manifest and every segment from the page origin, so a
-   * plain `http://` stream would be blocked as mixed content on an `https://`
-   * page (and would need CORS headers anyway). The relay re-serves the manifest
-   * with rewritten child URLs and streams the segments; the short-lived access
-   * token travels as `?token=` because a `<video>`/XHR media request cannot
-   * attach an Authorization header.
-   */
-  streamProxyUrl(channelId: string, token: string | null): string {
-    const target = joinUrl(
-      apiUrl(''),
-      `${endpoints.iptv.streamProxy}?channelId=${encodeURIComponent(channelId)}`,
+  /** Request a channel-scoped media URL without exposing the API bearer token. */
+  async streamProxyUrl(channelId: string, signal?: AbortSignal): Promise<string> {
+    const baseUrl = apiUrl('');
+    const { url } = await apiClient.post<{ url: string }>(
+      endpoints.iptv.streamTicket,
+      { channelId },
+      { signal },
     );
-    if (token === null || token === '') return target;
-    return `${target}&token=${encodeURIComponent(token)}`;
+    return joinUrl(baseUrl, url);
   },
 };
 

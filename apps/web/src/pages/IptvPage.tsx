@@ -41,7 +41,7 @@ import { useTerminalStore } from '@/stores/terminalStore';
 import { toast } from '@/stores/uiStore';
 import { ApiError } from '@/lib/apiClient';
 import { iptvApi } from '@/lib/api';
-import { useIptvAccess, useIptvChannels, useIptvChannelGroups, useIptvSources, useRecordChannels, useRefreshIptvSource, useDeleteIptvSource, useUpdateSystemSettings } from '@/hooks/queries';
+import { useIptvAccess, useIptvChannels, useIptvChannelGroups, useIptvSources, useIptvStreamTicket, useRecordChannels, useRefreshIptvSource, useDeleteIptvSource, useUpdateSystemSettings } from '@/hooks/queries';
 import { getAccessToken } from '@/lib/tokenStore';
 import { desktopFiles, isDesktop } from '@/lib/desktopBridge';
 import { Badge } from '@/components/ui/Badge';
@@ -266,10 +266,6 @@ export function IptvPage(): React.JSX.Element {
   const user = useAuthStore((state) => state.user);
   const isAdmin = useAuthStore((state) => state.isAdmin());
   const openTab = useTerminalStore((state) => state.openTab);
-  // Token for the same-origin media relay: a `<video>` request cannot carry a
-  // bearer header, so it travels as `?token=` on that route only.
-  const accessToken = getAccessToken();
-
   const sources = useIptvSources();
   const access = useIptvAccess();
   const refreshSource = useRefreshIptvSource();
@@ -283,6 +279,7 @@ export function IptvPage(): React.JSX.Element {
   const [groupTitle, setGroupTitle] = useState('');
   const [page, setPage] = useState(0);
   const [selectedChannel, setSelectedChannel] = useState<IptvChannel | null>(null);
+  const streamTicket = useIptvStreamTicket(selectedChannel?.id ?? null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false);
   const [editingSource, setEditingSource] = useState<IptvSource | null>(null);
@@ -542,12 +539,11 @@ export function IptvPage(): React.JSX.Element {
           {/* Stage ---------------------------------------------------- */}
           <div className="order-1 lg:order-2 xl:sticky xl:top-0 xl:z-10 xl:h-fit xl:order-3">
             <HlsPlayer
-              src={
-                selectedChannel !== null
-                  ? iptvApi.streamProxyUrl(selectedChannel.id, accessToken)
-                  : null
-              }
+              key={selectedChannel?.id}
+              src={streamTicket.data ?? null}
               title={selectedChannel?.name}
+              preparing={selectedChannel !== null && streamTicket.isPending}
+              sourceError={streamTicket.isError ? '无法获取播放凭据，请重试' : undefined}
               placeholder={
                 <span>
                   从下方频道网格选择频道
@@ -577,6 +573,11 @@ export function IptvPage(): React.JSX.Element {
                   </IconButton>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {streamTicket.isError ? (
+                    <Button size="sm" variant="secondary" onClick={() => void streamTicket.refetch()}>
+                      重试预览
+                    </Button>
+                  ) : null}
                   <Button
                     size="sm"
                     variant="primary"

@@ -31,6 +31,8 @@ export interface HlsPlayerProps {
   src: string | null;
   /** Display name (channel title). */
   title?: string;
+  preparing?: boolean;
+  sourceError?: string | undefined;
   /** Rendered above the title bar, inside the video overlay. */
   overlay?: React.ReactNode;
   /** Shown before any channel is chosen. */
@@ -40,7 +42,7 @@ export interface HlsPlayerProps {
 
 type PlayerStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-/** How long a manifest may take before the stage reports a stall. */
+/** How long playback can wait for the first playable media. */
 const START_TIMEOUT_MS = 15_000;
 
 /** Turn an hls.js error into a message a user can act on. */
@@ -68,9 +70,8 @@ function describeHlsError(data: {
   return '播放失败，请更换频道或稍后重试';
 }
 
-export function HlsPlayer({ src, title, overlay, placeholder, className }: HlsPlayerProps) {
+export function HlsPlayer({ src, title, preparing, sourceError, overlay, placeholder, className }: HlsPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<{ destroy: () => void } | null>(null);
 
   const [status, setStatus] = useState<PlayerStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -81,85 +82,83 @@ export function HlsPlayer({ src, title, overlay, placeholder, className }: HlsPl
     const video = videoRef.current;
     if (video === null) return undefined;
 
-    // Tear down the previous stream before attaching a new one.
-    hlsRef.current?.destroy();
-    hlsRef.current = null;
     setErrorMessage(null);
     setPlaying(false);
 
     if (src === null) {
       setStatus('idle');
-      video.removeAttribute('src');
-      video.load();
       return undefined;
     }
 
     setStatus('loading');
-    let cancelled = false;
-    let startTimer: ReturnType<typeof setTimeout> | null = null;
-    /** Details key of the network error hls.js already retried once for. */
-    let retriedNetwork: string | null = null;
+    let stopped = false;
+    let native = false;
+    let hls: { destroy: () => void } | undefined;
 
-    const clearStartTimer = (): void => {
-      if (startTimer !== null) {
-        clearTimeout(startTimer);
-        startTimer = null;
+    const stop = (): void => {
+      if (stopped) return;
+      stopped = true;
+      clearTimeout(startTimer);
+      video.removeEventListener('canplay', onCanPlay);
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('error', onNativeError);
+      hls?.destroy();
+      if (native) {
+        video.removeAttribute('src');
+        video.load();
       }
     };
 
     const fail = (message: string): void => {
-      if (cancelled) return;
-      clearStartTimer();
+      if (stopped) return;
+      stop();
       setStatus('error');
       setErrorMessage(message);
       setPlaying(false);
-      hlsRef.current?.destroy();
-      hlsRef.current = null;
     };
 
-    // A manifest that never arrives must not leave the stage "loading" forever.
-    startTimer = setTimeout(() => {
+    const startTimer = setTimeout(() => {
       fail(`拉流超时（${START_TIMEOUT_MS / 1000} 秒内没有收到直播数据）`);
     }, START_TIMEOUT_MS);
 
     const onNativeError = (): void => fail('浏览器无法解码该直播流');
-
-    const startNative = (): void => {
-      // Safari / iOS has native HLS; Chromium does not.
-      video.src = src;
-      void video
-        .play()
-        .then(() => {
-          if (!cancelled) {
-            clearStartTimer();
-            setStatus('ready');
-            setPlaying(true);
-          }
-        })
-        .catch(() => {
-          // Autoplay policy may block us; the play button is the fallback.
-          if (!cancelled) clearStartTimer();
-        });
+    const onCanPlay = (): void => {
+      clearTimeout(startTimer);
+      setStatus('ready');
+    };
+    const onPlaying = (): void => {
+      onCanPlay();
+      setPlaying(true);
+    };
+    video.addEventListener('canplay', onCanPlay);
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('error', onNativeError);
+    const autoplay = (): void => {
+      if (stopped) return;
+      void video.play().catch(() => {
+        // If autoplay is blocked, the play button remains available.
+      });
     };
 
     void (async () => {
       try {
         const mod = await import('hls.js');
         const Hls = mod.default;
-        if (cancelled) return;
+        if (stopped) return;
 
         if (!Hls.isSupported()) {
           // No MSE: only a browser with native HLS can still play this.
           if (video.canPlayType('application/vnd.apple.mpegurl') !== '') {
-            video.addEventListener('error', onNativeError, { once: true });
-            startNative();
+            native = true;
+            video.src = src;
+            autoplay();
             return;
           }
           fail('当前浏览器不支持 HLS 播放（缺少 MSE 支持）');
           return;
         }
 
-        const hls = new Hls({
+        const player = new Hls({
           // Conservative buffer for LAN servers: fast start, bounded memory.
           maxBufferLength: 20,
           maxMaxBufferLength: 40,
@@ -170,57 +169,19 @@ export function HlsPlayer({ src, title, overlay, placeholder, className }: HlsPl
           manifestLoadingMaxRetry: 2,
           fragLoadingMaxRetry: 3,
         });
-        hlsRef.current = hls;
-
-        let recoveredMedia = false;
-
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (cancelled) return;
-          clearStartTimer();
-          setStatus('ready');
-          void video.play().catch(() => {
-            /* autoplay policy: the play button is the fallback */
-          });
+        hls = player;
+        player.on(Hls.Events.MANIFEST_PARSED, autoplay);
+        player.on(Hls.Events.ERROR, (_event, data) => {
+          if (data.fatal) fail(describeHlsError(data));
         });
-
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (cancelled || !data.fatal) return;
-
-          // One recovery attempt for a decoder hiccup; everything else fails.
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
-            recoveredMedia = true;
-            hls.recoverMediaError();
-            return;
-          }
-
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            // Let hls.js retry each distinct network failure once, then report it.
-            const key = `${data.details ?? 'unknown'}:${data.response?.code ?? ''}`;
-            if (retriedNetwork !== key) {
-              retriedNetwork = key;
-              hls.startLoad();
-              return;
-            }
-          }
-
-          fail(describeHlsError(data));
-        });
-
-        hls.loadSource(src);
-        hls.attachMedia(video);
-        video.addEventListener('error', onNativeError, { once: true });
+        player.loadSource(src);
+        player.attachMedia(video);
       } catch {
         fail('播放器加载失败');
       }
     })();
 
-    return () => {
-      cancelled = true;
-      clearStartTimer();
-      video.removeEventListener('error', onNativeError);
-      hlsRef.current?.destroy();
-      hlsRef.current = null;
-    };
+    return stop;
   }, [src]);
 
   const togglePlay = (): void => {
@@ -250,18 +211,17 @@ export function HlsPlayer({ src, title, overlay, placeholder, className }: HlsPl
         muted={muted}
         playsInline
         controls={false}
-        onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
-        onWaiting={() => setStatus((current) => (current === 'ready' ? 'loading' : current))}
-        onPlaying={() => {
-          setStatus('ready');
-          setPlaying(true);
+        onEnded={() => setPlaying(false)}
+        onWaiting={() => {
+          setPlaying(false);
+          setStatus((current) => (current === 'ready' ? 'loading' : current));
         }}
         className="h-full w-full bg-black object-contain"
       />
 
       {/* Idle / placeholder ---------------------------------------- */}
-      {!hasSource ? (
+      {!hasSource && !preparing && sourceError === undefined ? (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
           <span className="grid h-12 w-12 place-items-center rounded-full border border-white/15 bg-white/5 text-white/60">
             <Play size={20} />
@@ -271,18 +231,18 @@ export function HlsPlayer({ src, title, overlay, placeholder, className }: HlsPl
       ) : null}
 
       {/* Loading ---------------------------------------------------- */}
-      {hasSource && status === 'loading' ? (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/40">
+      {preparing || (hasSource && status === 'loading') ? (
+        <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/40">
           <Loader2 size={22} className="animate-[sf-spin_0.8s_linear_infinite] text-white/80" />
           <p className="text-[11px] text-white/60">正在拉流…</p>
         </div>
       ) : null}
 
       {/* Error ------------------------------------------------------ */}
-      {status === 'error' ? (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 px-6 text-center">
+      {sourceError !== undefined || status === 'error' ? (
+        <div role="alert" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 px-6 text-center">
           <CircleAlert size={22} className="text-[var(--status-recording)]" />
-          <p className="text-[12px] text-white/85">{errorMessage ?? '播放失败'}</p>
+          <p className="text-[12px] text-white/85">{sourceError ?? errorMessage ?? '播放失败'}</p>
           <p className="max-w-[360px] text-[10px] leading-relaxed text-white/45">
             该频道当前无法播放，可尝试其他频道或稍后重试。
           </p>
