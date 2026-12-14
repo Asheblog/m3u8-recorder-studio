@@ -25,6 +25,12 @@ export const endpoints = {
     create: '/api/tasks',
     /** All-or-nothing batch create -> 201 `TaskRecord[]`. */
     batch: '/api/tasks/batch',
+    /**
+     * Inspect a stream's selectable qualities. Body is `{ url, headers?,
+     * customProxy? }` or `{ channelId }` (channel URLs stay server-side).
+     * -> `ProbeStreamResponse`.
+     */
+    probeStream: '/api/tasks/probe-stream',
     stats: '/api/tasks/stats',
     detail: (id: string) => `/api/tasks/${encodeURIComponent(id)}`,
     stop: (id: string) => `/api/tasks/${encodeURIComponent(id)}/stop`,

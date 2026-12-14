@@ -45,6 +45,10 @@ import {
 } from '@/hooks/queries';
 import { useTerminalStore } from '@/stores/terminalStore';
 import { toast } from '@/stores/uiStore';
+import {
+  defaultQualityPolicyFor,
+  useQualityPreferenceStore,
+} from '@/stores/qualityPreferenceStore';
 import { HttpUrlSchema, type CreateTask } from '@m3u8-studio/shared';
 import { useWsConnection } from '@/hooks/useWsConnection';
 
@@ -61,6 +65,8 @@ function CreateGroupDialog({ open, onClose }: { open: boolean; onClose: () => vo
   const [urls, setUrls] = useState('');
   const createGroup = useCreateTaskGroup();
   const createBatch = useCreateTaskBatch();
+  // Batch creation never prompts per task; it records one shared policy.
+  const qualityMode = useQualityPreferenceStore((state) => state.mode);
 
   const pending = createGroup.isPending || createBatch.isPending;
 
@@ -100,7 +106,10 @@ function CreateGroupDialog({ open, onClose }: { open: boolean; onClose: () => vo
           autoStart: true,
           ...(entry.title === undefined ? {} : { title: entry.title }),
         }));
-        await createBatch.mutateAsync({ tasks });
+        await createBatch.mutateAsync({
+          tasks,
+          sharedOptions: { autoSelect: true, qualityPolicy: defaultQualityPolicyFor(qualityMode) },
+        });
         toast.success('任务组已创建', `${group.name} · 已加入 ${validUrls.length} 个任务`);
       } else {
         toast.success('任务组已创建', group.name);

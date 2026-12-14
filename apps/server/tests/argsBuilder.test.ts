@@ -100,6 +100,90 @@ describe('buildRecorderArgs', () => {
   });
 
   /* -------------------------------------------------------------------- */
+  /* Stream selection (headless safety + quality)                         */
+  /* -------------------------------------------------------------------- */
+
+  it('always emits --auto-select by default so a detached recorder never waits for input', () => {
+    // The child runs with `stdio: ['ignore', ...]`: an interactive variant menu
+    // would block forever. `--auto-select` is therefore unconditional unless an
+    // explicit variant/policy replaces it.
+    const { args } = buildRecorderArgs({ ...baseInput, options: {} });
+    expect(args).toContain('--auto-select');
+    expect(args).not.toContain('--select-video');
+  });
+
+  it('maps qualityPolicy "worst" to an explicit filter instead of --auto-select', () => {
+    const { args } = buildRecorderArgs({ ...baseInput, options: { qualityPolicy: 'worst' } });
+    expect(args[args.indexOf('--select-video') + 1]).toBe('worst');
+    // Without this, `DoFilterKeep(audios, null)` drops every separate audio track.
+    expect(args[args.indexOf('--select-audio') + 1]).toBe('best');
+    // The two flags are mutually exclusive: `--auto-select` would win.
+    expect(args).not.toContain('--auto-select');
+  });
+
+  it('maps an explicit variant to a resolution filter', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: {
+        selectedVariant: { resolution: '1280x720', bandwidth: 3_220_000, label: '720p · 3.22 Mbps' },
+      },
+    });
+    // A resolution alone is unambiguous here, so the bitrate is not pinned.
+    expect(args[args.indexOf('--select-video') + 1]).toBe('res=^1280x720$:for=best');
+    expect(args[args.indexOf('--select-audio') + 1]).toBe('best');
+    expect(args).not.toContain('--auto-select');
+  });
+
+  it('pins the bitrate in kilobits when the resolution is ambiguous', () => {
+    // `bwMin`/`bwMax` are compared against `BANDWIDTH` after a *1000 multiply in
+    // `CommandInvoker.ParseStreamFilter`, so bps here would match nothing.
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: {
+        selectedVariant: { resolution: '960x540', bandwidth: 1_192_000, matchBandwidth: true },
+      },
+    });
+    const filter = args[args.indexOf('--select-video') + 1] ?? '';
+    expect(filter).toContain('res=^960x540$');
+    expect(filter).toContain('bwMin=1168');
+    expect(filter).toContain('bwMax=1216');
+    expect(filter).toContain('for=best');
+    expect(filter).not.toContain('1192000');
+  });
+
+  it('requires only the bitrate when the manifest declares no resolution', () => {
+    const { args } = buildRecorderArgs({
+      ...baseInput,
+      options: { selectedVariant: { bandwidth: 2_560_000 } },
+    });
+    const filter = args[args.indexOf('--select-video') + 1] ?? '';
+    expect(filter).not.toContain('res=');
+    expect(filter).toContain('bwMin=2509');
+    expect(filter).toContain('bwMax=2611');
+  });
+
+  it('rejects a variant whose resolution bypassed the schema', () => {
+    expect(() =>
+      buildRecorderArgs({
+        ...baseInput,
+        options: { selectedVariant: { resolution: '1920;rm -rf /' } as never },
+      }),
+    ).toThrow(/resolution/);
+  });
+
+  it('rejects a variant that carries neither resolution nor bandwidth', () => {
+    expect(() =>
+      buildRecorderArgs({ ...baseInput, options: { selectedVariant: {} as never } }),
+    ).toThrow(/resolution or bandwidth/);
+  });
+
+  it('treats qualityPolicy "best" like the default', () => {
+    const { args } = buildRecorderArgs({ ...baseInput, options: { qualityPolicy: 'best' } });
+    expect(args).toContain('--auto-select');
+    expect(args).not.toContain('--select-video');
+  });
+
+  /* -------------------------------------------------------------------- */
   /* ffmpeg wiring (production regression: `ffmpeg not found`)            */
   /* -------------------------------------------------------------------- */
 

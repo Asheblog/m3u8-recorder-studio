@@ -24,7 +24,7 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
-import type { IptvChannel } from '@m3u8-studio/shared';
+import type { IptvChannel, StreamVariant } from '@m3u8-studio/shared';
 
 import { cn, truncateMiddle } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
@@ -46,6 +46,8 @@ export interface PreviewPanelProps {
   onRecord: (channel: IptvChannel) => void;
   recordingPending: boolean;
   onSchedule: (channel: IptvChannel) => void;
+  /** Qualities the preview player discovered for `channel`. */
+  onVariantsDetected?: (info: { variants: StreamVariant[]; hasSeparateAudio: boolean }) => void;
   className?: string;
 }
 
@@ -59,6 +61,7 @@ export function PreviewPanel({
   onRecord,
   recordingPending,
   onSchedule,
+  onVariantsDetected,
   className,
 }: PreviewPanelProps): React.JSX.Element {
   const [copied, setCopied] = useState(false);
@@ -143,6 +146,7 @@ export function PreviewPanel({
             preparing={preparing}
             sourceError={streamError ? '无法获取播放凭据，请重试' : undefined}
             placeholder={<span>正在准备播放…</span>}
+            onVariantsDetected={onVariantsDetected}
             overlay={
               channel.groupTitle !== null && channel.groupTitle !== undefined ? (
                 <Badge className="!bg-black/50 !text-white/70 backdrop-blur">{channel.groupTitle}</Badge>

@@ -16,7 +16,7 @@ import { MemoryRouter } from 'react-router-dom';
 import type { IptvChannel, IptvSource } from '@m3u8-studio/shared';
 
 import { IptvPage } from '@/pages/IptvPage';
-import { iptvApi } from '@/lib/api';
+import { iptvApi, tasksApi } from '@/lib/api';
 import { __resetTokensForTests } from '@/lib/tokenStore';
 import { __resetAuthForTests, useAuthStore } from '@/stores/authStore';
 import { __resetUiForTests } from '@/stores/uiStore';
@@ -96,6 +96,13 @@ function stubBaseApi(): void {
   vi.spyOn(iptvApi, 'listChannelGroups').mockResolvedValue({ groups: ['央视', '卫视'], total: CHANNELS.length });
   vi.spyOn(iptvApi, 'getHealthCheck').mockResolvedValue({ job: null });
   vi.spyOn(iptvApi, 'streamProxyUrl').mockResolvedValue(STREAM_URL);
+  // Fixtures are single-bitrate channels, so the quality probe must answer
+  // "nothing to choose" — that keeps recording immediate (and offline in tests).
+  vi.spyOn(tasksApi, 'probeStream').mockResolvedValue({
+    kind: 'single',
+    hasSeparateAudio: false,
+    variants: [],
+  });
 }
 
 /** The desktop rail only: the narrow-window pill strip repeats the same names. */

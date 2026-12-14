@@ -105,9 +105,18 @@ const SYSTEM_PRESETS: ReadonlyArray<{
   },
   {
     name: '低带宽 (限速 2M)',
-    description: '限速 2MB/s，2 线程，适合共享网络',
+    description: '限速 2MB/s，2 线程，优先 720p 及以下清晰度',
     nameTemplate: '{title}',
-    options: { threadCount: 2, maxSpeed: '2M', downloadRetryCount: 5, muxFormat: 'mp4' },
+    options: {
+      threadCount: 2,
+      maxSpeed: '2M',
+      downloadRetryCount: 5,
+      muxFormat: 'mp4',
+      autoSelect: true,
+      // A bandwidth-capped preset that still records a 4K variant defeats its own
+      // purpose, so the quality policy caps the resolution as well.
+      qualityPolicy: 'max_720p',
+    },
     sortOrder: 20,
   },
   {

@@ -14,15 +14,20 @@
  * all-or-nothing, so validation must be complete up front.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ClipboardPaste, Upload } from 'lucide-react';
-import { HttpUrlSchema, type CreateTask } from '@m3u8-studio/shared';
+import { HttpUrlSchema, type CreateTask, type QualityPolicy } from '@m3u8-studio/shared';
 
 import { cn, truncateMiddle } from '@/lib/utils';
 import { Button } from '@/components/ui/Button';
 import { Field, Select, Textarea } from '@/components/ui/Form';
 import { Modal } from '@/components/ui/Overlay';
 import { useCreateTaskBatch, useCreateTaskGroup, usePresets, useTaskGroups } from '@/hooks/queries';
+import {
+  defaultQualityPolicyFor,
+  QUALITY_POLICY_OPTIONS,
+  useQualityPreferenceStore,
+} from '@/stores/qualityPreferenceStore';
 import { toast } from '@/stores/uiStore';
 
 export interface BatchImportDialogProps {
@@ -64,6 +69,19 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
   const [groupId, setGroupId] = useState('');
   const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+
+  const qualityMode = useQualityPreferenceStore((state) => state.mode);
+  // A batch never prompts: one dialog per URL would be unusable, so it records a
+  // policy. Seeded from the remembered preference, then freely editable.
+  const [qualityPolicy, setQualityPolicy] = useState<QualityPolicy>(() =>
+    defaultQualityPolicyFor(useQualityPreferenceStore.getState().mode),
+  );
+
+  // Re-seed the policy from the remembered preference each time the dialog opens,
+  // so a change made elsewhere is reflected without a reload.
+  useEffect(() => {
+    if (open) setQualityPolicy(defaultQualityPolicyFor(qualityMode));
+  }, [open, qualityMode]);
 
   const presets = usePresets();
   const groups = useTaskGroups();
@@ -138,7 +156,18 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
         return task;
       });
 
-      const created = await createBatch.mutateAsync({ tasks });
+      // Batch entries only carry a preset id, so the preset's options have to be
+      // expanded here (the server merges preset < sharedOptions < per-item, which
+      // means these values win over the preset — that is the intent: the quality
+      // selector is an explicit choice for this import).
+      const presetOptions = (presets.data ?? []).find((preset) => preset.id === presetId)?.options ?? {};
+      const sharedOptions = {
+        autoSelect: true,
+        ...presetOptions,
+        qualityPolicy,
+      };
+
+      const created = await createBatch.mutateAsync({ tasks, sharedOptions });
       toast.success('批量导入完成', `已创建 ${created.length} 个任务`);
       onCreated?.(created.map((task) => task.id));
       setText('');
@@ -210,12 +239,20 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
           />
         </Field>
 
-        <div className="grid gap-2.5 sm:grid-cols-2">
+        <div className="grid gap-2.5 sm:grid-cols-3">
           <Field label="统一预设">
             <Select value={presetId} onChange={(event) => setPresetId(event.target.value)} options={presetOptions} />
           </Field>
           <Field label="归入任务组">
             <Select value={groupId} onChange={(event) => setGroupId(event.target.value)} options={groupOptions} />
+          </Field>
+          <Field label="清晰度策略" hint="批量导入不逐个询问，统一按此策略录制">
+            <Select
+              value={qualityPolicy}
+              onChange={(event) => setQualityPolicy(event.target.value as QualityPolicy)}
+              options={QUALITY_POLICY_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+              aria-label="清晰度策略"
+            />
           </Field>
         </div>
 

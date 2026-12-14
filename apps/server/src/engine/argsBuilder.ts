@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { RecordingOptions } from '@m3u8-studio/shared';
+import type { QualityPolicy, RecordingOptions, SelectedStreamVariant } from '@m3u8-studio/shared';
 import { sanitizeFileName } from '@m3u8-studio/shared';
 
 /**
@@ -117,6 +117,95 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
+/** Same shape the schema enforces; re-checked because this is the argv boundary. */
+const RESOLUTION_RE = /^\d{2,5}x\d{2,5}$/;
+const MAX_BANDWIDTH = 1_000_000_000;
+
+/**
+ * Re-validate a `selectedVariant` before it becomes an argv element.
+ *
+ * The value normally arrives through `RecordingOptionsSchema`, but this module is
+ * the last gate between a request and the child's argument parser, so it never
+ * trusts its caller. Anything not matching the documented shape fails loudly
+ * instead of being reinterpreted as a flag.
+ */
+function normaliseSelectedVariant(variant: SelectedStreamVariant): {
+  readonly resolution?: string;
+  readonly bandwidth?: number;
+  readonly matchBandwidth: boolean;
+} {
+  const { resolution, bandwidth } = variant;
+  if (resolution === undefined && bandwidth === undefined) {
+    throw new Error('selectedVariant must specify resolution or bandwidth');
+  }
+  if (resolution !== undefined && !RESOLUTION_RE.test(resolution)) {
+    throw new Error(`Invalid selectedVariant resolution: "${resolution}"`);
+  }
+  if (bandwidth !== undefined) {
+    if (!Number.isFinite(bandwidth) || bandwidth <= 0 || bandwidth > MAX_BANDWIDTH) {
+      throw new Error(`Invalid selectedVariant bandwidth: "${String(bandwidth)}"`);
+    }
+  }
+  return {
+    ...(resolution === undefined ? {} : { resolution }),
+    ...(bandwidth === undefined ? {} : { bandwidth: Math.round(bandwidth) }),
+    matchBandwidth: variant.matchBandwidth === true,
+  };
+}
+
+/**
+ * Build the `--select-video` filter for one chosen variant.
+ *
+ * `bwMin`/`bwMax` are **kilobits per second**: `CommandInvoker.ParseStreamFilter`
+ * multiplies each value by 1000 before comparing it with the manifest's
+ * `BANDWIDTH`, so passing raw bits would filter everything out with zero matches.
+ * A ±2 % window absorbs the rounding between `BANDWIDTH` and `AVERAGE-BANDWIDTH`
+ * without overlapping the neighbouring variant.
+ */
+export function buildVariantFilter(variant: SelectedStreamVariant): string {
+  const normalised = normaliseSelectedVariant(variant);
+  const parts: string[] = [];
+  if (normalised.resolution !== undefined) {
+    // Anchored so `1920x1080` cannot also match e.g. `11920x1080`.
+    parts.push(`res=^${normalised.resolution}$`);
+  }
+  const { bandwidth } = normalised;
+  // A resolution alone is only ambiguous when another variant shares it
+  // (`CCTV-4 Europe`: two `960x540` entries), which the picker flags with
+  // `matchBandwidth`. Without a resolution the bitrate is the only identity.
+  if (bandwidth !== undefined && (normalised.matchBandwidth || normalised.resolution === undefined)) {
+    const kbps = Math.round(bandwidth / 1000);
+    const tolerance = Math.max(2, Math.round(kbps * 0.02));
+    parts.push(`bwMin=${Math.max(0, kbps - tolerance)}`);
+    parts.push(`bwMax=${kbps + tolerance}`);
+  }
+  parts.push('for=best');
+  return parts.join(':');
+}
+
+/** Apply the non-interactive stream selection for one task's options. */
+function applyStreamSelection(args: string[], options: RecordingOptions): void {
+  if (options.selectedVariant !== undefined) {
+    // `--auto-select` must NOT accompany this: it would win and the pick would be lost.
+    args.push('--select-video', buildVariantFilter(options.selectedVariant));
+    // Without this the separate audio renditions are filtered out entirely.
+    args.push('--select-audio', 'best');
+    return;
+  }
+
+  const policy: QualityPolicy = options.qualityPolicy ?? 'best';
+  if (policy === 'worst') {
+    args.push('--select-video', 'worst');
+    args.push('--select-audio', 'best');
+    return;
+  }
+
+  // `best` — and every cap that the caller already resolved into a variant —
+  // falls back to the engine's own default selection, which also handles audio
+  // and subtitle renditions optimally.
+  args.push('--auto-select');
+}
+
 /**
  * `HH:MM:SS` with real minute/second ranges, or plain seconds.
  * The schema already validates this; the check is repeated here so a caller that
@@ -179,9 +268,23 @@ export function buildRecorderArgs(input: BuildArgsInput): BuiltArgs {
   }
 
   // ---- stream selection ---------------------------------------------------
-  if (options.autoSelect === true) {
-    args.push('--auto-select');
-  }
+  //
+  // The recorder is spawned detached (`stdio: ['ignore', 'pipe', 'pipe']`), so it
+  // can never receive the keystrokes its interactive variant menu waits for.
+  // Every branch below therefore terminates in a non-interactive selector.
+  //
+  // Two engine behaviours, verified against `N_m3u8DL-RE` `Program.cs` and
+  // `FilterUtil.cs`, constrain the emitted flags:
+  //
+  // 1. `--auto-select` **short-circuits** the video filter (`if (AutoSelect) …
+  //    else if (VideoFilter != null) …`), so combining the two silently ignores
+  //    the user's choice. The two flags are mutually exclusive here.
+  // 2. `DoFilterKeep(audios, null)` returns an empty list, and the selected
+  //    streams become `video + audio + subtitle`. A `--select-video` run without
+  //    `--select-audio` therefore **drops** every `#EXT-X-MEDIA:TYPE=AUDIO`
+  //    rendition — real (measured) on `BabyFirst (720p)`, which would record
+  //    without sound. `--select-audio best` is always paired with it.
+  applyStreamSelection(args, options);
 
   // ---- request headers ----------------------------------------------------
   if (options.headers) {

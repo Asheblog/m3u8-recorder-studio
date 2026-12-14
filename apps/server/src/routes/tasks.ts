@@ -5,6 +5,7 @@ import {
   CreateTaskGroupSchema,
   CreateTaskSchema,
   PartialRecordingOptionsSchema,
+  ProbeStreamRequestSchema,
   RecordingOptionsSchema,
   UpdateTaskGroupSchema,
   TaskStatusSchema,
@@ -13,15 +14,16 @@ import {
 import { z } from 'zod';
 
 import type { AppContext } from '../context.js';
-import { mediaFiles, tasks, taskGroups } from '../db/schema.js';
+import { mediaFiles, tasks, taskGroups, taskPresets, iptvChannels, iptvSources, groupIptvAccess } from '../db/schema.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { assertCustomProxyPermission, assertEgressAllowed } from '../security/egressGuard.js';
 import { requireUser } from '../security/rbac.js';
 import { SsrfError } from '../security/ssrf.js';
-import { toTaskGroup, toTaskRecord } from '../services/mappers.js';
+import { toTaskGroup, toTaskRecord, parseOptions, parseStringArray } from '../services/mappers.js';
 import { clientIp, clientUserAgent } from '../services/audit.js';
+import { probeHlsVariants } from '../services/hlsProbe.js';
 
 /**
  * `/api/tasks` — task lifecycle, per-user groups, live stats and log tails.
@@ -181,6 +183,25 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     }
     const { tasks: items, sharedOptions } = parsed.data;
 
+    /**
+     * Batch entries only reference a preset by id, so the preset's own options
+     * have to be expanded here — otherwise `presetId` stays pure traceability and
+     * a batch created with "低带宽 (限速 2M)" would silently record at full quality.
+     * Precedence: preset < sharedOptions < per-item options.
+     */
+    const presetOptionsFor = (presetId: string | null | undefined): Record<string, unknown> => {
+      if (!presetId) return {};
+      const preset = ctx.dbh.db
+        .select()
+        .from(taskPresets)
+        .where(eq(taskPresets.id, presetId))
+        .get();
+      if (!preset) return {};
+      // A preset owned by somebody else must never leak its options into this batch.
+      if (preset.isSystem !== true && preset.userId !== user.id && preset.userId !== null) return {};
+      return parseOptions(preset.optionsJson) as Record<string, unknown>;
+    };
+
     // Validate everything *before* creating anything: a batch is all-or-nothing.
     for (const item of items) {
       if (item.groupId) {
@@ -191,7 +212,10 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
           .get();
         if (!group) throw new AppError('NOT_FOUND', `Task group ${item.groupId} not found`);
       }
-      const merged = mergeOptions(sharedOptions, item.options);
+      const merged = mergeOptions(
+        mergeOptions(presetOptionsFor(item.presetId), sharedOptions),
+        item.options,
+      );
       assertCustomProxyPermission(merged.customProxy, user.canUseProxy, ctx.settings.get().iptvAllowPrivateProxy);
       // `mergeOptions` returns a loose record; the schemas above already proved the
       // value is a `CustomProxy` string, so the cast only restores the static type.
@@ -213,7 +237,10 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         groupId: item.groupId ?? null,
         presetId: item.presetId ?? null,
         priority: item.priority ?? 50,
-        options: mergeOptions(sharedOptions, item.options),
+        options: mergeOptions(
+          mergeOptions(presetOptionsFor(item.presetId), sharedOptions),
+          item.options,
+        ),
       })),
     );
 
@@ -228,6 +255,107 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     });
 
     return reply.code(201).send(created);
+  });
+
+  /* ---------------------------------------------------------------------- */
+  /* POST /api/tasks/probe-stream                                           */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * Report the selectable qualities of a stream so the quality dialog can offer
+   * real choices instead of guesses.
+   *
+   * Two shapes, because the caller either owns a URL (workspace / batch /
+   * schedule) or a saved channel:
+   *
+   * - `{ url, headers?, customProxy? }` — the pasted-link case.
+   * - `{ channelId }` — the IPTV case, where the channel's URL is never handed to
+   *   the browser: it is resolved server-side under the **same ACL** the channel
+   *   list and the record endpoint enforce, so this route cannot become a probe
+   *   oracle for another group's streams.
+   *
+   * A probe never blocks recording: `probeHlsVariants` reports `unreachable`
+   * instead of throwing for transport problems, so the UI can fall back to the
+   * default (highest) quality. Only an SSRF policy decision is surfaced as an
+   * error, because that is a real refusal the user must see.
+   */
+  fastify.post('/probe-stream', { preHandler: fastify.requireAuth }, async (request, reply) => {
+    const user = requireUser(request);
+    const parsed = ProbeStreamRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError('VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Invalid probe payload');
+    }
+    const payload = parsed.data;
+    const settings = ctx.settings.get();
+    const allowPrivate = settings.iptvAllowPrivateProxy === true;
+
+    const runProbe = async (
+      url: string,
+      proxyUrl: string | null | undefined,
+      headers: Record<string, string> | undefined,
+    ) => {
+      try {
+        return await probeHlsVariants({
+          url,
+          allowPrivate,
+          proxyUrl,
+          headers,
+        });
+      } catch (error) {
+        if (error instanceof SsrfError) {
+          throw new AppError('SSRF_BLOCKED', error.reason);
+        }
+        throw error;
+      }
+    };
+
+    reply.header('Cache-Control', 'no-store');
+
+    if (payload.channelId !== undefined) {
+      if (!settings.iptvEnabled) {
+        throw new AppError('FORBIDDEN', 'The IPTV feature is disabled on this instance');
+      }
+      const channel = ctx.dbh.db
+        .select()
+        .from(iptvChannels)
+        .where(eq(iptvChannels.id, payload.channelId))
+        .get();
+      if (!channel || channel.isEnabled !== true) {
+        throw new AppError('NOT_FOUND', 'Channel not found');
+      }
+      const source = ctx.dbh.db
+        .select()
+        .from(iptvSources)
+        .where(eq(iptvSources.id, channel.sourceId))
+        .get();
+      if (!source || source.isEnabled !== true) {
+        throw new AppError('NOT_FOUND', 'Channel not found');
+      }
+
+      // Same visibility rule as `/api/iptv/channels`: a channel the caller cannot
+      // list must also be unprobeable, or the 404 above becomes a lie.
+      if (user.role !== 'admin' && source.userId !== user.id) {
+        const isGlobal = source.userId === null;
+        let granted = false;
+        if (isGlobal && user.groupId !== null) {
+          const access = ctx.dbh.db
+            .select()
+            .from(groupIptvAccess)
+            .where(eq(groupIptvAccess.groupId, user.groupId))
+            .get();
+          granted =
+            access !== undefined &&
+            (access.allowAllSources === true ||
+              parseStringArray(access.sourceIdsJson).includes(source.id));
+        }
+        if (!granted) throw new AppError('NOT_FOUND', 'Channel not found');
+      }
+
+      return runProbe(channel.url, source.customProxy ?? null, undefined);
+    }
+
+    assertCustomProxyPermission(payload.customProxy, user.canUseProxy, allowPrivate);
+    return runProbe(payload.url as string, payload.customProxy ?? null, payload.headers);
   });
 
   /* ---------------------------------------------------------------------- */

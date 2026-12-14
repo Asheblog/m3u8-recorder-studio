@@ -33,6 +33,7 @@ import {
   MaxSpeedSchema,
   type CreateTask,
   type MuxFormat,
+  type ProbeStreamResponse,
   type RecordingOptions,
   type TaskGroup,
   type TaskPreset,
@@ -44,7 +45,14 @@ import { Field, Input, Select, Switch } from '@/components/ui/Form';
 import { SectionTitle } from '@/components/ui/Card';
 import { useCreateTask } from '@/hooks/queries';
 import { toast } from '@/stores/uiStore';
+import { tasksApi } from '@/lib/api';
+import {
+  defaultQualityPolicyFor,
+  QUALITY_MODE_OPTIONS,
+  useQualityPreferenceStore,
+} from '@/stores/qualityPreferenceStore';
 import { PresetsManagerDialog } from '@/components/tasks/PresetsManagerDialog';
+import { QualityPickerDialog, type QualitySelection } from '@/components/tasks/QualityPickerDialog';
 
 export interface NewTaskBarProps {
   presets: TaskPreset[] | undefined;
@@ -90,9 +98,21 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
   const [liveRecordLimit, setLiveRecordLimit] = useState('');
   const [liveRealTimeMerge, setLiveRealTimeMerge] = useState(false);
   const [liveKeepSegments, setLiveKeepSegments] = useState(false);
-  const [autoSelect, setAutoSelect] = useState(true);
   const [adKeyword, setAdKeyword] = useState('');
   const [headers, setHeaders] = useState<HeaderRow[]>([]);
+
+  // Quality behaviour is a remembered preference, not a per-task field: the user
+  // is answering "should I be asked?" once. The per-task answer produced by the
+  // dialog lives in the created task's `options`.
+  const qualityMode = useQualityPreferenceStore((state) => state.mode);
+  const setQualityMode = useQualityPreferenceStore((state) => state.setMode);
+  const [probing, setProbing] = useState(false);
+  const [pendingProbe, setPendingProbe] = useState<{
+    url: string;
+    variants: ProbeStreamResponse['variants'];
+    hasSeparateAudio: boolean;
+    base: RecordingOptions;
+  } | null>(null);
 
   const createTask = useCreateTask();
   const fallbackRef = useRef<HTMLInputElement | null>(null);
@@ -120,8 +140,15 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
   );
 
   /** Merge preset options + explicit overrides into one `RecordingOptions`. */
-  const buildOptions = (): RecordingOptions | undefined => {
-    const merged: RecordingOptions = { ...(selectedPreset?.options ?? {}) };
+  const buildOptions = (overrides: Partial<RecordingOptions> = {}): RecordingOptions | undefined => {
+    const merged: RecordingOptions = {
+      ...(selectedPreset?.options ?? {}),
+      // Always set: the recorder runs detached, so the engine must never fall back
+      // to its interactive variant menu. This used to depend on the drawer being
+      // open, which silently left a paste-and-go recording with no selector.
+      autoSelect: true,
+      ...overrides,
+    };
 
     if (saveName.trim() !== '') merged.saveName = saveName.trim();
     if (threadCount.trim() !== '') {
@@ -145,10 +172,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
     if (liveRealTimeMerge) merged.liveRealTimeMerge = true;
     if (liveKeepSegments) merged.liveKeepSegments = true;
     if (adKeyword.trim() !== '') merged.adKeyword = adKeyword.trim();
-    if (advancedOpen) {
-      merged.muxFormat = muxFormat;
-      merged.autoSelect = autoSelect;
-    }
+    if (advancedOpen) merged.muxFormat = muxFormat;
 
     const headerMap: Record<string, string> = {};
     for (const row of headers) {
@@ -162,6 +186,49 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
     if (Object.keys(headerMap).length > 0) merged.headers = headerMap;
 
     return Object.keys(merged).length > 0 ? merged : undefined;
+  };
+
+  /**
+   * Headers that will actually be accepted, in the same shape the probe needs.
+   *
+   * A header the schema rejects is silently dropped by `buildOptions`, so the
+   * probe must filter identically — otherwise it would fetch with a Referer the
+   * recording then does not send, and report qualities for a different request.
+   */
+  const validHeaders = (): Record<string, string> | undefined => {
+    const map: Record<string, string> = {};
+    for (const row of headers) {
+      const name = row.name.trim();
+      const value = row.value.trim();
+      if (name === '' || value === '') continue;
+      if (HeaderNameSchema.safeParse(name).success && HeaderValueSchema.safeParse(value).success) {
+        map[name] = value;
+      }
+    }
+    return Object.keys(map).length > 0 ? map : undefined;
+  };
+
+  /** Create the task with the given options and reset the composer on success. */
+  const createWith = async (urlValue: string, options: RecordingOptions | undefined): Promise<void> => {
+    const payload: CreateTask = {
+      url: urlValue,
+      autoStart: true,
+      ...(title.trim() === '' ? {} : { title: title.trim().slice(0, 200) }),
+      ...(presetId === '' ? {} : { presetId }),
+      ...(groupId === '' ? {} : { groupId }),
+      ...(options === undefined ? {} : { options }),
+    };
+    try {
+      const task = await createTask.mutateAsync(payload);
+      toast.success('录制任务已创建', task.title ?? task.url);
+      setUrl('');
+      setTitle('');
+      setSaveName('');
+      setHeaders([]);
+      onCreated?.(task.id);
+    } catch (error) {
+      toast.error('创建任务失败', error instanceof Error ? error.message : undefined);
+    }
   };
 
   const submit = async (): Promise<void> => {
@@ -183,28 +250,64 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
       return;
     }
 
-    const payload: CreateTask = {
-      url: parsedUrl.data,
-      autoStart: true,
-      ...(title.trim() === '' ? {} : { title: title.trim().slice(0, 200) }),
-      ...(presetId === '' ? {} : { presetId }),
-      ...(groupId === '' ? {} : { groupId }),
-    };
+    // A preset that pins a quality policy (e.g. 低带宽 → max_720p) is an explicit
+    // instruction: honour it and skip both the preference and the probe.
+    const presetPolicy = selectedPreset?.options?.qualityPolicy;
+    const presetPinsQuality = presetPolicy !== undefined && presetPolicy !== 'best';
 
-    const options = buildOptions();
-    if (options !== undefined) payload.options = options;
-
-    try {
-      const task = await createTask.mutateAsync(payload);
-      toast.success('录制任务已创建', task.title ?? task.url);
-      setUrl('');
-      setTitle('');
-      setSaveName('');
-      setHeaders([]);
-      onCreated?.(task.id);
-    } catch (error) {
-      toast.error('创建任务失败', error instanceof Error ? error.message : undefined);
+    if (qualityMode !== 'ask' || presetPinsQuality) {
+      const policy = presetPinsQuality ? presetPolicy : defaultQualityPolicyFor(qualityMode);
+      await createWith(parsedUrl.data, buildOptions({ qualityPolicy: policy }));
+      return;
     }
+
+    // `ask`: probe once, and only interrupt when there is a real choice. Any
+    // probe failure (or a single-variant / non-HLS answer) records immediately.
+    setProbing(true);
+    let probe: ProbeStreamResponse | null = null;
+    const probeHeaders = validHeaders();
+    try {
+      probe = await tasksApi.probeStream({
+        url: parsedUrl.data,
+        ...(customProxy.trim() === '' ? {} : { customProxy: customProxy.trim() }),
+        ...(probeHeaders === undefined ? {} : { headers: probeHeaders }),
+      });
+    } catch {
+      // Probing is an optimisation for the prompt, never a gate.
+      probe = null;
+    } finally {
+      setProbing(false);
+    }
+
+    if (probe !== null && probe.kind === 'master' && probe.variants.length >= 2) {
+      setPendingProbe({
+        url: parsedUrl.data,
+        variants: probe.variants,
+        hasSeparateAudio: probe.hasSeparateAudio,
+        base: buildOptions({ qualityPolicy: 'best' }) ?? { autoSelect: true },
+      });
+      return;
+    }
+
+    await createWith(parsedUrl.data, buildOptions({ qualityPolicy: 'best' }));
+  };
+
+  const confirmQuality = async (selection: QualitySelection): Promise<void> => {
+    const pending = pendingProbe;
+    setPendingProbe(null);
+    if (pending === null) return;
+    if (selection.rememberBest) setQualityMode('best');
+    // The URL is the one that was probed, not whatever the field holds now.
+    const { autoSelect: _ignored, qualityPolicy: _policy, ...rest } = pending.base;
+    await createWith(pending.url, {
+      ...rest,
+      autoSelect: true,
+      // An explicit variant already encodes the choice; adding a policy as well
+      // would leave two competing instructions in the stored options.
+      ...(selection.selectedVariant === undefined
+        ? { qualityPolicy: selection.qualityPolicy ?? 'best' }
+        : { selectedVariant: selection.selectedVariant }),
+    });
   };
 
   const addHeaderRow = (): void => {
@@ -243,7 +346,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
         </Field>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button variant="primary" icon={<CirclePlay size={14} />} loading={createTask.isPending} onClick={() => void submit()}>
+          <Button variant="primary" icon={<CirclePlay size={14} />} loading={createTask.isPending || probing} onClick={() => void submit()}>
             开始录制
           </Button>
           <IconButton
@@ -336,7 +439,17 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
           <div className="mt-3 grid gap-2 md:grid-cols-3">
             <Switch checked={liveRealTimeMerge} onChange={setLiveRealTimeMerge} label="实时合并分片" description="边录边合并，中断时也有可播放文件" />
             <Switch checked={liveKeepSegments} onChange={setLiveKeepSegments} label="保留临时分片" description="直播结束后保留 .ts 分片以便复查" />
-            <Switch checked={autoSelect} onChange={setAutoSelect} label="自动选择最佳码流" description="在 master playlist 中选择最高清晰度" />
+            <Field label="清晰度偏好" hint="选「询问」时，仅当源真的提供多个清晰度才弹窗。">
+              <Select
+                value={qualityMode}
+                onChange={(event) => setQualityMode(event.target.value as typeof qualityMode)}
+                options={QUALITY_MODE_OPTIONS.map((option) => ({
+                  value: option.value,
+                  label: option.label,
+                }))}
+                aria-label="清晰度偏好"
+              />
+            </Field>
           </div>
 
           {/* Request headers ---------------------------------------- */}
@@ -400,6 +513,16 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
       ) : null}
 
       <PresetsManagerDialog open={presetsOpen} onClose={() => setPresetsOpen(false)} />
+
+      <QualityPickerDialog
+        open={pendingProbe !== null}
+        title={title.trim() !== '' ? title.trim() : undefined}
+        variants={pendingProbe?.variants ?? []}
+        hasSeparateAudio={pendingProbe?.hasSeparateAudio === true}
+        onCancel={() => setPendingProbe(null)}
+        onConfirm={(selection) => void confirmQuality(selection)}
+        pending={createTask.isPending}
+      />
     </section>
   );
 }

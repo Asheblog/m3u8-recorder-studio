@@ -31,6 +31,7 @@ import type {
   IptvHealthCheckJob,
   IptvSource,
   MediaFile,
+  RecordingOptions,
   ScheduledRecording,
   StartIptvHealthCheck,
   SystemSettings,
@@ -597,11 +598,23 @@ export function useRefreshIptvSource(): UseMutationResult<IptvSource, Error, str
   });
 }
 
-/** `POST /api/iptv/channels/record` — server derives url/title per channel. */
-export function useRecordChannels(): UseMutationResult<TaskRecord[], Error, string[]> {
+/**
+ * `POST /api/iptv/channels/record` — server derives url/title per channel.
+ *
+ * Accepts a bare id list (records with the server defaults) or an explicit body
+ * when the caller has a per-batch quality decision to pass along.
+ */
+export function useRecordChannels(): UseMutationResult<
+  TaskRecord[],
+  Error,
+  string[] | { channelIds: string[]; options?: RecordingOptions }
+> {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (channelIds: string[]) => iptvApi.recordChannels(channelIds),
+    mutationFn: (input: string[] | { channelIds: string[]; options?: RecordingOptions }) =>
+      Array.isArray(input)
+        ? iptvApi.recordChannels(input)
+        : iptvApi.recordChannels(input.channelIds, input.options),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.stats });

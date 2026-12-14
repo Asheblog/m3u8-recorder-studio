@@ -8,13 +8,14 @@
 
 import { useEffect, useState } from 'react';
 import { Pencil, Plus, Trash2 } from 'lucide-react';
-import { CreateTaskPresetSchema, type MuxFormat, type TaskPreset } from '@m3u8-studio/shared';
+import { CreateTaskPresetSchema, type MuxFormat, type QualityPolicy, type TaskPreset } from '@m3u8-studio/shared';
 
 import { useCreatePreset, useDeletePreset, usePresets, useUpdatePreset } from '@/hooks/queries';
 import { Badge } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
 import { Field, Input, Select, Switch } from '@/components/ui/Form';
 import { ConfirmDialog, Modal } from '@/components/ui/Overlay';
+import { QUALITY_POLICY_OPTIONS } from '@/stores/qualityPreferenceStore';
 import { toast } from '@/stores/uiStore';
 
 export interface PresetsManagerDialogProps {
@@ -36,7 +37,8 @@ interface Draft {
   customProxy: string;
   liveRealTimeMerge: boolean;
   liveKeepSegments: boolean;
-  autoSelect: boolean;
+  /** Quality policy pinned by this preset (`best` = let the engine pick highest). */
+  qualityPolicy: QualityPolicy;
 }
 
 const EMPTY: Draft = {
@@ -53,7 +55,7 @@ const EMPTY: Draft = {
   customProxy: '',
   liveRealTimeMerge: false,
   liveKeepSegments: false,
-  autoSelect: true,
+  qualityPolicy: 'best',
 };
 
 function draftFrom(preset: TaskPreset): Draft {
@@ -72,7 +74,7 @@ function draftFrom(preset: TaskPreset): Draft {
     customProxy: o.customProxy ?? '',
     liveRealTimeMerge: o.liveRealTimeMerge === true,
     liveKeepSegments: o.liveKeepSegments === true,
-    autoSelect: o.autoSelect !== false,
+    qualityPolicy: o.qualityPolicy ?? 'best',
   };
 }
 
@@ -97,7 +99,9 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
     return {
       ...list.find((preset) => preset.id === draft.id)?.options,
       muxFormat: draft.muxFormat,
-      autoSelect: draft.autoSelect,
+      // Always set: a preset must never leave the recorder on its interactive menu.
+      autoSelect: true,
+      qualityPolicy: draft.qualityPolicy,
       liveRealTimeMerge: draft.liveRealTimeMerge,
       liveKeepSegments: draft.liveKeepSegments,
       threadCount: draft.threadCount === '' ? undefined : Number(draft.threadCount),
@@ -228,7 +232,16 @@ export function PresetsManagerDialog({ open, onClose }: PresetsManagerDialogProp
           <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5">
             <Switch checked={draft.liveRealTimeMerge} onChange={(v) => setDraft({ ...draft, liveRealTimeMerge: v })} label="实时合并" />
             <Switch checked={draft.liveKeepSegments} onChange={(v) => setDraft({ ...draft, liveKeepSegments: v })} label="保留分片" />
-            <Switch checked={draft.autoSelect} onChange={(v) => setDraft({ ...draft, autoSelect: v })} label="自动选流" />
+            <div className="min-w-[190px]">
+              <Field label="清晰度策略" hint="决定多清晰度流默认录哪一档">
+                <Select
+                  value={draft.qualityPolicy}
+                  onChange={(e) => setDraft({ ...draft, qualityPolicy: e.target.value as QualityPolicy })}
+                  options={QUALITY_POLICY_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+                  aria-label="清晰度策略"
+                />
+              </Field>
+            </div>
           </div>
           <div className="mt-2.5 flex justify-end">
             <Button variant="primary" size="sm" icon={editing ? undefined : <Plus size={12} />} loading={pending} onClick={() => void save()}>

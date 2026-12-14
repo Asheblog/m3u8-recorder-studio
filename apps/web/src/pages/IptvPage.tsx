@@ -17,10 +17,10 @@
  * Transport stays out of this file: everything comes from `hooks/queries`.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus, ShieldCheck, Signal, Settings2, Square, Tv, CirclePlay } from 'lucide-react';
-import type { IptvChannel, IptvSource } from '@m3u8-studio/shared';
+import type { IptvChannel, IptvSource, RecordingOptions, StreamVariant } from '@m3u8-studio/shared';
 
 import { cn, debounce } from '@/lib/utils';
 import { useAuthStore } from '@/stores/authStore';
@@ -50,6 +50,12 @@ import { ChannelBrowser } from '@/components/iptv/ChannelBrowser';
 import { IptvSourceDialog } from '@/components/iptv/IptvSourceDialog';
 import { PreviewPanel } from '@/components/iptv/PreviewPanel';
 import { SourceRail } from '@/components/iptv/SourceRail';
+import { QualityPickerDialog, type QualitySelection } from '@/components/tasks/QualityPickerDialog';
+import {
+  defaultQualityPolicyFor,
+  useQualityPreferenceStore,
+} from '@/stores/qualityPreferenceStore';
+import { tasksApi } from '@/lib/api';
 import { ScheduleDialog, type ScheduleChannelSeed } from '@/components/schedules/ScheduleDialog';
 
 const PAGE_SIZE = 60;
@@ -81,6 +87,19 @@ export function IptvPage(): React.JSX.Element {
   const [deletingSource, setDeletingSource] = useState<IptvSource | null>(null);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [scheduleSeed, setScheduleSeed] = useState<ScheduleChannelSeed | null>(null);
+
+  // --- Quality selection -------------------------------------------------
+  const qualityMode = useQualityPreferenceStore((state) => state.mode);
+  const setQualityMode = useQualityPreferenceStore((state) => state.setMode);
+  /** Qualities the preview player already discovered, keyed by channel id. */
+  const previewVariants = useRef(new Map<string, { variants: StreamVariant[]; hasSeparateAudio: boolean }>());
+  const [probing, setProbing] = useState(false);
+  const [qualityPrompt, setQualityPrompt] = useState<{
+    channelId: string;
+    title: string;
+    variants: StreamVariant[];
+    hasSeparateAudio: boolean;
+  } | null>(null);
 
   // A 403 from `/iptv/sources` means the whole IPTV feature is disabled.
   const iptvDisabled =
@@ -229,11 +248,16 @@ export function IptvPage(): React.JSX.Element {
     [channelList],
   );
 
-  const recordSelected = useCallback(
-    async (channelIds: string[]): Promise<void> => {
-      if (channelIds.length === 0) return;
+  /** Enqueue the channels with the given options and surface the result. */
+  const submitRecord = useCallback(
+    async (channelIds: string[], options: RecordingOptions | null): Promise<void> => {
       try {
-        const tasks = await recordChannels.mutateAsync(channelIds);
+        // `null` means "the server's own defaults" (`autoSelect` + real-time merge +
+        // highest quality), which keeps the request identical to the pre-quality
+        // behaviour for every single-bitrate channel.
+        const tasks = await recordChannels.mutateAsync(
+          options === null ? channelIds : { channelIds, options },
+        );
         toast.success(
           '已加入录制队列',
           `${tasks.length} 个频道${user?.username === undefined ? '' : ` · ${user.username}`}`,
@@ -248,7 +272,111 @@ export function IptvPage(): React.JSX.Element {
         );
       }
     },
-    [recordChannels, openTab, user?.username],
+    [openTab, recordChannels, user?.username],
+  );
+
+  /** Default options every IPTV recording starts from. */
+  const baseOptions = useCallback(
+    (extra: Partial<RecordingOptions>): RecordingOptions => ({
+      // The recorder runs detached, so it must never reach its interactive menu.
+      autoSelect: true,
+      liveRealTimeMerge: true,
+      ...extra,
+    }),
+    [],
+  );
+
+  /**
+   * Options for the given policy, or `null` when they equal the server defaults.
+   *
+   * The server already records IPTV channels with `autoSelect` + real-time merge
+   * (highest quality), so sending that again would only enlarge the request.
+   */
+  const optionsForPolicy = useCallback(
+    (policy: string): RecordingOptions | null => (policy === 'best' ? null : baseOptions({ qualityPolicy: policy as RecordingOptions['qualityPolicy'] })),
+    [baseOptions],
+  );
+
+  /** Record one or many channels, asking for a quality only when it is meaningful. */
+  const recordSelected = useCallback(
+    async (channelIds: string[]): Promise<void> => {
+      if (channelIds.length === 0) return;
+
+      // A batch never interrupts: one dialog per channel would be unusable, and
+      // these lists are mostly single-bitrate anyway.
+      if (channelIds.length > 1 || qualityMode !== 'ask') {
+        await submitRecord(
+          channelIds,
+          optionsForPolicy(defaultQualityPolicyFor(qualityMode)),
+        );
+        return;
+      }
+
+      const channelId = channelIds[0] as string;
+      const channel =
+        channelList.find((row) => row.id === channelId) ??
+        (selectedChannel?.id === channelId ? selectedChannel : null);
+
+      // Fastest path: the preview player already parsed the manifest.
+      const cached = previewVariants.current.get(channelId);
+      if (cached !== undefined && cached.variants.length >= 2) {
+        setQualityPrompt({
+          channelId,
+          title: channel?.name ?? '',
+          variants: cached.variants,
+          hasSeparateAudio: cached.hasSeparateAudio,
+        });
+        return;
+      }
+
+      // Otherwise probe once. A failure is not an error: recording proceeds with
+      // the default (highest) quality.
+      setProbing(true);
+      let detected: { variants: StreamVariant[]; hasSeparateAudio: boolean } | null = null;
+      try {
+        const probe = await tasksApi.probeStream({ channelId });
+        if (probe.kind === 'master' && probe.variants.length >= 2) {
+          detected = { variants: probe.variants, hasSeparateAudio: probe.hasSeparateAudio };
+          previewVariants.current.set(channelId, detected);
+        }
+      } catch {
+        detected = null;
+      } finally {
+        setProbing(false);
+      }
+
+      if (detected !== null) {
+        setQualityPrompt({
+          channelId,
+          title: channel?.name ?? '',
+          variants: detected.variants,
+          hasSeparateAudio: detected.hasSeparateAudio,
+        });
+        return;
+      }
+
+      await submitRecord([channelId], optionsForPolicy('best'));
+    },
+    [baseOptions, channelList, optionsForPolicy, qualityMode, selectedChannel, submitRecord],
+  );
+
+  /** Apply the dialog's answer, then record that one channel. */
+  const confirmQuality = useCallback(
+    async (selection: QualitySelection): Promise<void> => {
+      const prompt = qualityPrompt;
+      if (prompt === null) return;
+      setQualityPrompt(null);
+      if (selection.rememberBest) setQualityMode('best');
+      await submitRecord(
+        [prompt.channelId],
+        baseOptions({
+          ...(selection.selectedVariant === undefined
+            ? { qualityPolicy: selection.qualityPolicy ?? 'best' }
+            : { selectedVariant: selection.selectedVariant }),
+        }),
+      );
+    },
+    [baseOptions, qualityPrompt, setQualityMode, submitRecord],
   );
 
   const recordOne = useCallback(
@@ -273,6 +401,25 @@ export function IptvPage(): React.JSX.Element {
     setGroupTitle('');
     setChecked(new Set());
   }, []);
+
+  /**
+   * Remember what the preview player discovered for this channel.
+   *
+   * Keyed by channel id rather than stored on `selectedChannel`, so switching
+   * previews does not discard a list that is still valid for the recording flow.
+   */
+  const handleVariantsDetected = useCallback(
+    (info: { variants: StreamVariant[]; hasSeparateAudio: boolean }) => {
+      const channelId = selectedChannel?.id;
+      if (channelId === undefined) return;
+      if (info.variants.length < 2) {
+        previewVariants.current.delete(channelId);
+        return;
+      }
+      previewVariants.current.set(channelId, info);
+    },
+    [selectedChannel?.id],
+  );
 
   const clearSearch = useCallback(() => {
     debouncedSetSearch.cancel();
@@ -474,8 +621,9 @@ export function IptvPage(): React.JSX.Element {
                     onRetryStream={() => void streamTicket.refetch()}
                     onClose={() => setSelectedChannel(null)}
                     onRecord={recordOne}
-                    recordingPending={recordChannels.isPending}
+                    recordingPending={recordChannels.isPending || probing}
                     onSchedule={openSchedule}
+                    onVariantsDetected={handleVariantsDetected}
                   />
                 ) : null}
               </div>
@@ -549,6 +697,16 @@ export function IptvPage(): React.JSX.Element {
           setScheduleSeed(null);
         }}
         initial={scheduleSeed}
+      />
+
+      <QualityPickerDialog
+        open={qualityPrompt !== null}
+        title={qualityPrompt?.title}
+        variants={qualityPrompt?.variants ?? []}
+        hasSeparateAudio={qualityPrompt?.hasSeparateAudio === true}
+        onCancel={() => setQualityPrompt(null)}
+        onConfirm={(selection) => void confirmQuality(selection)}
+        pending={recordChannels.isPending}
       />
     </div>
   );

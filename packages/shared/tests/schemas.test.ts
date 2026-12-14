@@ -6,6 +6,7 @@ import {
   HttpUrlSchema,
   IptvChannelSchema,
   IptvHealthCheckJobSchema,
+  ProbeStreamRequestSchema,
   RecordingOptionsSchema,
   StartIptvHealthCheckSchema,
   SystemSettingsSchema,
@@ -121,6 +122,82 @@ describe('RecordingOptionsSchema — strict allow-list', () => {
   it('validates adKeyword length', () => {
     expect(RecordingOptionsSchema.safeParse({ adKeyword: 'x'.repeat(201) }).success).toBe(false);
     expect(RecordingOptionsSchema.safeParse({ adKeyword: 'x'.repeat(200) }).success).toBe(true);
+  });
+});
+
+describe('RecordingOptionsSchema — quality selection', () => {
+  it('accepts every quality policy', () => {
+    for (const policy of ['best', 'max_1080p', 'max_720p', 'max_480p', 'worst']) {
+      expect(RecordingOptionsSchema.safeParse({ qualityPolicy: policy }).success, policy).toBe(true);
+    }
+  });
+
+  it('rejects an unknown quality policy', () => {
+    expect(RecordingOptionsSchema.safeParse({ qualityPolicy: 'max_4k' }).success).toBe(false);
+  });
+
+  it('accepts a selected variant with resolution and bandwidth', () => {
+    const parsed = RecordingOptionsSchema.safeParse({
+      selectedVariant: { resolution: '1920x1080', bandwidth: 4_716_800, matchBandwidth: true },
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it('accepts a bandwidth-only variant', () => {
+    expect(
+      RecordingOptionsSchema.safeParse({ selectedVariant: { bandwidth: 2_560_000 } }).success,
+    ).toBe(true);
+  });
+
+  it('rejects a variant with neither resolution nor bandwidth', () => {
+    expect(RecordingOptionsSchema.safeParse({ selectedVariant: {} }).success).toBe(false);
+  });
+
+  it('rejects a malformed resolution and unknown variant keys', () => {
+    expect(
+      RecordingOptionsSchema.safeParse({ selectedVariant: { resolution: '1080' } }).success,
+    ).toBe(false);
+    expect(
+      RecordingOptionsSchema.safeParse({ selectedVariant: { resolution: '1920x1080', url: 'x' } })
+        .success,
+    ).toBe(false);
+  });
+
+  it('rejects an out-of-range bandwidth', () => {
+    expect(RecordingOptionsSchema.safeParse({ selectedVariant: { bandwidth: 0 } }).success).toBe(false);
+    expect(RecordingOptionsSchema.safeParse({ selectedVariant: { bandwidth: -1 } }).success).toBe(false);
+  });
+});
+
+describe('ProbeStreamRequestSchema', () => {
+  it('accepts a url, with or without headers', () => {
+    expect(
+      ProbeStreamRequestSchema.safeParse({ url: 'https://example.com/master.m3u8' }).success,
+    ).toBe(true);
+    expect(
+      ProbeStreamRequestSchema.safeParse({
+        url: 'https://example.com/master.m3u8',
+        headers: { Referer: 'https://example.com/' },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('accepts a channel id', () => {
+    expect(ProbeStreamRequestSchema.safeParse({ channelId: 'ch-1' }).success).toBe(true);
+  });
+
+  it('requires exactly one of url / channelId', () => {
+    expect(ProbeStreamRequestSchema.safeParse({}).success).toBe(false);
+    expect(
+      ProbeStreamRequestSchema.safeParse({
+        url: 'https://example.com/a.m3u8',
+        channelId: 'ch-1',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('still validates the url itself', () => {
+    expect(ProbeStreamRequestSchema.safeParse({ url: 'file:///etc/passwd' }).success).toBe(false);
   });
 });
 

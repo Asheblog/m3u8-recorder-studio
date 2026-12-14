@@ -32,6 +32,9 @@ import type {
   IptvSource,
   LoginRequest,
   MediaFile,
+  ProbeStreamRequest,
+  ProbeStreamResponse,
+  RecordingOptions,
   RegisterRequest,
   ScheduledRecording,
   StartIptvHealthCheck,
@@ -306,6 +309,20 @@ export const tasksApi = {
   stats(): Promise<TaskStats> {
     return apiClient.get<TaskStats>(endpoints.tasks.stats);
   },
+
+  /**
+   * Inspect a stream for selectable qualities.
+   *
+   * Never used as a gate: a probe failure (or an `unreachable` answer) means the
+   * caller records the default quality rather than showing an error. A short
+   * timeout keeps the click responsive — the recorder re-reads the manifest
+   * itself anyway, so this is an optimisation for the prompt, not the download.
+   */
+  probeStream(body: ProbeStreamRequest): Promise<ProbeStreamResponse> {
+    return apiClient.post<ProbeStreamResponse>(endpoints.tasks.probeStream, body, {
+      timeoutMs: 4000,
+    });
+  },
 };
 
 /* -------------------------------------------------------------------------- */
@@ -404,8 +421,11 @@ export const iptvApi = {
   },
 
   /** Server derives url/title per channel and returns the created tasks. */
-  recordChannels(channelIds: string[]): Promise<TaskRecord[]> {
-    return apiClient.post<TaskRecord[]>(endpoints.iptv.recordChannels, { channelIds });
+  recordChannels(channelIds: string[], options?: RecordingOptions): Promise<TaskRecord[]> {
+    return apiClient.post<TaskRecord[]>(endpoints.iptv.recordChannels, {
+      channelIds,
+      ...(options === undefined ? {} : { options }),
+    });
   },
 
   myAccess(): Promise<IptvAccess> {

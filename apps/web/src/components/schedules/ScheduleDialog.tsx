@@ -13,10 +13,18 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { CalendarClock } from 'lucide-react';
-import { utcFromWallClock, wallClockIn, type CreateScheduledRecording, type ScheduleType, type ScheduledRecording } from '@m3u8-studio/shared';
+import {
+  utcFromWallClock,
+  wallClockIn,
+  type CreateScheduledRecording,
+  type QualityPolicy,
+  type ScheduleType,
+  type ScheduledRecording,
+} from '@m3u8-studio/shared';
 
 import { useCreateSchedule, usePresets, useTaskGroups, useUpdateSchedule } from '@/hooks/queries';
 import { cn } from '@/lib/utils';
+import { QUALITY_POLICY_OPTIONS } from '@/stores/qualityPreferenceStore';
 import { toast } from '@/stores/uiStore';
 import { Field, Input, Select, Switch } from '@/components/ui/Form';
 import { Modal } from '@/components/ui/Overlay';
@@ -118,6 +126,8 @@ export function ScheduleDialog({
   const [presetId, setPresetId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [enabled, setEnabled] = useState(true);
+  /** `''` = follow the preset / default to the highest quality. */
+  const [qualityPolicy, setQualityPolicy] = useState<'' | QualityPolicy>('');
 
   // Reset the form whenever the dialog opens, seeded from `editing` / `initial`.
   useEffect(() => {
@@ -137,6 +147,7 @@ export function ScheduleDialog({
       setPresetId(editing.presetId ?? '');
       setGroupId(editing.groupId ?? '');
       setEnabled(editing.enabled);
+      setQualityPolicy(editing.options?.qualityPolicy ?? '');
       return;
     }
     setName(initial?.name ?? '');
@@ -151,6 +162,7 @@ export function ScheduleDialog({
     setPresetId('');
     setGroupId('');
     setEnabled(true);
+    setQualityPolicy('');
   }, [open, editing, initial]);
 
   const busy = createSchedule.isPending || updateSchedule.isPending;
@@ -203,6 +215,14 @@ export function ScheduleDialog({
     }
 
     const durationSeconds = Math.round(durationMinutes * 60);
+    // Keep every option the schedule already carried, and replace only the
+    // quality policy (an empty choice means "follow the preset / default").
+    const { qualityPolicy: _previousPolicy, ...otherOptions } = editing?.options ?? {};
+    const options = {
+      ...otherOptions,
+      autoSelect: true,
+      ...(qualityPolicy === '' ? {} : { qualityPolicy }),
+    };
     const payload: CreateScheduledRecording = {
       name: trimmedName,
       url: trimmedUrl,
@@ -210,7 +230,7 @@ export function ScheduleDialog({
       timezone,
       durationSeconds,
       enabled,
-      options: editing?.options ?? {},
+      options,
       ...(initial?.channelId !== undefined && initial.channelId !== ''
         ? { channelId: initial.channelId }
         : editing?.channelId !== null && editing?.channelId !== undefined
@@ -427,7 +447,7 @@ export function ScheduleDialog({
           </div>
         </Field>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <Field label="录制预设" htmlFor="schedule-preset" hint="决定线程数、封装格式等参数。">
             <Select
               id="schedule-preset"
@@ -443,6 +463,25 @@ export function ScheduleDialog({
               options={groupOptions}
               value={groupId}
               onChange={(event) => setGroupId(event.target.value)}
+            />
+          </Field>
+
+          <Field
+            label="清晰度策略"
+            htmlFor="schedule-quality"
+            hint="定时录制不会询问，直接按此策略取流。"
+          >
+            <Select
+              id="schedule-quality"
+              options={[
+                { value: '', label: '跟随预设 / 默认最高' },
+                ...QUALITY_POLICY_OPTIONS.map((option) => ({
+                  value: option.value,
+                  label: option.label,
+                })),
+              ]}
+              value={qualityPolicy}
+              onChange={(event) => setQualityPolicy(event.target.value as '' | QualityPolicy)}
             />
           </Field>
         </div>

@@ -13,6 +13,7 @@ import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { buildRecorderArgs, formatCommandForLog } from './argsBuilder.js';
+import { probeHlsVariants, selectVariantForPolicy } from '../services/hlsProbe.js';
 import { killProcessTree, spawnOptionsFor, type KillResult } from './processKiller.js';
 import { LogRingBuffer } from './ringBuffer.js';
 import { assertEgressAllowed } from '../security/egressGuard.js';
@@ -423,6 +424,69 @@ export class RecorderManager {
   /* Starting / supervising a task                                          */
   /* ---------------------------------------------------------------------- */
 
+  /**
+   * Resolve a capped quality policy (`max_1080p` / `max_720p` / `max_480p`) into
+   * the concrete variant the recorder should pin.
+   *
+   * Why this cannot happen up front, at task creation:
+   * - the manifest can change between queueing and starting, and
+   * - a queued task must not hold a network probe's latency against the caller.
+   *
+   * A probe failure is deliberately **not** fatal: `probeHlsVariants` already
+   * maps transport errors to `unreachable`, and anything it could not read simply
+   * leaves the options untouched so the engine's own `--auto-select` runs. The
+   * recorder stays the authoritative fetch; probing only ever narrows a choice.
+   *
+   * @returns the options to build the argv from, or `null` when the task changed
+   *          while the probe was in flight (the caller must abort this start).
+   */
+  private async resolveQualityPolicy(
+    taskId: string,
+    userId: string,
+    url: string,
+    options: RecordingOptions,
+    rawOptionsJson: string,
+  ): Promise<RecordingOptions | null> {
+    const policy = options.qualityPolicy;
+    if (options.selectedVariant !== undefined) return options;
+    if (policy !== 'max_1080p' && policy !== 'max_720p' && policy !== 'max_480p') return options;
+
+    let probe;
+    try {
+      probe = await probeHlsVariants({
+        url,
+        allowPrivate: this.deps.settings.get().iptvAllowPrivateProxy === true,
+        proxyUrl: options.customProxy ?? null,
+        headers: options.headers,
+        // A queued task should not wait long for a nicety; the engine still
+        // re-fetches the manifest itself when it starts.
+        timeoutMs: 2500,
+      });
+    } catch (error) {
+      this.log(`[recorder] task ${taskId} quality probe failed: ${(error as Error).message}`);
+      return options;
+    }
+
+    if (this.shuttingDown) return null;
+    const current = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
+    if (
+      current?.status !== 'queued' ||
+      current.userId !== userId ||
+      current.url !== url ||
+      current.optionsJson !== rawOptionsJson
+    ) {
+      return null;
+    }
+
+    if (probe.kind !== 'master') return options;
+    const variant = selectVariantForPolicy(probe.variants, policy);
+    if (variant === null) return options;
+    this.log(
+      `[recorder] task ${taskId} quality ${policy} -> ${variant.label ?? variant.resolution ?? 'auto'}`,
+    );
+    return { ...options, selectedVariant: variant };
+  }
+
   private async startTask(taskId: string): Promise<boolean> {
     if (this.shuttingDown) return false;
     const row = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
@@ -477,6 +541,17 @@ export class RecorderManager {
     let expectedFileName: string;
     let saveDir: string;
     let tmpDir: string;
+    // A capped policy (`max_720p` …) can only become an argv filter once the
+    // manifest has been read, so the probe happens here — right before spawn,
+    // inside the same "is this task still the one we inspected?" window.
+    const resolvedOptions = await this.resolveQualityPolicy(
+      taskId,
+      row.userId,
+      row.url,
+      options,
+      row.optionsJson,
+    );
+    if (resolvedOptions === null) return false;
     try {
       saveDir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
       tmpDir = this.deps.storage.userTaskTempDir(row.userId, taskId);
@@ -485,7 +560,7 @@ export class RecorderManager {
         saveDir,
         tmpDir,
         saveName: options.saveName ?? row.title ?? `recording-${taskId.slice(0, 8)}`,
-        options,
+        options: resolvedOptions,
         ffmpegBin: this.deps.ffmpegBin,
         // Layer 2: the child may only ever talk to the SSRF filter, which is why a
         // user `customProxy` is overridden rather than chained (a chain would let

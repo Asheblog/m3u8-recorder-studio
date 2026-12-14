@@ -30,6 +30,60 @@ export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 export const MuxFormatSchema = z.enum(['mp4', 'mkv', 'ts']);
 export type MuxFormat = z.infer<typeof MuxFormatSchema>;
 
+/**
+ * Declarative quality preference for a multi-variant (master) playlist.
+ *
+ * `best` means "let the engine pick the highest variant", which is also the
+ * default when nothing is specified. The resolution caps are resolved into a
+ * concrete `--select-video` filter on the server, because the engine's own
+ * interactive selection menu cannot be used from a detached (no-TTY) child.
+ */
+export const QualityPolicySchema = z.enum([
+  'best',
+  'max_1080p',
+  'max_720p',
+  'max_480p',
+  'worst',
+]);
+export type QualityPolicy = z.infer<typeof QualityPolicySchema>;
+
+/** `1920x1080` — the exact shape an HLS `RESOLUTION=` attribute uses. */
+export const VariantResolutionSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{2,5}x\d{2,5}$/, 'resolution must be WIDTHxHEIGHT, e.g. 1920x1080');
+export type VariantResolution = z.infer<typeof VariantResolutionSchema>;
+
+/**
+ * One concrete variant the user picked in the quality dialog.
+ *
+ * Only these two numbers ever reach the recorder CLI (as a `res=` / `bwMin` /
+ * `bwMax` filter), so the value stays a *selection hint* rather than a URL:
+ * the recorder always re-reads the original master playlist. That is what keeps
+ * `#EXT-X-MEDIA:TYPE=AUDIO` tracks (verified to exist on real channels such as
+ * `BabyFirst`) attached to the chosen video variant.
+ */
+export const SelectedStreamVariantSchema = z
+  .object({
+    /** Exact `WIDTHxHEIGHT` of the chosen variant. */
+    resolution: VariantResolutionSchema.optional(),
+    /** Declared variant bandwidth, bits per second. */
+    bandwidth: z.number().int().min(1).max(1_000_000_000).optional(),
+    /**
+     * Also pin the bandwidth. Required to distinguish two variants that share a
+     * resolution but differ in bitrate (observed on `CCTV-4 Europe`).
+     */
+    matchBandwidth: z.boolean().optional(),
+    /** Human readable label, kept only for logs/traceability. */
+    label: z.string().trim().max(120).optional(),
+  })
+  .strict()
+  .refine(
+    (value) => value.resolution !== undefined || value.bandwidth !== undefined,
+    { message: 'selectedVariant must specify resolution or bandwidth' },
+  );
+export type SelectedStreamVariant = z.infer<typeof SelectedStreamVariantSchema>;
+
 /* -------------------------------------------------------------------------- */
 /* URL primitive                                                               */
 /* -------------------------------------------------------------------------- */
@@ -232,6 +286,15 @@ export const RecordingOptionsSchema = z
     adKeyword: z.string().trim().max(200).optional(),
     /** Auto select the best variant/stream. */
     autoSelect: z.boolean().optional(),
+    /**
+     * Quality preference for a multi-variant playlist. `best` (or omitted) maps
+     * to `--auto-select`; the resolution caps and `worst` are resolved into an
+     * explicit `--select-video` filter so the detached recorder never waits for
+     * an interactive prompt it could never receive.
+     */
+    qualityPolicy: QualityPolicySchema.optional(),
+    /** Explicit variant chosen in the quality dialog; wins over `qualityPolicy`. */
+    selectedVariant: SelectedStreamVariantSchema.optional(),
   })
   .strict();
 export type RecordingOptions = z.infer<typeof RecordingOptionsSchema>;
@@ -242,6 +305,82 @@ export type RecordingOptions = z.infer<typeof RecordingOptionsSchema>;
  */
 export const PartialRecordingOptionsSchema = RecordingOptionsSchema.partial().strict();
 export type PartialRecordingOptions = z.infer<typeof PartialRecordingOptionsSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Stream probing (quality selection)                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * One selectable video variant of an HLS master playlist, as reported by
+ * `POST /api/tasks/probe-stream`.
+ *
+ * `resolution`/`width`/`height`/`bandwidth`/`frameRate`/`codecs` are all
+ * nullable because real-world manifests routinely omit them — the built-in
+ * `iptv-org` sources return variants with `BANDWIDTH` but no `RESOLUTION`, and
+ * audio-only stubs carry no video attributes at all.
+ */
+export const StreamVariantSchema = z
+  .object({
+    /** Stable identity: `${resolution ?? 'unknown'}@${bandwidth ?? 0}@${frameRate ?? 0}`. */
+    id: z.string().min(1).max(200),
+    resolution: VariantResolutionSchema.nullable(),
+    width: z.number().int().positive().max(20000).nullable(),
+    height: z.number().int().positive().max(20000).nullable(),
+    /** Bits per second, exactly as declared in the manifest. */
+    bandwidth: z.number().int().nonnegative().max(10_000_000_000).nullable(),
+    frameRate: z.number().positive().max(1000).nullable(),
+    codecs: z.string().max(200).nullable(),
+    /** Ready-to-render label, e.g. `1080p · 6.8 Mbps · 50fps`. */
+    label: z.string().min(1).max(120),
+    /** Another variant shares this resolution, so the bitrate must also be pinned. */
+    duplicateResolution: z.boolean(),
+  })
+  .strict();
+export type StreamVariant = z.infer<typeof StreamVariantSchema>;
+
+/**
+ * Probe one stream for selectable qualities.
+ *
+ * Exactly one of `url` / `channelId` is required: `url` covers a pasted link
+ * (workspace / batch / schedule), `channelId` covers a saved IPTV channel so the
+ * caller never has to handle the channel's credentials-bearing URL itself.
+ */
+export const ProbeStreamRequestSchema = z
+  .object({
+    url: HttpUrlSchema.optional(),
+    channelId: IdSchema.optional(),
+    headers: RequestHeadersSchema.optional(),
+    customProxy: CustomProxySchema.optional(),
+  })
+  .strict()
+  .refine((value) => (value.url !== undefined) !== (value.channelId !== undefined), {
+    message: 'Provide exactly one of url or channelId',
+  });
+export type ProbeStreamRequest = z.infer<typeof ProbeStreamRequestSchema>;
+
+/**
+ * Probe result.
+ *
+ * - `master`      ≥ 2 distinct video variants — a quality choice is meaningful
+ * - `single`      a valid playlist with exactly one variant — nothing to ask
+ * - `non_hls`     reachable but not an HLS playlist (e.g. raw MPEG-TS / FLV)
+ * - `unreachable` network error, timeout or non-2xx answer — record anyway
+ *
+ * `unreachable` never fails task creation: probing is an optimisation for the
+ * prompt, and the recorder remains the authoritative fetch.
+ */
+export const ProbeStreamResponseSchema = z
+  .object({
+    kind: z.enum(['master', 'single', 'non_hls', 'unreachable']),
+    /** Master playlist declares standalone `TYPE=AUDIO` renditions. */
+    hasSeparateAudio: z.boolean(),
+    /** Highest-to-lowest, audio-only stubs removed, duplicates collapsed. */
+    variants: z.array(StreamVariantSchema).max(64),
+    /** Short, non-sensitive explanation for `unreachable`. */
+    reason: z.string().max(300).optional(),
+  })
+  .strict();
+export type ProbeStreamResponse = z.infer<typeof ProbeStreamResponseSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Task creation                                                               */
