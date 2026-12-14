@@ -41,7 +41,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
 import { Checkbox, Input, Select } from '@/components/ui/Form';
 import { IptvHealthCheckBanner } from '@/components/iptv/IptvHealthCheckBanner';
-import { ChannelLogo, latencyTone } from '@/components/iptv/ChannelLogo';
+import { ChannelLogo, formatBitrateKbps, latencyTone } from '@/components/iptv/ChannelLogo';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                     */
@@ -139,35 +139,61 @@ const SOURCE_TYPE_LABEL: Record<IptvSource['type'], string> = {
 /**
  * Inline health tail for the grid metadata line.
  *
- * Owns its own `·` separator so a channel that was never verified leaves no
- * dangling punctuation behind.
+ * Two facts can live here — the probe's round-trip time and the stream's average
+ * bitrate — and neither is guaranteed to exist. The component therefore owns its
+ * own `·` separator so an unknown value leaves no dangling punctuation behind,
+ * and an offline channel never shows a stale bitrate from a previous life.
  */
 function HealthInline({ channel }: { channel: IptvChannel }): React.JSX.Element | null {
-  const verified = channel.healthStatus === 'online' && channel.latencyMs != null;
+  if (channel.healthStatus === 'offline') {
+    return (
+      <>
+        <span className="shrink-0" aria-hidden>
+          ·
+        </span>
+        <span className="shrink-0 text-[var(--status-recording)]" title="最近一次验证不可用">
+          不可用
+        </span>
+      </>
+    );
+  }
 
-  // An unverified channel simply has no tail: repeating "未验源" on every card
-  // of a freshly synced source is noise, not information.
-  if (!verified && channel.healthStatus !== 'offline') return null;
+  const latency =
+    channel.healthStatus === 'online' && channel.latencyMs != null ? channel.latencyMs : null;
+  const bitrate = formatBitrateKbps(channel.bitrateKbps, true);
 
-  const text = verified ? (
-    <span
-      className={cn('shrink-0 tabular-nums', latencyTone(channel.latencyMs ?? 0))}
-      title="最近一次可用性验证的往返延迟"
-    >
-      {channel.latencyMs}ms
-    </span>
-  ) : (
-    <span className="shrink-0 text-[var(--status-recording)]" title="最近一次验证不可用">
-      不可用
-    </span>
-  );
+  // An unverified channel with no bitrate simply has no tail: repeating "未验源"
+  // on every card of a freshly synced source is noise, not information.
+  if (latency === null && bitrate === null) return null;
 
   return (
     <>
-      <span className="shrink-0" aria-hidden>
-        ·
-      </span>
-      {text}
+      {latency !== null ? (
+        <>
+          <span className="shrink-0" aria-hidden>
+            ·
+          </span>
+          <span
+            className={cn('shrink-0 tabular-nums', latencyTone(latency))}
+            title="最近一次可用性验证的往返延迟"
+          >
+            {latency}ms
+          </span>
+        </>
+      ) : null}
+      {bitrate !== null ? (
+        <>
+          <span className="shrink-0" aria-hidden>
+            ·
+          </span>
+          <span
+            className="shrink-0 tabular-nums text-[var(--text-secondary)]"
+            title={`平均码率 ${Math.round(channel.bitrateKbps ?? 0)} kbps`}
+          >
+            {bitrate}
+          </span>
+        </>
+      ) : null}
     </>
   );
 }
@@ -315,6 +341,7 @@ function ChannelList({
         <span className="w-4 shrink-0" aria-hidden />
         <span className="min-w-0 flex-1">频道</span>
         <span className="hidden w-[132px] shrink-0 sm:block">分类</span>
+        <span className="hidden w-[84px] shrink-0 text-right md:block">码率</span>
         <span className="w-[72px] shrink-0 text-right">可用性</span>
         <span className="w-[60px] shrink-0 text-right">操作</span>
       </div>
@@ -322,6 +349,9 @@ function ChannelList({
         {channels.map((channel) => {
           const isSelected = selectedChannelId === channel.id;
           const isChecked = checked.has(channel.id);
+          // An offline channel keeps its last known rate in the DB for reference,
+          // but the row must not present it as current.
+          const bitrate = channel.healthStatus === 'offline' ? null : formatBitrateKbps(channel.bitrateKbps);
           return (
             <div
               key={channel.id}
@@ -356,6 +386,21 @@ function ChannelList({
                 <span className="block truncate text-[11px] text-[var(--text-muted)]">
                   {channel.groupTitle ?? channel.category ?? '未分类'}
                 </span>
+              </span>
+
+              <span className="hidden w-[84px] shrink-0 text-right md:block">
+                {bitrate !== null ? (
+                  <span
+                    className="tabular-nums text-[11px] text-[var(--text-secondary)]"
+                    title={`平均码率 ${Math.round(channel.bitrateKbps ?? 0)} kbps`}
+                  >
+                    {bitrate}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-[var(--text-muted)]" title="尚未获取码率">
+                    —
+                  </span>
+                )}
               </span>
 
               <span className="flex w-[72px] shrink-0 justify-end text-[11px] leading-tight">

@@ -37,6 +37,7 @@ import {
   useIptvStreamTicket,
   useRecordChannels,
   useRefreshIptvSource,
+  useReportChannelBitrate,
   useRestoreIptvSourceChannels,
   useStartIptvHealthCheck,
   useUpdateSystemSettings,
@@ -73,6 +74,7 @@ export function IptvPage(): React.JSX.Element {
   const updateSettings = useUpdateSystemSettings();
   const startHealthCheck = useStartIptvHealthCheck();
   const restoreChannels = useRestoreIptvSourceChannels();
+  const reportChannelBitrate = useReportChannelBitrate();
 
   const [sourceId, setSourceId] = useState<string | null>(null);
   const [searchInput, setSearchInput] = useState('');
@@ -190,6 +192,41 @@ export function IptvPage(): React.JSX.Element {
   const channelList = channels.data ?? [];
   const totalChannels = channelGroups.data?.total ?? channelList.length;
   const totalPages = Math.max(1, Math.ceil(totalChannels / PAGE_SIZE));
+
+  /**
+   * The selected channel, refreshed from the current page when it is on it.
+   *
+   * `selectedChannel` is a snapshot taken at click time, so it would keep showing
+   * a stale latency/bitrate after a sweep or a write-back. Re-reading the live row
+   * keeps the preview in step without a second request.
+   */
+  const activeSelectedChannel =
+    selectedChannel === null
+      ? null
+      : channelList.find((row) => row.id === selectedChannel.id) ?? selectedChannel;
+
+  /**
+   * Persist a bitrate the preview measured from its own segments.
+   *
+   * Silent by design: this is telemetry, not a user action — a failure must never
+   * interrupt playback with a toast. A value within 10% of the stored one is
+   * skipped entirely, otherwise every quality switch would rewrite the row.
+   */
+  const handleBitrateMeasured = useCallback(
+    (channelId: string, bitrateKbps: number): void => {
+      const known =
+        channelList.find((row) => row.id === channelId)?.bitrateKbps ??
+        (selectedChannel?.id === channelId ? selectedChannel.bitrateKbps : null) ??
+        null;
+      if (known !== null && known > 0 && Math.abs(bitrateKbps - known) / known < 0.1) return;
+
+      setSelectedChannel((current) =>
+        current?.id === channelId ? { ...current, bitrateKbps } : current,
+      );
+      reportChannelBitrate.mutate({ id: channelId, bitrateKbps });
+    },
+    [channelList, reportChannelBitrate, selectedChannel],
+  );
 
   /** Distinct source-provided groups across ALL pages (server aggregate). */
   const groupOptions = useMemo(() => {
@@ -581,7 +618,7 @@ export function IptvPage(): React.JSX.Element {
                 {selectedChannel !== null ? (
                   <PreviewPanel
                     className="order-1 lg:order-2"
-                    channel={selectedChannel}
+                    channel={activeSelectedChannel ?? selectedChannel}
                     streamUrl={streamTicket.data ?? null}
                     preparing={streamTicket.isPending}
                     streamError={streamTicket.isError}
@@ -590,6 +627,7 @@ export function IptvPage(): React.JSX.Element {
                     onRecord={recordOne}
                     recordingPending={recordingPending}
                     onSchedule={openSchedule}
+                    onBitrateMeasured={handleBitrateMeasured}
                   />
                 ) : null}
               </div>

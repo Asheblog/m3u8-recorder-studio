@@ -1,6 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { IptvHealthChecker, probeStreamUrl } from '../src/services/iptvHealthChecker.js';
+import {
+  bpsToPlausibleKbps,
+  contentLengthBytes,
+  estimateSegmentBitrateKbps,
+  extractMasterBitrateKbps,
+  firstMediaSegment,
+  IptvHealthChecker,
+  probeStreamUrl,
+} from '../src/services/iptvHealthChecker.js';
 import * as ssrf from '../src/security/ssrf.js';
 import { SsrfError } from '../src/security/ssrf.js';
 
@@ -33,11 +41,15 @@ function response(
     contentType?: string;
     finalUrl?: string;
     truncated?: boolean;
+    headers?: Record<string, string>;
   } = {},
 ): FetchResult {
   return {
     status: options.status ?? 200,
-    headers: options.contentType === undefined ? {} : { 'content-type': options.contentType },
+    headers: {
+      ...(options.contentType === undefined ? {} : { 'content-type': options.contentType }),
+      ...options.headers,
+    },
     body: Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8'),
     finalUrl: options.finalUrl ?? 'https://cdn.example/live/index.m3u8',
     truncated: options.truncated ?? false,
@@ -243,6 +255,189 @@ describe('probeStreamUrl', () => {
     const { fetchFn } = fakeFetch({ [url]: new SsrfError('other.example', 'DNS lookup failed', 'dns') });
     const result = await probeStreamUrl(url, { allowPrivate: false, timeoutMs: 3000, fetchFn });
     expect(result).toMatchObject({ online: false, hardFailure: null });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Plan A: bitrate extraction costs no extra traffic                          */
+/* -------------------------------------------------------------------------- */
+
+describe('bitrate extraction', () => {
+  it('prefers AVERAGE-BANDWIDTH over BANDWIDTH and reports the top variant', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4850000,RESOLUTION=1920x1080',
+      'hd/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1200000,AVERAGE-BANDWIDTH=1100000,RESOLUTION=852x480',
+      'sd/index.m3u8',
+    ].join('\n');
+    expect(extractMasterBitrateKbps(master)).toBe(4850);
+  });
+
+  it('falls back to BANDWIDTH when a master declares no average', () => {
+    const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nhd.m3u8\n';
+    expect(extractMasterBitrateKbps(master)).toBe(2400);
+  });
+
+  it('rejects an implausible declared bandwidth', () => {
+    const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=999999999999\nhd.m3u8\n';
+    expect(extractMasterBitrateKbps(master)).toBeNull();
+    expect(bpsToPlausibleKbps(999_999_999_999)).toBeNull();
+    expect(bpsToPlausibleKbps(1000)).toBeNull();
+    expect(bpsToPlausibleKbps(2_400_000)).toBe(2400);
+  });
+
+  it('reads #EXTINF with a title, CRLF endings and a byterange', () => {
+    const media = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:4.004,Camera 1',
+      '#EXT-X-BYTERANGE:1500000@0',
+      'chunk.ts',
+    ].join('\r\n');
+    expect(firstMediaSegment(media)).toEqual({
+      uri: 'chunk.ts',
+      durationSec: 4.004,
+      byteRangeLength: 1_500_000,
+    });
+  });
+
+  it('sizes a segment from bytes and duration, refusing stubs and absurd input', () => {
+    expect(estimateSegmentBitrateKbps(3_000_000, 6)).toBe(4000);
+    // A 200-byte "segment" is an empty response, not media.
+    expect(estimateSegmentBitrateKbps(200, 6)).toBeNull();
+    expect(estimateSegmentBitrateKbps(3_000_000, 0)).toBeNull();
+    expect(estimateSegmentBitrateKbps(3_000_000, 7200)).toBeNull();
+    expect(estimateSegmentBitrateKbps(null, 6)).toBeNull();
+  });
+
+  it('only trusts Content-Length when the body is not encoded', () => {
+    expect(contentLengthBytes({ 'content-length': '3000000' })).toBe(3_000_000);
+    expect(contentLengthBytes({ 'content-length': '3000000', 'content-encoding': 'identity' })).toBe(
+      3_000_000,
+    );
+    expect(contentLengthBytes({ 'content-length': '3000000', 'content-encoding': 'gzip' })).toBeNull();
+    expect(contentLengthBytes({})).toBeNull();
+    expect(contentLengthBytes({ 'content-length': 'not-a-number' })).toBeNull();
+  });
+
+  it('reports a master playlist bitrate without downloading the variant', async () => {
+    const { fetchFn, calls } = fakeFetch({
+      'https://cdn.example/live/master.m3u8': response(
+        '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4850000\nhd/index.m3u8\n',
+      ),
+      'https://cdn.example/live/hd/index.m3u8': response('#EXTM3U\n#EXTINF:4,\nseg.ts\n'),
+    });
+
+    const result = await probeStreamUrl('https://cdn.example/live/master.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn,
+    });
+
+    expect(result).toMatchObject({ online: true, bitrateKbps: 4850 });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('sizes a media playlist from the segment Content-Length it already reads', async () => {
+    const { fetchFn } = fakeFetch({
+      'https://cdn.example/live/index.m3u8': response('#EXTM3U\n#EXTINF:6,\nseg1.ts\n'),
+      'https://cdn.example/live/seg1.ts': response(TS_BODY, {
+        contentType: 'video/mp2t',
+        // A live segment is truncated at the probe cap, but the declared length
+        // still describes the whole object.
+        truncated: true,
+        headers: { 'content-length': '3000000' },
+      }),
+    });
+
+    const result = await probeStreamUrl('https://cdn.example/live/index.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn,
+    });
+
+    expect(result).toMatchObject({ online: true, bitrateKbps: 4000 });
+  });
+
+  it('uses the byterange length rather than the shared file length', async () => {
+    const { fetchFn, calls } = fakeFetch({
+      'https://cdn.example/live/index.m3u8': response(
+        '#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:1500000@0\nchunk.ts\n',
+      ),
+      'https://cdn.example/live/chunk.ts': response(TS_BODY, {
+        contentType: 'video/mp2t',
+        // The whole file is far larger; using this would inflate the bitrate.
+        headers: { 'content-length': '90000000' },
+      }),
+    });
+
+    const result = await probeStreamUrl('https://cdn.example/live/index.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn,
+    });
+
+    expect(result).toMatchObject({ online: true, bitrateKbps: 3000 });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('leaves the bitrate unknown when it cannot be trusted', async () => {
+    // gzip: Content-Length counts compressed bytes, so it cannot size the media.
+    const gzipped = fakeFetch({
+      'https://cdn.example/live/index.m3u8': response('#EXTM3U\n#EXTINF:6,\nseg1.ts\n'),
+      'https://cdn.example/live/seg1.ts': response(TS_BODY, {
+        contentType: 'video/mp2t',
+        headers: { 'content-length': '3000000', 'content-encoding': 'gzip' },
+      }),
+    });
+    const gzippedResult = await probeStreamUrl('https://cdn.example/live/index.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn: gzipped.fetchFn,
+    });
+    expect(gzippedResult.online).toBe(true);
+    expect(gzippedResult.bitrateKbps).toBeNull();
+
+    // chunked: nothing declares a size at all.
+    const chunked = fakeFetch({
+      'https://cdn.example/live/index.m3u8': response('#EXTM3U\n#EXTINF:6,\nseg1.ts\n'),
+      'https://cdn.example/live/seg1.ts': response(TS_BODY, { contentType: 'video/mp2t' }),
+    });
+    const chunkedResult = await probeStreamUrl('https://cdn.example/live/index.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn: chunked.fetchFn,
+    });
+    expect(chunkedResult).toMatchObject({ online: true, bitrateKbps: null });
+
+    // raw MPEG-TS: no manifest, no length. Measuring it would mean downloading
+    // media, which is exactly what this probe exists to avoid.
+    const raw = fakeFetch({
+      'https://cdn.example/live/channel.ts': response(TS_BODY, {
+        contentType: 'video/mp2t',
+        finalUrl: 'https://cdn.example/live/channel.ts',
+        truncated: true,
+      }),
+    });
+    const rawResult = await probeStreamUrl('https://cdn.example/live/channel.ts', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn: raw.fetchFn,
+    });
+    expect(rawResult).toMatchObject({ online: true, bitrateKbps: null });
+  });
+
+  it('never reports a bitrate for an offline channel', async () => {
+    const { fetchFn } = fakeFetch({
+      'https://cdn.example/live/gone.m3u8': response('gone', { status: 404 }),
+    });
+    const result = await probeStreamUrl('https://cdn.example/live/gone.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn,
+    });
+    expect(result).toMatchObject({ online: false, bitrateKbps: null });
   });
 });
 
@@ -591,6 +786,218 @@ describe('availability sweep over HTTP', () => {
       payload: {},
     });
     expect(denied.statusCode).toBe(403);
+  });
+
+  /* ---- Bitrate: extraction, preservation and the telemetry write ------- */
+
+  const bitrateOf = (channelId: string): number | null => {
+    const row = harness.owned.ctx.dbh.sqlite
+      .prepare('SELECT bitrate_kbps AS bitrate FROM iptv_channels WHERE id = ?')
+      .get(channelId) as { bitrate: number | null } | undefined;
+    return row === undefined || row.bitrate === null ? null : Number(row.bitrate);
+  };
+
+  it('stores the bitrate a sweep derives and exposes it on the channel list', async () => {
+    const masterUrl = 'https://bitrate.example/master.m3u8';
+    const ids = seedChannels('bitrate-store', [{ name: 'HD', url: masterUrl }]);
+
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockImplementation((async (url: string) => {
+      if (url === masterUrl) {
+        return response(
+          '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4850000\nhd/index.m3u8\n',
+          { finalUrl: masterUrl },
+        );
+      }
+      if (url === 'https://bitrate.example/hd/index.m3u8') return response('#EXTM3U\nseg.ts\n');
+      if (url === 'https://bitrate.example/hd/seg.ts') {
+        return response(TS_BODY, { contentType: 'video/mp2t' });
+      }
+      throw new Error(`unexpected fetch of ${url}`);
+    }) as typeof ssrf.safeFetch);
+
+    try {
+      await harness.app.inject({
+        method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken),
+        payload: { sourceId: ids.sourceId },
+      });
+      expect(await waitForJob()).toMatchObject({ status: 'completed', online: 1 });
+      expect(bitrateOf(ids.channelIds[0]!)).toBe(4850);
+
+      const channels = await harness.app.inject({
+        method: 'GET', url: `/api/iptv/channels?sourceId=${ids.sourceId}`, headers: auth(adminToken),
+      });
+      expect(channels.json<Array<{ bitrateKbps: number | null }>>()[0]?.bitrateKbps).toBe(4850);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps a measured bitrate when a later probe cannot derive one, and clears it when offline', async () => {
+    const rawUrl = 'https://bitrate.example/raw.ts';
+    const ids = seedChannels('bitrate-keep', [{ name: 'Raw', url: rawUrl }]);
+    const channelId = ids.channelIds[0]!;
+
+    // Playback measured 3200 kbps earlier (Plan B write-back).
+    harness.owned.ctx.dbh.sqlite
+      .prepare('UPDATE iptv_channels SET bitrate_kbps = 3200 WHERE id = ?')
+      .run(channelId);
+
+    let healthy = true;
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockImplementation((async () => {
+      if (!healthy) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+      // A raw MSPEG-TS probe can never derive a bitrate on its own.
+      return response(TS_BODY, {
+        contentType: 'video/mp2t', finalUrl: rawUrl, truncated: true,
+      });
+    }) as typeof ssrf.safeFetch);
+
+    try {
+      await harness.app.inject({
+        method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken),
+        payload: { sourceId: ids.sourceId },
+      });
+      expect(await waitForJob()).toMatchObject({ status: 'completed', online: 1 });
+      expect(bitrateOf(channelId)).toBe(3200);
+
+      healthy = false;
+      await harness.app.inject({
+        method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken),
+        payload: { sourceId: ids.sourceId, excludeUnavailable: false },
+      });
+      expect(await waitForJob()).toMatchObject({ status: 'completed', offline: 1 });
+      expect(bitrateOf(channelId)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('accepts a bitrate the preview measured, and rejects an implausible one', async () => {
+    const ids = seedChannels('bitrate-patch', [{ name: 'Patched', url: 'https://bitrate.example/p.m3u8' }]);
+    const channelId = ids.channelIds[0]!;
+    const patch = (payload: unknown) =>
+      harness.app.inject({
+        method: 'PATCH', url: `/api/iptv/channels/${channelId}/bitrate`,
+        headers: auth(adminToken), payload: payload as Record<string, unknown>,
+      });
+
+    const ok = await patch({ bitrateKbps: 4850 });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json<{ id: string; bitrateKbps: number }>()).toMatchObject({
+      id: channelId, bitrateKbps: 4850,
+    });
+    expect(bitrateOf(channelId)).toBe(4850);
+
+    for (const invalid of [{ bitrateKbps: 0 }, { bitrateKbps: -10 }, { bitrateKbps: 12.5 }, {}]) {
+      expect((await patch(invalid)).statusCode).toBe(400);
+    }
+    // The rejected writes must not have touched the stored figure.
+    expect(bitrateOf(channelId)).toBe(4850);
+
+    const missing = await harness.app.inject({
+      method: 'PATCH', url: '/api/iptv/channels/nope/bitrate',
+      headers: auth(adminToken), payload: { bitrateKbps: 1200 },
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+
+  it('refuses a bitrate write from a user who cannot play that channel', async () => {
+    const ids = seedChannels('bitrate-acl', [
+      { name: 'Private', url: 'https://bitrate.example/acl.m3u8' },
+    ]);
+    const channelId = ids.channelIds[0]!;
+    const userToken = (
+      await createUserAndLogin(harness.app, adminToken, 'bitrate-outsider')
+    ).accessToken;
+
+    const denied = await harness.app.inject({
+      method: 'PATCH', url: `/api/iptv/channels/${channelId}/bitrate`,
+      headers: auth(userToken), payload: { bitrateKbps: 4850 },
+    });
+    // A channel this caller cannot see must not be writable either, and the
+    // rejection must not distinguish "hidden" from "missing".
+    expect(denied.statusCode).toBe(404);
+    expect(bitrateOf(channelId)).toBeNull();
+  });
+
+  it('preserves a bitrate across a refresh that keeps the same stream URL', async () => {
+    // The refresh replaces every channel row; health facts must survive it when
+    // the channel still points at the same stream.
+    const sourceId = `bitrate-refresh-${(sourceSeq += 1)}`;
+    const streamUrl = 'https://bitrate.example/keep.m3u8';
+    const now = new Date().toISOString();
+    const dbh = harness.owned.ctx.dbh;
+    dbh.sqlite
+      .prepare(
+        `INSERT INTO iptv_sources
+           (id, user_id, name, type, url, channel_count, is_enabled, sync_interval_minutes,
+            sync_status, created_at, updated_at)
+         VALUES (?, NULL, 'refresh-keep', 'm3u', 'https://sources.example/refresh.m3u', 1, 1, 0,
+                 'success', ?, ?)`,
+      )
+      .run(sourceId, now, now);
+    dbh.sqlite
+      .prepare(
+        `INSERT INTO iptv_channels
+           (id, source_id, external_id, name, url, is_enabled, sort_order, bitrate_kbps,
+            created_at, updated_at)
+         VALUES (?, ?, 'keep', 'Keep', ?, 1, 0, 4850, ?, ?)`,
+      )
+      .run(`${sourceId}-ch-0`, sourceId, streamUrl, now, now);
+
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockImplementation((async (url: string) => {
+      if (url === 'https://sources.example/refresh.m3u') {
+        return response(
+          `#EXTM3U\n#EXTINF:-1 tvg-id="keep",Keep\n${streamUrl}\n`,
+          { finalUrl: url },
+        );
+      }
+      throw new Error(`unexpected fetch of ${url}`);
+    }) as typeof ssrf.safeFetch);
+
+    try {
+      const refreshed = await harness.app.inject({
+        method: 'POST', url: `/api/iptv/sources/${sourceId}/refresh`, headers: auth(adminToken),
+      });
+      expect(refreshed.statusCode).toBe(200);
+
+      const row = dbh.sqlite
+        .prepare('SELECT bitrate_kbps AS bitrate FROM iptv_channels WHERE source_id = ?')
+        .get(sourceId) as { bitrate: number | null };
+      expect(row.bitrate).toBe(4850);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('resets the bitrate when an exclusion pass is undone', async () => {
+    const deadUrl = 'https://bitrate.example/dead.m3u8';
+    const ids = seedChannels('bitrate-restore', [{ name: 'Dead', url: deadUrl }]);
+    const channelId = ids.channelIds[0]!;
+    harness.owned.ctx.dbh.sqlite
+      .prepare('UPDATE iptv_channels SET bitrate_kbps = 2400 WHERE id = ?')
+      .run(channelId);
+
+    const spy = vi.spyOn(ssrf, 'safeFetch').mockImplementation((async () =>
+      response('boom', { status: 500, finalUrl: deadUrl })) as typeof ssrf.safeFetch);
+
+    try {
+      await harness.app.inject({
+        method: 'POST', url: '/api/iptv/health-check', headers: auth(adminToken),
+        payload: { sourceId: ids.sourceId, excludeUnavailable: true },
+      });
+      await waitForJob();
+      expect(enabledCount(ids.sourceId)).toBe(0);
+
+      const restored = await harness.app.inject({
+        method: 'POST', url: `/api/iptv/sources/${ids.sourceId}/restore-channels`,
+        headers: auth(adminToken),
+      });
+      expect(restored.statusCode).toBe(200);
+      expect(enabledCount(ids.sourceId)).toBe(1);
+      expect(bitrateOf(channelId)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('requires authentication', async () => {

@@ -6,6 +6,7 @@ import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { safeFetch, SsrfError } from '../security/ssrf.js';
 import { looksLikeHlsPlaylist } from './iptvStream.js';
+import { parseHlsMasterVariants } from './hlsProbe.js';
 import type { SettingsService } from './settings.js';
 
 /**
@@ -49,6 +50,16 @@ export type StreamProbeHardFailure = 'dns' | 'ssrf' | 'connect';
 export interface StreamProbeResult {
   readonly online: boolean;
   readonly latencyMs: number | null;
+  /**
+   * Average bitrate in kbps, when it could be derived **without downloading
+   * media**: a master playlist's `AVERAGE-BANDWIDTH`/`BANDWIDTH`, or a media
+   * playlist's `#EXTINF` paired with the first segment's declared length.
+   *
+   * `null` is the honest answer for a raw MPEG-TS/FLV stream (no manifest, no
+   * `Content-Length`) and must never trigger an extra request: the whole point
+   * of this probe is that checking 2000 channels stays cheap.
+   */
+  readonly bitrateKbps: number | null;
   /** Short, non-sensitive reason (`HTTP 404`, `DNS lookup failed`, …). */
   readonly error: string | null;
   /**
@@ -138,17 +149,6 @@ function parsePlaylistText(body: Buffer): string | null {
   return text.trimStart().toLowerCase().startsWith('#extm3u') ? text : null;
 }
 
-/** First standalone URI line of an HLS playlist (segments or variant streams). */
-function firstPlaylistUri(playlist: string): string | null {
-  for (const rawLine of playlist.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    if (line.startsWith('#')) continue;
-    return line;
-  }
-  return null;
-}
-
 function classifyError(error: unknown, url: string): { message: string; hardFailure: StreamProbeHardFailure | null } {
   if (error instanceof SsrfError) {
     // Host validation names the rejected host; URL-specific policy failures or
@@ -192,7 +192,146 @@ const offline = (
   error: string,
   hardFailure: StreamProbeHardFailure | null = null,
   latencyMs: number | null = null,
-): StreamProbeResult => ({ online: false, latencyMs, error: error.slice(0, 200), hardFailure });
+): StreamProbeResult => ({
+  online: false,
+  latencyMs,
+  bitrateKbps: null,
+  error: error.slice(0, 200),
+  hardFailure,
+});
+
+/* -------------------------------------------------------------------------- */
+/* Bitrate extraction (zero extra traffic)                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Plausibility window for a bitrate derived from untrusted upstream metadata.
+ *
+ * The floor rejects an audio-only stub or a bogus `#EXTINF`/`Content-Length`
+ * pair; the ceiling rejects a manifest that declares a nonsense number (some
+ * broken masters ship `BANDWIDTH=999999999999`). Both bounds are wide enough
+ * to keep every real broadcast, including 4K at ~60 Mbps.
+ */
+const MIN_PLAUSIBLE_BITRATE_KBPS = 16;
+const MAX_PLAUSIBLE_BITRATE_KBPS = 200_000;
+/** Longer than this and the segment is not a live chunk: the estimate is noise. */
+const MAX_SEGMENT_DURATION_SEC = 600;
+/** A "segment" smaller than this is a stub, not media. */
+const MIN_SEGMENT_BYTES = 1024;
+
+function plausibleBitrateKbps(value: number): number | null {
+  if (!Number.isFinite(value)) return null;
+  const kbps = Math.round(value);
+  if (kbps < MIN_PLAUSIBLE_BITRATE_KBPS || kbps > MAX_PLAUSIBLE_BITRATE_KBPS) return null;
+  return kbps;
+}
+
+/** Bits per second (a manifest's `BANDWIDTH`) -> kbps, or `null` when absurd. */
+export function bpsToPlausibleKbps(bps: number | null): number | null {
+  if (bps === null || !Number.isFinite(bps) || bps <= 0) return null;
+  return plausibleBitrateKbps(bps / 1000);
+}
+
+/**
+ * Highest declared bitrate of a **master** playlist, in kbps.
+ *
+ * `parseHlsMasterVariants` already prefers `AVERAGE-BANDWIDTH` over `BANDWIDTH`
+ * (matching what the recorder's extractor does) and sorts highest-to-lowest, so
+ * the channel's advertised top quality is simply the first variant with a rate.
+ */
+export function extractMasterBitrateKbps(playlist: string): number | null {
+  const parsed = parseHlsMasterVariants(playlist);
+  if (!parsed.isMaster) return null;
+  for (const variant of parsed.variants) {
+    const kbps = bpsToPlausibleKbps(variant.bandwidth);
+    if (kbps !== null) return kbps;
+  }
+  return null;
+}
+
+export interface MediaSegmentHint {
+  readonly uri: string;
+  /** `#EXTINF:<duration>` of the segment, seconds. */
+  readonly durationSec: number | null;
+  /** `#EXT-X-BYTERANGE:<length>` of the segment, bytes. */
+  readonly byteRangeLength: number | null;
+}
+
+/**
+ * First segment of a **media** playlist together with the metadata needed to
+ * size it.
+ *
+ * Handles `#EXTINF:6.006,title` (the trailing title is optional and common in
+ * Chinese playlists) and CRLF playlists, and tolerates the byterange tag
+ * appearing before or after its `#EXTINF`.
+ */
+export function firstMediaSegment(playlist: string): MediaSegmentHint | null {
+  let pendingDuration: number | null = null;
+  let pendingByteRange: number | null = null;
+
+  for (const rawLine of playlist.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+
+    if (/^#EXTINF:/i.test(line)) {
+      // `#EXTINF:<seconds>,<optional title>` — the comma and title are optional.
+      const payload = line.slice('#EXTINF:'.length);
+      const comma = payload.indexOf(',');
+      const numeric = (comma === -1 ? payload : payload.slice(0, comma)).trim();
+      const seconds = Number(numeric);
+      pendingDuration =
+        Number.isFinite(seconds) && seconds > 0 && seconds <= MAX_SEGMENT_DURATION_SEC
+          ? seconds
+          : null;
+      continue;
+    }
+
+    if (/^#EXT-X-BYTERANGE:/i.test(line)) {
+      const payload = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+      const lengthRaw = payload.split('@', 1)[0] ?? '';
+      const length = Number(lengthRaw);
+      pendingByteRange =
+        /^\d+$/.test(lengthRaw) && Number.isFinite(length) && length > 0 ? length : null;
+      continue;
+    }
+
+    if (line.startsWith('#')) continue;
+
+    return { uri: line, durationSec: pendingDuration, byteRangeLength: pendingByteRange };
+  }
+
+  return null;
+}
+
+/** `bytes` over `durationSec` -> kbps, rejecting stub segments and bad math. */
+export function estimateSegmentBitrateKbps(
+  bytes: number | null,
+  durationSec: number | null,
+): number | null {
+  if (bytes === null || durationSec === null) return null;
+  if (!Number.isFinite(bytes) || bytes < MIN_SEGMENT_BYTES) return null;
+  if (!Number.isFinite(durationSec) || durationSec <= 0 || durationSec > MAX_SEGMENT_DURATION_SEC) {
+    return null;
+  }
+  return plausibleBitrateKbps((bytes * 8) / (durationSec * 1000));
+}
+
+/**
+ * Declared body length of a segment response, in bytes.
+ *
+ * Returns `null` when the length cannot be trusted as "bytes of media": a
+ * compressed/transfer-encoded body is longer upstream than on the wire, and a
+ * chunked response declares nothing at all.
+ */
+export function contentLengthBytes(headers: Record<string, string | string[] | undefined>): number | null {
+  const encoding = headerString(headers['content-encoding']).trim().toLowerCase();
+  if (encoding !== '' && encoding !== 'identity') return null;
+
+  const raw = headerString(headers['content-length']).trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const bytes = Number(raw);
+  return Number.isFinite(bytes) && bytes > 0 ? bytes : null;
+}
 
 /**
  * Probe one stream URL and decide whether it is playable *right now*.
@@ -251,10 +390,19 @@ export async function probeStreamUrl(
       return offline('Upstream answered as HLS but the manifest is not #EXTM3U', null, latencyMs);
     }
 
-    const childUri = firstPlaylistUri(playlist);
+    const isMaster = /#EXT-X-STREAM-INF/i.test(playlist);
+    const firstSegment = firstMediaSegment(playlist);
+    const childUri = firstSegment?.uri ?? null;
     if (childUri === null) {
       return offline('Empty HLS playlist', null, latencyMs);
     }
+
+    // Plan A: derive the channel's bitrate from what we already have in hand.
+    // A master declares it outright; a media playlist only needs its first
+    // segment's declared length, which the follow-up request returns for free.
+    const manifestBitrateKbps = isMaster
+      ? extractMasterBitrateKbps(playlist)
+      : estimateSegmentBitrateKbps(firstSegment?.byteRangeLength ?? null, firstSegment?.durationSec ?? null);
 
     let childUrl: URL;
     try {
@@ -270,10 +418,9 @@ export async function probeStreamUrl(
     const remaining = deadline - Date.now();
     if (remaining < MIN_FOLLOW_UP_BUDGET_MS) {
       // The manifest itself answered; that is enough evidence of liveness.
-      return { online: true, latencyMs, error: null, hardFailure: null };
+      return { online: true, latencyMs, bitrateKbps: manifestBitrateKbps, error: null, hardFailure: null };
     }
 
-    const isMaster = /#EXT-X-STREAM-INF/i.test(playlist);
     let child: Awaited<ReturnType<typeof safeFetch>>;
     try {
       child = await fetchFn(childUrl.href, {
@@ -298,15 +445,24 @@ export async function probeStreamUrl(
       );
     }
     const childType = headerString(child.headers['content-type']);
+    let bitrateKbps = manifestBitrateKbps;
     if (isMaster) {
       if (parsePlaylistText(child.body) === null) {
         return offline('Variant playlist is not a valid HLS manifest', null, latencyMs);
       }
     } else if (child.body.byteLength === 0 || looksLikeErrorDocument(child.body, childType)) {
       return offline('Segment returned no media data', null, latencyMs);
+    } else if (firstSegment?.byteRangeLength === null || firstSegment?.byteRangeLength === undefined) {
+      // No byterange tag: the response's own declared length is the segment size.
+      // When it uses one, that length describes only part of a shared file, so
+      // mixing it with `Content-Length` would overstate the bitrate by far.
+      bitrateKbps = estimateSegmentBitrateKbps(
+        contentLengthBytes(child.headers),
+        firstSegment?.durationSec ?? null,
+      );
     }
 
-    return { online: true, latencyMs, error: null, hardFailure: null };
+    return { online: true, latencyMs, bitrateKbps, error: null, hardFailure: null };
   }
 
   /* -- raw / progressive stream ------------------------------------------- */
@@ -319,7 +475,7 @@ export async function probeStreamUrl(
     );
   }
 
-  return { online: true, latencyMs, error: null, hardFailure: null };
+  return { online: true, latencyMs, bitrateKbps: null, error: null, hardFailure: null };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -364,6 +520,7 @@ interface PendingResult {
   readonly channelIds: readonly string[];
   readonly online: boolean;
   readonly latencyMs: number | null;
+  readonly bitrateKbps: number | null;
   readonly error: string | null;
 }
 
@@ -665,6 +822,7 @@ export class IptvHealthChecker {
       channelIds: item.channelIds,
       online: result.online,
       latencyMs: result.online ? result.latencyMs : null,
+      bitrateKbps: result.online ? result.bitrateKbps : null,
       error: result.online ? null : result.error,
     });
 
@@ -718,6 +876,13 @@ export class IptvHealthChecker {
       `UPDATE iptv_channels
           SET health_status = @healthStatus,
               latency_ms = @latencyMs,
+              -- A shallow probe only ever *adds* information: keep a bitrate the
+              -- preview player already measured unless this probe has a better
+              -- (manifest/header-derived) figure. Going offline clears it.
+              bitrate_kbps = CASE
+                WHEN @healthStatus = 'online' THEN COALESCE(@bitrateKbps, bitrate_kbps)
+                ELSE NULL
+              END,
               last_checked_at = @checkedAt,
               last_check_error = @lastCheckError,
               is_enabled = CASE
@@ -748,6 +913,7 @@ export class IptvHealthChecker {
             id: channelId,
             healthStatus: row.online ? 'online' : 'offline',
             latencyMs: row.latencyMs,
+            bitrateKbps: row.bitrateKbps,
             checkedAt,
             lastCheckError: row.error,
             exclude: job.excludeUnavailable ? 1 : 0,

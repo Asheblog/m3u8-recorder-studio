@@ -70,6 +70,8 @@ export const endpoints = {
     channelGroups: '/api/iptv/channels/groups',
     /** body `{ channelIds: string[] }` -> 201 `TaskRecord[]` */
     recordChannels: '/api/iptv/channels/record',
+    /** body `{ bitrateKbps: number }` -> 200 `IptvChannel` */
+    channelBitrate: (id: string) => `/api/iptv/channels/${encodeURIComponent(id)}/bitrate`,
     myAccess: '/api/iptv/access/me',
     /** SSRF-checked image proxy; accepts `?url=` (+ optional `?token=`). */
     imageProxy: '/api/iptv/image-proxy',

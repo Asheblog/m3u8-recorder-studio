@@ -323,6 +323,17 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX iptv_channels_source_enabled_idx ON iptv_channels(source_id, is_enabled);
     `,
   },
+  {
+    name: '005-iptv-channel-bitrate',
+    sql: /* sql */ `
+      /* ------------------------ IPTV channel bitrate ---------------------------- */
+      /* Average stream bitrate in kbps. Populated opportunistically — from the HLS
+         manifests already fetched during a health check, or from the preview
+         player's own segment stats — so tracking it never costs extra traffic.
+         NULL means "not known yet"; it is reset when the channel goes offline. */
+      ALTER TABLE iptv_channels ADD COLUMN bitrate_kbps INTEGER;
+    `,
+  },
 ];
 
 export interface MigrationResult {

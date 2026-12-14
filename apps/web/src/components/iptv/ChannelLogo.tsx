@@ -21,6 +21,24 @@ export function latencyTone(latencyMs: number): string {
   return 'text-[var(--text-muted)]';
 }
 
+/**
+ * `4850 kbps` / `4850kbps`; `null` when the channel has no known bitrate.
+ *
+ * Kept in kbps end-to-end (no Mbps switching) because the figure exists to be
+ * *compared* across near-identical channels — `4850 kbps` vs `1200 kbps` — and
+ * one unit makes that a glance instead of a conversion. The compact form exists
+ * for the grid card, where the metadata line is only ~200px wide.
+ */
+export function formatBitrateKbps(
+  bitrateKbps: number | null | undefined,
+  compact = false,
+): string | null {
+  if (bitrateKbps === null || bitrateKbps === undefined) return null;
+  if (!Number.isFinite(bitrateKbps) || bitrateKbps <= 0) return null;
+  const kbps = Math.round(bitrateKbps);
+  return compact ? `${kbps}kbps` : `${kbps} kbps`;
+}
+
 export function ChannelLogo({ channel, size = 30 }: { channel: IptvChannel; size?: number }): React.JSX.Element {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);

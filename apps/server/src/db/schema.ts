@@ -302,6 +302,13 @@ export const iptvChannels = sqliteTable(
       .default('unknown'),
     /** Round-trip time of the last successful probe, milliseconds. */
     latencyMs: integer('latency_ms'),
+    /**
+     * Average stream bitrate in kbps.
+     *
+     * Filled from data that was fetched anyway (a health-check manifest, or the
+     * preview player's own segments), so displaying it costs no extra traffic.
+     */
+    bitrateKbps: integer('bitrate_kbps'),
     lastCheckedAt: text('last_checked_at'),
     /** Short, non-sensitive rejection reason (`HTTP 404`, `DNS lookup failed`). */
     lastCheckError: text('last_check_error'),

@@ -433,6 +433,17 @@ export const iptvApi = {
   },
 
   /**
+   * Persist a bitrate the preview player measured from its own segments.
+   *
+   * This is a *telemetry* write, not a user action: a manifest that declares no
+   * bandwidth (raw MPEG-TS, chunked HLS) can only be sized by watching the
+   * playback it is already downloading, so the observation is worth keeping.
+   */
+  reportChannelBitrate(id: string, bitrateKbps: number): Promise<IptvChannel> {
+    return apiClient.patch<IptvChannel>(endpoints.iptv.channelBitrate(id), { bitrateKbps });
+  },
+
+  /**
    * Proxy URL for a channel logo.
    *
    * The route is auth-protected and SSRF-checked. `<img>` cannot send an

@@ -30,7 +30,7 @@ import { cn, truncateMiddle } from '@/lib/utils';
 import { Badge } from '@/components/ui/Badge';
 import { Button, IconButton } from '@/components/ui/Button';
 import { HlsPlayer } from '@/components/iptv/HlsPlayer';
-import { latencyTone } from '@/components/iptv/ChannelLogo';
+import { formatBitrateKbps, latencyTone } from '@/components/iptv/ChannelLogo';
 import { desktopFiles, isDesktop } from '@/lib/desktopBridge';
 import { toast } from '@/stores/uiStore';
 
@@ -46,6 +46,14 @@ export interface PreviewPanelProps {
   onRecord: (channel: IptvChannel) => void;
   recordingPending: boolean;
   onSchedule: (channel: IptvChannel) => void;
+  /**
+   * A bitrate the player measured from segments it already downloaded.
+   *
+   * Optional on purpose: the panel stays usable (and testable) without a
+   * persistence layer, and the callback is only ever *telemetry* — playback never
+   * waits for it.
+   */
+  onBitrateMeasured?: (channelId: string, bitrateKbps: number) => void;
   className?: string;
 }
 
@@ -59,15 +67,20 @@ export function PreviewPanel({
   onRecord,
   recordingPending,
   onSchedule,
+  onBitrateMeasured,
   className,
 }: PreviewPanelProps): React.JSX.Element {
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
+  /** Bitrate observed during *this* preview session, kbps. */
+  const [liveBitrateKbps, setLiveBitrateKbps] = useState<number | null>(null);
 
   // A stale checkmark (or a timer firing after the panel unmounted) would claim
   // the wrong channel was copied, so both are reset when the channel changes.
   useEffect(() => {
     setCopied(false);
+    // The previous channel's measured rate must not be attributed to this one.
+    setLiveBitrateKbps(null);
     if (copyTimer.current !== null) {
       window.clearTimeout(copyTimer.current);
       copyTimer.current = null;
@@ -81,6 +94,11 @@ export function PreviewPanel({
   }, [channel.id]);
 
   const verified = channel.healthStatus === 'online' && channel.latencyMs != null;
+  // Prefer what is playing right now; fall back to the last stored figure. An
+  // offline channel's stored rate is historical, so it is not presented at all.
+  const displayBitrateKbps =
+    liveBitrateKbps ?? (channel.healthStatus === 'offline' ? null : channel.bitrateKbps ?? null);
+  const bitrateLabel = formatBitrateKbps(displayBitrateKbps);
 
   const copyUrl = (): void => {
     const write = navigator.clipboard?.writeText(channel.url);
@@ -142,6 +160,8 @@ export function PreviewPanel({
             title={channel.name}
             preparing={preparing}
             sourceError={streamError ? '无法获取播放凭据，请重试' : undefined}
+            onLiveBitrateChange={setLiveBitrateKbps}
+            onChannelBitrateDetected={(bitrateKbps) => onBitrateMeasured?.(channel.id, bitrateKbps)}
             placeholder={<span>正在准备播放…</span>}
             overlay={
               channel.groupTitle !== null && channel.groupTitle !== undefined ? (
@@ -168,6 +188,14 @@ export function PreviewPanel({
             ) : (
               <Badge tone="neutral">尚未验源</Badge>
             )}
+            {bitrateLabel !== null ? (
+              <Badge
+                tone="neutral"
+                title={liveBitrateKbps !== null ? '当前播放实测平均码率' : '最近记录的平均码率'}
+              >
+                <span className="tabular-nums">{bitrateLabel}</span>
+              </Badge>
+            ) : null}
           </div>
 
           {/* Relay URL ------------------------------------------------- */}

@@ -8,6 +8,7 @@ import {
   IptvHealthCheckJobSchema,
   ProbeStreamRequestSchema,
   RecordingOptionsSchema,
+  ReportIptvChannelBitrateSchema,
   StartIptvHealthCheckSchema,
   SystemSettingsSchema,
   WsClientMessageSchema,
@@ -391,6 +392,7 @@ describe('IptvChannelSchema health fields', () => {
     const parsed = IptvChannelSchema.parse(channel);
     expect(parsed.healthStatus).toBeUndefined();
     expect(parsed.latencyMs).toBeUndefined();
+    expect(parsed.bitrateKbps).toBeUndefined();
   });
 
   it('accepts a verified channel', () => {
@@ -405,8 +407,40 @@ describe('IptvChannelSchema health fields', () => {
     ).toBe(true);
   });
 
+  it('accepts a bitrate in kbps, or null when it is not known yet', () => {
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: 4850 }).success).toBe(true);
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: null }).success).toBe(true);
+  });
+
+  it('rejects a bitrate that cannot be a real stream rate', () => {
+    // 0 / negative / fractional kbps are all impossible, and an absurd ceiling
+    // stops a hostile manifest from poisoning the column.
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: 0 }).success).toBe(false);
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: -1200 }).success).toBe(false);
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: 12.5 }).success).toBe(false);
+    expect(IptvChannelSchema.safeParse({ ...channel, bitrateKbps: 1_000_001 }).success).toBe(false);
+  });
+
   it('rejects an unknown health status', () => {
     expect(IptvChannelSchema.safeParse({ ...channel, healthStatus: 'maybe' }).success).toBe(false);
+  });
+});
+
+describe('ReportIptvChannelBitrateSchema', () => {
+  it('accepts a positive integer kbps figure', () => {
+    expect(ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: 4850 }).success).toBe(true);
+    expect(ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: 1 }).success).toBe(true);
+  });
+
+  it('rejects zero, negatives, fractions and unknown keys', () => {
+    expect(ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: 0 }).success).toBe(false);
+    expect(ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: -1 }).success).toBe(false);
+    expect(ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: 1200.5 }).success).toBe(false);
+    expect(ReportIptvChannelBitrateSchema.safeParse({}).success).toBe(false);
+    // Strict: a client cannot smuggle other columns into this telemetry write.
+    expect(
+      ReportIptvChannelBitrateSchema.safeParse({ bitrateKbps: 1200, latencyMs: 10 }).success,
+    ).toBe(false);
   });
 });
 

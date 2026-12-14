@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   RecordingOptionsSchema,
+  ReportIptvChannelBitrateSchema,
   StartIptvHealthCheckSchema,
   type GroupIptvAccess,
   type IptvChannel,
@@ -650,6 +651,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
               ...(health === undefined ? {} : {
                 healthStatus: health.healthStatus,
                 latencyMs: health.latencyMs,
+                bitrateKbps: health.bitrateKbps,
                 lastCheckedAt: health.lastCheckedAt,
                 lastCheckError: health.lastCheckError,
               }),
@@ -901,6 +903,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
                 SET is_enabled = 1,
                     health_status = 'unknown',
                     latency_ms = NULL,
+                    bitrate_kbps = NULL,
                     last_checked_at = NULL,
                     last_check_error = NULL,
                     updated_at = @updatedAt
@@ -971,6 +974,44 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     return reply.header('Cache-Control', 'no-store').send({
       url: buildStreamProxyUrl(ctx.env.jwtSecret, channel.url, { channelId: channel.id, userId: user.id, exp }),
     });
+  });
+
+  /**
+   * `PATCH /api/iptv/channels/:id/bitrate` — persist a bitrate the preview
+   * measured from segments it was already downloading.
+   *
+   * Only the preview player can measure the *true* rate of a stream whose
+   * manifest declares nothing (raw MPEG-TS, chunked HLS), and it can do so for
+   * free. The endpoint therefore records that single observation and nothing
+   * else; a later health check treats the existing value as better information
+   * than a missing manifest.
+   */
+  fastify.patch('/channels/:id/bitrate', { preHandler: fastify.requireAuth }, async (request) => {
+    requireIptvEnabled();
+    const user = requireUser(request);
+    const { id } = request.params as { id: string };
+
+    const parsed = ReportIptvChannelBitrateSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError(
+        'VALIDATION_FAILED',
+        parsed.error.issues[0]?.message ?? 'A positive integer bitrateKbps is required',
+      );
+    }
+
+    // Same ACL gate as playback: a channel this caller cannot play must not be
+    // writable either.
+    requirePlayableChannel(user, id);
+
+    ctx.dbh.db
+      .update(iptvChannels)
+      .set({ bitrateKbps: parsed.data.bitrateKbps, updatedAt: nowIso() })
+      .where(eq(iptvChannels.id, id))
+      .run();
+
+    const updated = ctx.dbh.db.select().from(iptvChannels).where(eq(iptvChannels.id, id)).get();
+    if (!updated) throw new AppError('NOT_FOUND', 'Channel not found');
+    return toIptvChannel(updated);
   });
 
   /** Same-origin HLS playback, including each playlist's signed children. */
@@ -1216,6 +1257,8 @@ function toIptvChannel(row: typeof iptvChannels.$inferSelect): IptvChannel {
     sortOrder: Number(row.sortOrder ?? 0),
     healthStatus: row.healthStatus ?? 'unknown',
     latencyMs: row.latencyMs === null || row.latencyMs === undefined ? null : Number(row.latencyMs),
+    bitrateKbps:
+      row.bitrateKbps === null || row.bitrateKbps === undefined ? null : Number(row.bitrateKbps),
     lastCheckedAt: row.lastCheckedAt ? new Date(row.lastCheckedAt).toISOString() : null,
     lastCheckError: row.lastCheckError ?? null,
     createdAt: new Date(row.createdAt).toISOString(),

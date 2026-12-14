@@ -150,6 +150,18 @@ export const IptvChannelSchema = z
     healthStatus: IptvChannelHealthStatusSchema.optional(),
     /** Round-trip time of the successful probe, milliseconds. */
     latencyMs: z.number().int().nonnegative().nullable().optional(),
+    /**
+     * Average stream bitrate in kbps.
+     *
+     * Populated without ever downloading media:
+     * - an HLS master playlist contributes `AVERAGE-BANDWIDTH`/`BANDWIDTH`;
+     * - an HLS media playlist contributes `#EXTINF` + the first segment's
+     *   `Content-Length` (or its `#EXT-X-BYTERANGE` length);
+     * - the preview player fills in whatever the manifest did not declare.
+     *
+     * `null` means "not known yet", never "no bitrate".
+     */
+    bitrateKbps: z.number().int().positive().max(1_000_000).nullable().optional(),
     lastCheckedAt: IsoDateTimeSchema.nullable().optional(),
     /** Short, non-sensitive reason a probe was rejected (e.g. `HTTP 404`). */
     lastCheckError: z.string().max(500).nullable().optional(),
@@ -158,6 +170,19 @@ export const IptvChannelSchema = z
   })
   .strict();
 export type IptvChannel = z.infer<typeof IptvChannelSchema>;
+
+/**
+ * Body of `PATCH /api/iptv/channels/:id/bitrate`.
+ *
+ * The preview player is the only client-side source of a *measured* bitrate, so
+ * it reports the figure it observed rather than patching the whole channel.
+ */
+export const ReportIptvChannelBitrateSchema = z
+  .object({
+    bitrateKbps: z.number().int().min(1).max(1_000_000),
+  })
+  .strict();
+export type ReportIptvChannelBitrate = z.infer<typeof ReportIptvChannelBitrateSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Availability check                                                         */

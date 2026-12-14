@@ -414,6 +414,29 @@ export function useIptvChannels(
   });
 }
 
+/**
+ * Persist a bitrate the preview player measured while playing.
+ *
+ * The response is written straight into every cached channel page instead of
+ * invalidating them: the user is watching a live stream, so a background
+ * refetch would be wasted traffic for a field that only this one row changed.
+ */
+export function useReportChannelBitrate(): UseMutationResult<
+  IptvChannel,
+  Error,
+  { id: string; bitrateKbps: number }
+> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, bitrateKbps }) => iptvApi.reportChannelBitrate(id, bitrateKbps),
+    onSuccess: (updated) => {
+      queryClient.setQueriesData<IptvChannel[]>({ queryKey: ['iptv', 'channels'] }, (rows) =>
+        rows?.map((row) => (row.id === updated.id ? { ...row, bitrateKbps: updated.bitrateKbps } : row)),
+      );
+    },
+  });
+}
+
 export function useIptvStreamTicket(channelId: string | null): UseQueryResult<string> {
   return useQuery({
     queryKey: queryKeys.iptv.streamTicket(channelId),
