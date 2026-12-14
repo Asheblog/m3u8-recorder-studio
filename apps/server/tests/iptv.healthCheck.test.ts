@@ -274,8 +274,25 @@ describe('bitrate extraction', () => {
     expect(extractMasterBitrateKbps(master)).toBe(4850);
   });
 
-  it('falls back to BANDWIDTH when a master declares no average', () => {
+  it('never presents the peak BANDWIDTH as an average', () => {
+    // RFC 8216 §4.3.4.2: BANDWIDTH is the peak segment rate. Reporting it as
+    // the channel's average would overstate every stream that omits
+    // AVERAGE-BANDWIDTH, so the honest answer is "unknown".
     const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nhd.m3u8\n';
+    expect(extractMasterBitrateKbps(master)).toBeNull();
+  });
+
+  it('reports the highest declared average even when a better variant declares only a peak', () => {
+    // Real masters mix the two: the 1080p rendition may publish only its peak
+    // while the 720p rendition publishes a true average. Skipping the peak must
+    // not discard the average that does exist.
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080',
+      'hd/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,AVERAGE-BANDWIDTH=2400000,RESOLUTION=1280x720',
+      'sd/index.m3u8',
+    ].join('\n');
     expect(extractMasterBitrateKbps(master)).toBe(2400);
   });
 
@@ -317,6 +334,10 @@ describe('bitrate extraction', () => {
       3_000_000,
     );
     expect(contentLengthBytes({ 'content-length': '3000000', 'content-encoding': 'gzip' })).toBeNull();
+    // RFC 7230 §3.3.3: Transfer-Encoding wins and Content-Length must be
+    // ignored. A proxy that forwards both would otherwise size a chunked body
+    // from a stale header.
+    expect(contentLengthBytes({ 'content-length': '3000000', 'transfer-encoding': 'chunked' })).toBeNull();
     expect(contentLengthBytes({})).toBeNull();
     expect(contentLengthBytes({ 'content-length': 'not-a-number' })).toBeNull();
   });
@@ -410,6 +431,22 @@ describe('bitrate extraction', () => {
       fetchFn: chunked.fetchFn,
     });
     expect(chunkedResult).toMatchObject({ online: true, bitrateKbps: null });
+
+    // chunked with a stale Content-Length: the declared length belongs to a
+    // different representation, so it cannot size this segment either.
+    const staleLength = fakeFetch({
+      'https://cdn.example/live/index.m3u8': response('#EXTM3U\n#EXTINF:6,\nseg1.ts\n'),
+      'https://cdn.example/live/seg1.ts': response(TS_BODY, {
+        contentType: 'video/mp2t',
+        headers: { 'content-length': '3000000', 'transfer-encoding': 'chunked' },
+      }),
+    });
+    const staleLengthResult = await probeStreamUrl('https://cdn.example/live/index.m3u8', {
+      allowPrivate: false,
+      timeoutMs: 3000,
+      fetchFn: staleLength.fetchFn,
+    });
+    expect(staleLengthResult).toMatchObject({ online: true, bitrateKbps: null });
 
     // raw MPEG-TS: no manifest, no length. Measuring it would mean downloading
     // media, which is exactly what this probe exists to avoid.

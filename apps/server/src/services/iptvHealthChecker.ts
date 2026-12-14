@@ -6,7 +6,7 @@ import { newId } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { safeFetch, SsrfError } from '../security/ssrf.js';
 import { looksLikeHlsPlaylist } from './iptvStream.js';
-import { parseHlsMasterVariants } from './hlsProbe.js';
+import { parseAttributeList } from './hlsProbe.js';
 import type { SettingsService } from './settings.js';
 
 /**
@@ -52,7 +52,7 @@ export interface StreamProbeResult {
   readonly latencyMs: number | null;
   /**
    * Average bitrate in kbps, when it could be derived **without downloading
-   * media**: a master playlist's `AVERAGE-BANDWIDTH`/`BANDWIDTH`, or a media
+   * media**: a master playlist's `AVERAGE-BANDWIDTH`, or a media
    * playlist's `#EXTINF` paired with the first segment's declared length.
    *
    * `null` is the honest answer for a raw MPEG-TS/FLV stream (no manifest, no
@@ -235,18 +235,23 @@ export function bpsToPlausibleKbps(bps: number | null): number | null {
 /**
  * Highest declared bitrate of a **master** playlist, in kbps.
  *
- * `parseHlsMasterVariants` already prefers `AVERAGE-BANDWIDTH` over `BANDWIDTH`
- * (matching what the recorder's extractor does) and sorts highest-to-lowest, so
- * the channel's advertised top quality is simply the first variant with a rate.
+ * Only `AVERAGE-BANDWIDTH` qualifies. RFC 8216 §4.3.4.2 defines `BANDWIDTH` as
+ * the **peak** segment rate, so presenting it as the channel's average would
+ * overstate every master that omits the average; `null` is the honest answer.
+ * A peak-only top variant must not hide the average of a lower variant.
  */
 export function extractMasterBitrateKbps(playlist: string): number | null {
-  const parsed = parseHlsMasterVariants(playlist);
-  if (!parsed.isMaster) return null;
-  for (const variant of parsed.variants) {
-    const kbps = bpsToPlausibleKbps(variant.bandwidth);
-    if (kbps !== null) return kbps;
+  let highest: number | null = null;
+  for (const rawLine of playlist.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^#EXT-X-STREAM-INF:/i.test(line)) continue;
+    const attributes = parseAttributeList(line.slice('#EXT-X-STREAM-INF:'.length));
+    const declared = Number(attributes['AVERAGE-BANDWIDTH']);
+    if (attributes['AVERAGE-BANDWIDTH'] === undefined || !Number.isFinite(declared)) continue;
+    const kbps = bpsToPlausibleKbps(declared);
+    if (kbps !== null && (highest === null || kbps > highest)) highest = kbps;
   }
-  return null;
+  return highest;
 }
 
 export interface MediaSegmentHint {
@@ -326,6 +331,10 @@ export function estimateSegmentBitrateKbps(
 export function contentLengthBytes(headers: Record<string, string | string[] | undefined>): number | null {
   const encoding = headerString(headers['content-encoding']).trim().toLowerCase();
   if (encoding !== '' && encoding !== 'identity') return null;
+
+  // RFC 7230 §3.3.3: Transfer-Encoding overrides Content-Length, which must be
+  // ignored. A chunked response's length is not the media size.
+  if (headerString(headers['transfer-encoding']).trim() !== '') return null;
 
   const raw = headerString(headers['content-length']).trim();
   if (!/^\d+$/.test(raw)) return null;

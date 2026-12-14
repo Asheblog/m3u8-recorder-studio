@@ -153,11 +153,10 @@ export const IptvChannelSchema = z
     /**
      * Average stream bitrate in kbps.
      *
-     * Populated without ever downloading media:
-     * - an HLS master playlist contributes `AVERAGE-BANDWIDTH`/`BANDWIDTH`;
-     * - an HLS media playlist contributes `#EXTINF` + the first segment's
-     *   `Content-Length` (or its `#EXT-X-BYTERANGE` length);
-     * - the preview player fills in whatever the manifest did not declare.
+     * Populated without downloading extra media:
+     * - an HLS master playlist can declare the average bitrate;
+     * - an HLS media playlist allows an estimate from segment length and duration;
+     * - the preview player can fill a missing value from segments it plays.
      *
      * `null` means "not known yet", never "no bitrate".
      */
@@ -174,8 +173,8 @@ export type IptvChannel = z.infer<typeof IptvChannelSchema>;
 /**
  * Body of `PATCH /api/iptv/channels/:id/bitrate`.
  *
- * The preview player is the only client-side source of a *measured* bitrate, so
- * it reports the figure it observed rather than patching the whole channel.
+ * The preview reports the bitrate it observed. The server fills a missing
+ * bitrate and returns the stored channel without replacing an existing value.
  */
 export const ReportIptvChannelBitrateSchema = z
   .object({

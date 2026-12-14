@@ -12,7 +12,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import type { IptvChannel, IptvSource } from '@m3u8-studio/shared';
@@ -21,13 +21,45 @@ import { IptvPage } from '@/pages/IptvPage';
 import { iptvApi, tasksApi } from '@/lib/api';
 import {
   computeAverageBitrateKbps,
-  levelBitrateKbps,
+  HlsPlayer,
 } from '@/components/iptv/HlsPlayer';
 import { formatBitrateKbps } from '@/components/iptv/ChannelLogo';
 import { __resetTokensForTests } from '@/lib/tokenStore';
 import { __resetAuthForTests, useAuthStore } from '@/stores/authStore';
 import { __resetUiForTests } from '@/stores/uiStore';
 import { stubMatchMedia } from './setup';
+
+const hlsMock = vi.hoisted(() => ({
+  listeners: new Map<string, (event: string, data: unknown) => void>(),
+}));
+
+vi.mock('hls.js', () => ({
+  default: class {
+    static isSupported = () => true;
+    static Events = {
+      MANIFEST_PARSED: 'manifest', LEVEL_SWITCHED: 'level', FRAG_LOADED: 'fragment', ERROR: 'error',
+    };
+    levels = [{ bitrate: 2_400_000, height: 480 }, { bitrate: 6_500_000, height: 1080 }];
+    currentLevel = -1;
+    firstLevel = 0;
+    on = (event: string, handler: (event: string, data: unknown) => void) => {
+      hlsMock.listeners.set(event, handler);
+    };
+    loadSource = () => {};
+    attachMedia = () => {};
+    destroy = () => hlsMock.listeners.clear();
+  },
+}));
+
+function emitHls(event: string, data?: unknown): void {
+  act(() => hlsMock.listeners.get(event)?.(event, data));
+}
+
+function loadFragment(level: number, sn: number, bytes: number): void {
+  emitHls('fragment', {
+    frag: { level, sn, type: 'main', duration: 4 }, part: null, payload: new ArrayBuffer(bytes),
+  });
+}
 
 const NOW = '2026-12-14T12:00:00.000Z';
 
@@ -126,6 +158,8 @@ function stubBaseApi(): void {
 }
 
 beforeEach(() => {
+  hlsMock.listeners.clear();
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
   __resetTokensForTests();
   __resetAuthForTests();
   __resetUiForTests();
@@ -185,23 +219,29 @@ describe('computeAverageBitrateKbps', () => {
   });
 });
 
-describe('levelBitrateKbps', () => {
-  it('prefers AVERAGE-BANDWIDTH over the peak bitrate, like the server parser', () => {
-    expect(
-      levelBitrateKbps({ bitrate: 5_200_000, attrs: { 'AVERAGE-BANDWIDTH': '4850000' } }),
-    ).toBe(4850);
-  });
+describe('HlsPlayer bitrate events', () => {
+  it('uses the loaded samples of the playing level, not peak or prefetched levels', async () => {
+    const onLiveBitrateChange = vi.fn();
+    const onChannelBitrateDetected = vi.fn();
+    render(<HlsPlayer src={STREAM_URL} title="测试频道" onLiveBitrateChange={onLiveBitrateChange}
+      onChannelBitrateDetected={onChannelBitrateDetected} />);
+    await waitFor(() => expect(hlsMock.listeners.has('fragment')).toBe(true));
+    emitHls('manifest');
+    expect(onChannelBitrateDetected).not.toHaveBeenCalled();
+    emitHls('level', { level: 0 });
+    expect(onLiveBitrateChange).toHaveBeenLastCalledWith(null);
 
-  it('falls back to the level bitrate when no average is declared', () => {
-    expect(levelBitrateKbps({ bitrate: 2_400_000 })).toBe(2400);
-  });
-
-  it('returns null for a missing or nonsense level', () => {
-    expect(levelBitrateKbps(undefined)).toBeNull();
-    expect(levelBitrateKbps({})).toBeNull();
-    expect(levelBitrateKbps({ bitrate: 0 })).toBeNull();
-    expect(levelBitrateKbps({ attrs: { 'AVERAGE-BANDWIDTH': 'not-a-number' } })).toBeNull();
-    expect(levelBitrateKbps({ bitrate: 999_999_999_999 })).toBeNull();
+    loadFragment(0, 1, 600_000);
+    expect(onLiveBitrateChange).toHaveBeenLastCalledWith(1200);
+    loadFragment(1, 2, 2_000_000);
+    expect(onLiveBitrateChange).toHaveBeenLastCalledWith(1200);
+    emitHls('level', { level: 1 });
+    expect(onLiveBitrateChange).toHaveBeenLastCalledWith(4000);
+    loadFragment(1, 3, 2_000_000);
+    loadFragment(1, 4, 2_000_000);
+    loadFragment(1, 5, 2_000_000);
+    expect(onChannelBitrateDetected).toHaveBeenCalledTimes(1);
+    expect(onChannelBitrateDetected).toHaveBeenCalledWith(4000);
   });
 });
 
@@ -310,27 +350,39 @@ describe('preview bitrate', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('bitrate write-back', () => {
-  it('does not rewrite a measurement that matches the stored figure', async () => {
-    // `handleBitrateMeasured` is reachable only through a live HLS session, which
-    // jsdom cannot run; the guard it implements is asserted here via the same
-    // 10% rule the callback applies, so the contract stays documented.
-    const report = vi.mocked(iptvApi.reportChannelBitrate);
-    const stored = ONLINE.bitrateKbps ?? 0;
-    const measured = Math.round(stored * 1.05);
-    const differsEnough = Math.abs(measured - stored) / stored >= 0.1;
+  it('does not replace a known channel bitrate when the preview plays a lower rendition', async () => {
+    renderPage();
+    const browser = await screen.findByRole('region', { name: '频道列表' });
+    const card = await within(browser).findByRole('button', { name: new RegExp(`^${ONLINE.name}`) });
+    fireEvent.click(card);
+    await waitFor(() => expect(hlsMock.listeners.has('fragment')).toBe(true));
+    emitHls('manifest');
+    emitHls('level', { level: 0 });
+    loadFragment(0, 1, 600_000);
+    loadFragment(0, 2, 600_000);
+    loadFragment(0, 3, 600_000);
 
-    expect(differsEnough).toBe(false);
-    expect(report).not.toHaveBeenCalled();
+    expect(screen.getByTitle('当前播放实测平均码率')).toHaveTextContent('1200 kbps');
+    expect(card).toHaveTextContent('4850kbps');
+    expect(iptvApi.reportChannelBitrate).not.toHaveBeenCalled();
   });
 
-  it('keeps the channel list usable while a report is in flight', async () => {
+  it('updates an unknown channel using the accepted value from the server', async () => {
+    const report = vi.mocked(iptvApi.reportChannelBitrate);
+    report.mockResolvedValueOnce({ ...UNVERIFIED, bitrateKbps: 3600 });
     renderPage();
-
     const browser = await screen.findByRole('region', { name: '频道列表' });
-    await within(browser).findByRole('button', { name: new RegExp(`^${ONLINE.name}`) });
+    const card = await within(browser).findByRole('button', { name: new RegExp(`^${UNVERIFIED.name}`) });
+    fireEvent.click(card);
+    await waitFor(() => expect(hlsMock.listeners.has('fragment')).toBe(true));
+    emitHls('manifest');
+    emitHls('level', { level: 0 });
+    loadFragment(0, 1, 600_000);
+    loadFragment(0, 2, 600_000);
+    loadFragment(0, 3, 600_000);
 
-    // Rendering must not depend on the telemetry write at all.
-    await waitFor(() => expect(iptvApi.listChannels).toHaveBeenCalled());
-    expect(browser).toBeInTheDocument();
+    await waitFor(() => expect(report).toHaveBeenCalledWith(UNVERIFIED.id, 1200));
+    await waitFor(() => expect(card).toHaveTextContent('3600kbps'));
+    expect(report).toHaveBeenCalledTimes(1);
   });
 });

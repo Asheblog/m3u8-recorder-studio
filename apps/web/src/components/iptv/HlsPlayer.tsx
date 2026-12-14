@@ -48,10 +48,7 @@ export interface HlsPlayerProps {
    */
   onLiveBitrateChange?: (bitrateKbps: number | null) => void;
   /**
-   * The bitrate worth remembering for the *channel* (not the current level).
-   *
-   * Fired at most twice per session: once as soon as a real figure exists, and
-   * once more only if a later sample moved by 10% or more.
+   * First stable sample of the playing rendition, reported once per session.
    */
   onChannelBitrateDetected?: (bitrateKbps: number) => void;
   className?: string;
@@ -113,6 +110,7 @@ const MAX_SAMPLE_DURATION_SEC = 600;
 const MIN_SAMPLE_BYTES = 512;
 /** Sliding window: enough to smooth ABR noise, short enough to react. */
 const MAX_BITRATE_SAMPLES = 5;
+const MIN_REPORT_SAMPLES = 3;
 
 function clampBitrateKbps(value: number): number | null {
   if (!Number.isFinite(value)) return null;
@@ -147,29 +145,6 @@ export function computeAverageBitrateKbps(
   }
   if (seconds <= 0) return null;
   return clampBitrateKbps((bytes * 8) / (seconds * 1000));
-}
-
-/**
- * Declared bitrate of one hls.js level, in kbps.
- *
- * `attrs['AVERAGE-BANDWIDTH']` is what the broadcaster actually averages, while
- * `level.bitrate` mirrors the peak `BANDWIDTH`; prefer the former when present,
- * exactly like the server's manifest parser does.
- */
-export function levelBitrateKbps(
-  level: { bitrate?: number; attrs?: Record<string, string | undefined> } | undefined,
-): number | null {
-  if (level === undefined) return null;
-  const averageRaw = level.attrs?.['AVERAGE-BANDWIDTH'];
-  const average = averageRaw === undefined ? NaN : Number(averageRaw);
-  if (Number.isFinite(average) && average > 0) {
-    const kbps = clampBitrateKbps(average / 1000);
-    if (kbps !== null) return kbps;
-  }
-  if (typeof level.bitrate !== 'number' || !Number.isFinite(level.bitrate) || level.bitrate <= 0) {
-    return null;
-  }
-  return clampBitrateKbps(level.bitrate / 1000);
 }
 
 /**
@@ -322,18 +297,18 @@ export function HlsPlayer({
     let native = false;
     let hls: { destroy: () => void } | undefined;
 
-    /** Segments downloaded in this session, for the rolling average. */
-    const samples: Array<{ bytes: number; duration: number }> = [];
-    /** Multi-variant masters report the top level's declared rate once. */
-    let multiVariantMaster = false;
-    /** 0 = nothing reported yet, 1 = first figure sent, 2 = final figure sent. */
-    let reportedCount = 0;
-    let lastReportedKbps: number | null = null;
-
-    const reportChannelBitrate = (kbps: number): void => {
-      lastReportedKbps = kbps;
-      reportedCount += 1;
-      onChannelBitrateDetectedRef.current?.(kbps);
+    // Hls.js can download the next rendition while a different one plays.
+    const samplesByLevel = new Map<number, Array<{ bytes: number; duration: number }>>();
+    let activeLevel = -1;
+    let reported = false;
+    const publishBitrate = (): void => {
+      const samples = samplesByLevel.get(activeLevel) ?? [];
+      const average = computeAverageBitrateKbps(samples);
+      onLiveBitrateChangeRef.current?.(average);
+      if (!reported && average !== null && samples.length >= MIN_REPORT_SAMPLES) {
+        reported = true;
+        onChannelBitrateDetectedRef.current?.(average);
+      }
     };
 
     const stop = (): void => {
@@ -415,42 +390,20 @@ export function HlsPlayer({
         hls = player;
         playerRef.current = player as unknown as typeof playerRef.current;
         player.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (stopped) return;
           // Report the real qualities instead of trusting the channel name: the
           // built-in lists label a 1080p master as "(720p)" and vice versa.
           const detected = collectQualityVariants(player.levels);
           setQualities(detected.choices);
           setPlayingLevel(player.currentLevel);
 
-          // A master that really offers choices already answers "how fast is
-          // this channel" in its manifest: record the top level once, so a user
-          // who later pins 480p does not shrink the channel's stored bitrate.
-          if (detected.choices.length >= 2) {
-            multiVariantMaster = true;
-            for (const choice of detected.choices) {
-              const topKbps = levelBitrateKbps(player.levels[choice.levelIndex]);
-              if (topKbps !== null) {
-                reportChannelBitrate(topKbps);
-                break;
-              }
-            }
-          }
-
-          // Seed the readout immediately: waiting for the first segment would
-          // leave the chip blank for several seconds on a slow manifest.
-          const activeIndex = player.currentLevel >= 0 ? player.currentLevel : player.firstLevel;
-          const seed = levelBitrateKbps(player.levels[activeIndex]);
-          if (seed !== null) onLiveBitrateChangeRef.current?.(seed);
-
           autoplay();
         });
         player.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-          const nextLevel = typeof data.level === 'number' ? data.level : player.currentLevel;
-          setPlayingLevel(nextLevel);
-          // A level change invalidates the window: mixing 480p and 1080p
-          // segments would report a rate no level actually delivers.
-          samples.length = 0;
-          const switched = levelBitrateKbps(player.levels[nextLevel]);
-          if (switched !== null) onLiveBitrateChangeRef.current?.(switched);
+          if (stopped) return;
+          activeLevel = data.level;
+          setPlayingLevel(activeLevel);
+          publishBitrate();
         });
         player.on(Hls.Events.FRAG_LOADED, (_event, data) => {
           if (stopped) return;
@@ -460,10 +413,7 @@ export function HlsPlayer({
           if (data.frag.sn === 'initSegment') return;
 
           const duration = data.part?.duration ?? data.frag.duration;
-          // `payload` is the bytes that actually arrived; `frag.byteLength` is
-          // the manifest's declared size, which is absent on a live playlist that
-          // omits `EXT-X-BYTERANGE`.
-          const bytes = data.payload?.byteLength ?? data.frag.byteLength ?? 0;
+          const bytes = data.payload.byteLength;
           if (
             !Number.isFinite(duration) ||
             duration <= 0 ||
@@ -474,25 +424,12 @@ export function HlsPlayer({
             return;
           }
 
+          const level = data.frag.level;
+          const samples = samplesByLevel.get(level) ?? [];
           samples.push({ bytes, duration });
           if (samples.length > MAX_BITRATE_SAMPLES) samples.shift();
-
-          const average = computeAverageBitrateKbps(samples);
-          if (average === null) return;
-          onLiveBitrateChangeRef.current?.(average);
-
-          // A single-variant stream declares nothing, so playback is the only
-          // evidence. One figure is enough, plus one correction if the first
-          // segment was an outlier (a CDN burst or a very short probe chunk).
-          if (multiVariantMaster) return;
-          if (reportedCount === 0) {
-            reportChannelBitrate(average);
-            return;
-          }
-          if (reportedCount === 1 && samples.length >= 3 && lastReportedKbps !== null) {
-            const drift = Math.abs(average - lastReportedKbps) / lastReportedKbps;
-            if (drift >= 0.1) reportChannelBitrate(average);
-          }
+          samplesByLevel.set(level, samples);
+          if (level === activeLevel) publishBitrate();
         });
         player.on(Hls.Events.ERROR, (_event, data) => {
           if (data.fatal) fail(describeHlsError(data));

@@ -326,6 +326,10 @@ function ChannelGrid({
   );
 }
 
+// The preview and source rail change the list's width without changing the viewport.
+const CHANNEL_LIST_COLUMNS =
+  'grid grid-cols-[16px_minmax(0,1fr)_auto_auto_60px] items-center gap-x-1.5 px-2.5 @min-[34rem]:grid-cols-[16px_minmax(0,1fr)_132px_84px_64px_60px] @min-[34rem]:gap-x-3';
+
 function ChannelList({
   channels,
   checked,
@@ -336,14 +340,16 @@ function ChannelList({
   onRecordChannels,
 }: Omit<ChannelCollectionProps, 'viewMode'>): React.JSX.Element {
   return (
-    <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-subtle)]">
-      <div className="flex items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]">
-        <span className="w-4 shrink-0" aria-hidden />
-        <span className="min-w-0 flex-1">频道</span>
-        <span className="hidden w-[132px] shrink-0 sm:block">分类</span>
-        <span className="hidden w-[84px] shrink-0 text-right md:block">码率</span>
-        <span className="w-[72px] shrink-0 text-right">可用性</span>
-        <span className="w-[60px] shrink-0 text-right">操作</span>
+    <div className="@container overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-subtle)]">
+      <div className={cn(
+        CHANNEL_LIST_COLUMNS,
+        'border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 py-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]',
+      )}>
+        <span className="col-[2/span_3] @min-[34rem]:col-start-2 @min-[34rem]:col-end-3">频道</span>
+        <span className="col-start-3 hidden @min-[34rem]:block">分类</span>
+        <span className="col-start-4 hidden text-right @min-[34rem]:block">码率</span>
+        <span className="col-start-5 hidden text-right @min-[34rem]:block">可用性</span>
+        <span className="col-start-5 text-right @min-[34rem]:col-start-6">操作</span>
       </div>
       <div className="divide-y divide-[var(--border-subtle)]">
         {channels.map((channel) => {
@@ -357,11 +363,12 @@ function ChannelList({
               key={channel.id}
               data-channel-row={channel.id}
               className={cn(
-                'flex items-center gap-3 px-2.5 py-1.5 transition-colors',
+                CHANNEL_LIST_COLUMNS,
+                'gap-y-0.5 py-1.5 transition-colors',
                 isSelected ? 'bg-[var(--accent-primary-soft)]' : 'hover:bg-[var(--status-neutral-soft)]',
               )}
             >
-              <span className="w-4 shrink-0">
+              <span className="row-span-2 @min-[34rem]:row-span-1">
                 <Checkbox
                   checked={isChecked}
                   onChange={() => onToggleChecked(channel.id)}
@@ -373,22 +380,26 @@ function ChannelList({
                 type="button"
                 onClick={() => onSelectChannel(channel)}
                 title={channel.name}
-                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                className="col-span-3 flex min-w-0 items-center gap-2 text-left @min-[34rem]:col-span-1 @min-[34rem]:gap-2.5"
               >
                 <ChannelLogo channel={channel} size={26} />
                 <span className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-primary)]">
                   {channel.name}
                 </span>
-                {isSelected ? <Badge tone="accent">预览中</Badge> : null}
+                {isSelected ? (
+                  <span className="hidden @min-[34rem]:inline-flex">
+                    <Badge tone="accent">预览中</Badge>
+                  </span>
+                ) : null}
               </button>
 
-              <span className="hidden w-[132px] shrink-0 sm:block">
+              <span className="col-start-2 row-start-2 min-w-0 @min-[34rem]:col-start-3 @min-[34rem]:row-start-1">
                 <span className="block truncate text-[11px] text-[var(--text-muted)]">
                   {channel.groupTitle ?? channel.category ?? '未分类'}
                 </span>
               </span>
 
-              <span className="hidden w-[84px] shrink-0 text-right md:block">
+              <span className="col-start-3 row-start-2 whitespace-nowrap text-right leading-tight @min-[34rem]:col-start-4 @min-[34rem]:row-start-1">
                 {bitrate !== null ? (
                   <span
                     className="tabular-nums text-[11px] text-[var(--text-secondary)]"
@@ -403,7 +414,7 @@ function ChannelList({
                 )}
               </span>
 
-              <span className="flex w-[72px] shrink-0 justify-end text-[11px] leading-tight">
+              <span className="col-start-4 row-start-2 whitespace-nowrap text-right text-[11px] leading-tight @min-[34rem]:col-start-5 @min-[34rem]:row-start-1">
                 {channel.healthStatus === 'online' && channel.latencyMs != null ? (
                   <span className={cn('tabular-nums', latencyTone(channel.latencyMs))} title="往返延迟">
                     {channel.latencyMs}ms
@@ -419,7 +430,7 @@ function ChannelList({
                 )}
               </span>
 
-              <span className="flex w-[60px] shrink-0 items-center justify-end gap-0.5">
+              <span className="col-start-5 row-span-2 row-start-1 flex items-center justify-end gap-0.5 @min-[34rem]:col-start-6 @min-[34rem]:row-span-1">
                 <IconButton
                   label={`预览 ${channel.name}`}
                   size="sm"

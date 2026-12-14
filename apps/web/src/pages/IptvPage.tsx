@@ -208,24 +208,19 @@ export function IptvPage(): React.JSX.Element {
   /**
    * Persist a bitrate the preview measured from its own segments.
    *
-   * Silent by design: this is telemetry, not a user action — a failure must never
-   * interrupt playback with a toast. A value within 10% of the stored one is
-   * skipped entirely, otherwise every quality switch would rewrite the row.
+   * Only fill an unknown bitrate. The playing rendition is shown separately
+   * in the preview, even if the channel already has a recorded rate.
    */
   const handleBitrateMeasured = useCallback(
     (channelId: string, bitrateKbps: number): void => {
-      const known =
-        channelList.find((row) => row.id === channelId)?.bitrateKbps ??
-        (selectedChannel?.id === channelId ? selectedChannel.bitrateKbps : null) ??
-        null;
-      if (known !== null && known > 0 && Math.abs(bitrateKbps - known) / known < 0.1) return;
-
-      setSelectedChannel((current) =>
-        current?.id === channelId ? { ...current, bitrateKbps } : current,
-      );
-      reportChannelBitrate.mutate({ id: channelId, bitrateKbps });
+      if (activeSelectedChannel?.id !== channelId || activeSelectedChannel.bitrateKbps != null) return;
+      reportChannelBitrate.mutate({ id: channelId, bitrateKbps }, {
+        onSuccess: (stored) => setSelectedChannel((current) =>
+          current?.id === stored.id ? { ...current, bitrateKbps: stored.bitrateKbps } : current,
+        ),
+      });
     },
-    [channelList, reportChannelBitrate, selectedChannel],
+    [activeSelectedChannel, reportChannelBitrate],
   );
 
   /** Distinct source-provided groups across ALL pages (server aggregate). */

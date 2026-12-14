@@ -980,11 +980,9 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
    * `PATCH /api/iptv/channels/:id/bitrate` — persist a bitrate the preview
    * measured from segments it was already downloading.
    *
-   * Only the preview player can measure the *true* rate of a stream whose
-   * manifest declares nothing (raw MPEG-TS, chunked HLS), and it can do so for
-   * free. The endpoint therefore records that single observation and nothing
-   * else; a later health check treats the existing value as better information
-   * than a missing manifest.
+   * A preview samples the rendition it plays, so it only fills a missing
+   * bitrate. Return the stored value even if another report or a health check
+   * has already filled it in.
    */
   fastify.patch('/channels/:id/bitrate', { preHandler: fastify.requireAuth }, async (request) => {
     requireIptvEnabled();
@@ -1006,7 +1004,7 @@ const iptvRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
     ctx.dbh.db
       .update(iptvChannels)
       .set({ bitrateKbps: parsed.data.bitrateKbps, updatedAt: nowIso() })
-      .where(eq(iptvChannels.id, id))
+      .where(and(eq(iptvChannels.id, id), isNull(iptvChannels.bitrateKbps)))
       .run();
 
     const updated = ctx.dbh.db.select().from(iptvChannels).where(eq(iptvChannels.id, id)).get();
