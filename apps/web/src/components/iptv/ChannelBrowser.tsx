@@ -513,7 +513,7 @@ export function ChannelBrowser({
           </span>
 
           {canManageScopedSource ? (
-            <div className="ml-auto flex flex-wrap items-center gap-1">
+            <div className="ml-auto flex flex-wrap items-center gap-0.5">
               <Button
                 size="sm"
                 variant="secondary"
@@ -646,7 +646,7 @@ export function ChannelBrowser({
             </>
           ) : null}
 
-          <span className="ml-auto flex items-center gap-1.5 text-[10.5px] tabular-nums text-[var(--text-muted)]">
+          <span className="ml-auto flex items-center gap-1.5 text-[10.5px] tabular-nums text-[var(--text-muted)] lg:hidden">
             {channelsFetching ? (
               <Loader2 size={11} className="animate-[sf-spin_0.8s_linear_infinite]" aria-hidden />
             ) : null}

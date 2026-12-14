@@ -418,9 +418,9 @@ export function IptvPage(): React.JSX.Element {
                 onRestore={restoreExcluded}
               />
 
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 xl:flex-row">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 lg:flex-row">
                 <ChannelBrowser
-                  className="order-2 xl:order-1"
+                  className="order-2 lg:order-1"
                   scopedSource={scopedSource}
                   canManageScopedSource={canManageScopedSource}
                   isAdmin={isAdmin}
@@ -466,7 +466,7 @@ export function IptvPage(): React.JSX.Element {
 
                 {selectedChannel !== null ? (
                   <PreviewPanel
-                    className="order-1 xl:order-2"
+                    className="order-1 lg:order-2"
                     channel={selectedChannel}
                     streamUrl={streamTicket.data ?? null}
                     preparing={streamTicket.isPending}

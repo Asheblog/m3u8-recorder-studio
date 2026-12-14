@@ -6,8 +6,8 @@
  * window. Now the stage only exists while a channel is actually being previewed,
  * and it adapts to the space it is given:
  *
- *   < 1280px   "theater" strip above the channel list (player + details in a row)
- *   ≥ 1280px   docked inspector beside the list (player stacked above details)
+ *   < 1024px   "theater" strip above the channel list
+ *   ≥ 1024px   docked inspector beside the list (player stacked above details)
  *
  * Only ONE `<HlsPlayer>` is ever mounted here, so resizing the desktop window
  * across the breakpoint never tears down or duplicates a live HLS session.
@@ -112,8 +112,10 @@ export function PreviewPanel({
       className={cn(
         'flex shrink-0 flex-col overflow-hidden',
         'rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]',
-        // Theater strip on narrow windows, docked inspector on wide ones.
-        'xl:h-full xl:w-[344px] 2xl:w-[392px] xl:overflow-y-auto sf-scroll-thin',
+        // Theater strip below lg; docked inspector from lg up. The lg width is
+        // deliberately narrow: beside the 224px rail it has to leave the channel
+        // list enough room for at least one readable card column at 1024px.
+        'lg:h-full lg:w-[216px] lg:overflow-y-auto xl:w-[344px] 2xl:w-[392px] sf-scroll-thin',
         className,
       )}
     >
@@ -131,9 +133,9 @@ export function PreviewPanel({
         </IconButton>
       </div>
 
-      <div className="flex flex-col gap-2.5 p-2.5 sm:flex-row sm:items-start xl:flex-col">
+      <div className="flex shrink-0 flex-col gap-2.5 p-2.5 sm:flex-row sm:items-start lg:flex-col">
         {/* Stage --------------------------------------------------------- */}
-        <div className="min-w-0 flex-1 sm:max-w-[340px] xl:max-w-none">
+        <div className="min-w-0 flex-1 sm:max-w-[340px] lg:w-full lg:max-w-none">
           <HlsPlayer
             key={channel.id}
             src={streamUrl}

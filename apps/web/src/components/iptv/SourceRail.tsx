@@ -386,7 +386,7 @@ export function SourceRail({
       {/* Desktop rail ------------------------------------------------------- */}
       <aside
         className={cn(
-          'hidden min-h-0 shrink-0 flex-col lg:flex lg:w-[248px] xl:w-[262px]',
+          'hidden min-h-0 shrink-0 flex-col lg:flex lg:w-[224px] xl:w-[262px]',
           'rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]',
         )}
         aria-label="IPTV 订阅源"
