@@ -145,21 +145,21 @@ describe('buildRecorderArgs', () => {
     });
     const filter = args[args.indexOf('--select-video') + 1] ?? '';
     expect(filter).toContain('res=^960x540$');
-    expect(filter).toContain('bwMin=1168');
-    expect(filter).toContain('bwMax=1216');
+    expect(filter).toContain('bwMin=1192');
+    expect(filter).toContain('bwMax=1192');
     expect(filter).toContain('for=best');
     expect(filter).not.toContain('1192000');
   });
 
-  it('requires only the bitrate when the manifest declares no resolution', () => {
+  it('uses the narrowest inclusive range for a non-integer kilobit rate', () => {
     const { args } = buildRecorderArgs({
       ...baseInput,
-      options: { selectedVariant: { bandwidth: 2_560_000 } },
+      options: { selectedVariant: { bandwidth: 2_560_321 } },
     });
     const filter = args[args.indexOf('--select-video') + 1] ?? '';
     expect(filter).not.toContain('res=');
-    expect(filter).toContain('bwMin=2509');
-    expect(filter).toContain('bwMax=2611');
+    expect(filter).toContain('bwMin=2560');
+    expect(filter).toContain('bwMax=2561');
   });
 
   it('rejects a variant whose resolution bypassed the schema', () => {

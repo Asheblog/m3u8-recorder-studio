@@ -38,12 +38,6 @@ export interface HlsPlayerProps {
   overlay?: React.ReactNode;
   /** Shown before any channel is chosen. */
   placeholder?: React.ReactNode;
-  /**
-   * Reports the playlist's selectable qualities once the manifest is parsed.
-   * Lets the record action reuse an already-loaded list (no extra probe) — and
-   * keeps the preview and the quality dialog in agreement about what exists.
-   */
-  onVariantsDetected?: (info: { variants: StreamVariant[]; hasSeparateAudio: boolean }) => void;
   className?: string;
 }
 
@@ -88,9 +82,8 @@ function formatLevelBitrate(bandwidth: number | undefined): string | null {
 }
 
 /**
- * Convert hls.js levels into the same `StreamVariant` shape the probe endpoint
- * returns, so the preview switcher and the record dialog describe one stream
- * identically (and the record action can reuse this list without a round trip).
+ * Describe hls.js levels for the preview switcher. Recording uses the server's
+ * probe instead because the playback and recording engines can see different levels.
  *
  * Each item keeps the **original** `levelIndex` from `player.levels`. The list is
  * deduplicated and sorted highest-to-lowest, so the display index and the engine
@@ -112,11 +105,12 @@ export function collectQualityVariants(
   }>,
 ): { choices: QualityChoice[]; hasSeparateAudio: boolean } {
   const seen = new Map<string, QualityChoice>();
+  const hasKnownHeight = levels.some((level) => (level.height ?? 0) > 0);
   levels.forEach((level, levelIndex) => {
     const height = typeof level.height === 'number' && level.height > 0 ? level.height : null;
     const width = typeof level.width === 'number' && level.width > 0 ? level.width : null;
-    if (height === null) return;
-    const resolution = width !== null ? `${width}x${height}` : null;
+    if (height === null && hasKnownHeight) return;
+    const resolution = width !== null && height !== null ? `${width}x${height}` : null;
     const bandwidth =
       typeof level.bitrate === 'number' && Number.isFinite(level.bitrate) && level.bitrate > 0
         ? Math.round(level.bitrate)
@@ -130,7 +124,9 @@ export function collectQualityVariants(
     const id = `${resolution ?? 'unknown'}@${bandwidth ?? 0}@${frameRate ?? 0}`;
     if (seen.has(id)) return;
     const bitrate = formatLevelBitrate(bandwidth ?? undefined);
-    const parts: string[] = [`${height >= 2000 ? `4K (${height}p)` : `${height}p`}`];
+    if (height === null && bitrate === null) return;
+    const parts: string[] = [];
+    if (height !== null) parts.push(height >= 2000 ? `4K (${height}p)` : `${height}p`);
     if (bitrate !== null) parts.push(bitrate);
     if (frameRate !== null) parts.push(`${frameRate}fps`);
     seen.set(id, {
@@ -183,7 +179,6 @@ export function HlsPlayer({
   sourceError,
   overlay,
   placeholder,
-  onVariantsDetected,
   className,
 }: HlsPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -306,11 +301,6 @@ export function HlsPlayer({
           const detected = collectQualityVariants(player.levels);
           setQualities(detected.choices);
           setPlayingLevel(player.currentLevel);
-          onVariantsDetected?.({
-            variants: detected.choices.map((choice) => choice.variant),
-            hasSeparateAudio:
-              Array.isArray(player.audioTracks) && player.audioTracks.length > 0,
-          });
           autoplay();
         });
         player.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
@@ -327,8 +317,6 @@ export function HlsPlayer({
     })();
 
     return stop;
-    // `onVariantsDetected` is deliberately not a dependency: callers pass an
-    // inline callback, and re-running this effect would tear down a live stream.
   }, [src]);
 
   /** Switch the preview to one quality, or back to adaptive bitrate. */
@@ -341,13 +329,10 @@ export function HlsPlayer({
     player.currentLevel = levelIndex;
   };
 
-  const playingQuality = qualities.find((choice) => choice.levelIndex === playingLevel);
-  const qualityLabel =
-    manualLevel === -1
-      ? playingQuality === undefined
-        ? '自动'
-        : `自动 ${playingQuality.variant.height}p`
-      : `${qualities.find((choice) => choice.levelIndex === manualLevel)?.variant.height ?? '?'}p`;
+  const shownQuality = qualities.find((choice) => choice.levelIndex === (manualLevel === -1 ? playingLevel : manualLevel));
+  const shownHeight = shownQuality?.variant.height;
+  const shownLabel = shownHeight == null ? shownQuality?.variant.label : `${shownHeight}p`;
+  const qualityLabel = manualLevel === -1 ? (shownLabel ? `自动 ${shownLabel}` : '自动') : shownLabel ?? '手动';
 
   const togglePlay = (): void => {
     const video = videoRef.current;

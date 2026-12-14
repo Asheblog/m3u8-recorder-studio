@@ -478,6 +478,8 @@ export async function assertUrlAllowed(
 export interface FetchOptions extends SsrfOptions {
   readonly method?: 'GET' | 'HEAD';
   readonly headers?: Readonly<Record<string, string>>;
+  /** Never forward caller-supplied headers outside the initial origin. */
+  readonly originBoundHeaders?: boolean;
   /** Overall deadline in ms (default 15s). */
   readonly timeoutMs?: number;
   /** Maximum redirect hops (default 3). */
@@ -684,13 +686,17 @@ export async function safeFetch(rawUrl: string, options: FetchOptions = {}): Pro
     }
   }
   let currentUrl = rawUrl;
+  const initialOrigin = options.originBoundHeaders ? new URL(rawUrl).origin : undefined;
   let redirects = 0;
 
   for (;;) {
     const target = await assertUrlAllowed(currentUrl, options);
     signal.throwIfAborted();
     const tunnel = proxy && await openProxyTunnel(proxy, target, authorization, signal);
-    const { response, body, truncated } = await requestOnce(target, { ...options, signal }, tunnel);
+    const requestOptions = initialOrigin !== undefined && target.url.origin !== initialOrigin
+      ? { ...options, headers: {}, signal }
+      : { ...options, signal };
+    const { response, body, truncated } = await requestOnce(target, requestOptions, tunnel);
     const status = response.statusCode ?? 0;
 
     if (status >= 300 && status < 400) {

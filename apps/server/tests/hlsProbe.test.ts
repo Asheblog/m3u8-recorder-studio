@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ProbeStreamResponseSchema } from '@m3u8-studio/shared';
 
 import {
   formatBitrate,
@@ -115,6 +116,17 @@ describe('parseHlsMasterVariants', () => {
       .toBe(false);
   });
 
+  it('uses the same average bandwidth as the recorder when both HLS attributes are present', () => {
+    const playlist = master([
+      { attrs: 'BANDWIDTH=1800000,AVERAGE-BANDWIDTH=1192300,RESOLUTION=960x540', uri: 'low.m3u8' },
+      { attrs: 'BANDWIDTH=2200000,AVERAGE-BANDWIDTH=1206800,RESOLUTION=960x540', uri: 'high.m3u8' },
+    ]);
+
+    expect(parseHlsMasterVariants(playlist).variants.map((variant) => variant.bandwidth)).toEqual([
+      1_206_800, 1_192_300,
+    ]);
+  });
+
   it('detects standalone audio renditions (BabyFirst)', () => {
     const playlist = [
       '#EXTM3U',
@@ -144,6 +156,21 @@ describe('parseHlsMasterVariants', () => {
     expect(parsed.variants.every((variant) => variant.resolution !== null)).toBe(true);
     // The 211 kbps stub must never be offered as the "lowest quality".
     expect(parsed.variants.some((variant) => variant.bandwidth === 211_612)).toBe(false);
+  });
+
+  it('counts a stream only if its declaration has a playlist URI', () => {
+    const playlist = master([{ attrs: 'BANDWIDTH=3000000,RESOLUTION=1280x720', uri: 'video.m3u8' }]);
+    const parsed = parseHlsMasterVariants(playlist + '\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360');
+    expect(parsed.variants.map((variant) => variant.height)).toEqual([720]);
+  });
+
+  it('keeps video declared by CODECS without a resolution and excludes explicit audio-only entries', () => {
+    const playlist = master([
+      { attrs: 'BANDWIDTH=3000000,RESOLUTION=1280x720', uri: '720.m3u8' },
+      { attrs: 'BANDWIDTH=1000000,CODECS="avc1.4d401e,mp4a.40.2"', uri: 'video.m3u8' },
+      { attrs: 'BANDWIDTH=200000,CODECS="mp4a.40.2"', uri: 'audio.m3u8' },
+    ]);
+    expect(parseHlsMasterVariants(playlist).variants.map((variant) => variant.bandwidth)).toEqual([3_000_000, 1_000_000]);
   });
 
   it('reports a media playlist as non-master', () => {
@@ -263,6 +290,18 @@ describe('probeHlsVariants', () => {
     );
 
     expect(result.kind).toBe('single');
+  });
+
+  it('returns a bounded, schema-valid list even if the source publishes more than 64 variants', async () => {
+    const entries = Array.from({ length: 66 }, (_, index) => ({
+      attrs: `BANDWIDTH=${(index + 1) * 100_000},RESOLUTION=1280x720`,
+      uri: `variant-${index}.m3u8`,
+    }));
+    const fetchFn = vi.fn().mockResolvedValue(response(master(entries)));
+    const result = await probeHlsVariants({ url: 'https://example.com/live/master.m3u8', allowPrivate: false }, fetchFn);
+    expect(ProbeStreamResponseSchema.safeParse(result).success).toBe(true);
+    expect(result.variants).toHaveLength(64);
+    expect(result.variants[0]?.bandwidth).toBe(6_600_000);
   });
 
   it('reports a reachable non-HLS body as non_hls', async () => {

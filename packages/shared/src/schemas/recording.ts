@@ -67,7 +67,7 @@ export const SelectedStreamVariantSchema = z
   .object({
     /** Exact `WIDTHxHEIGHT` of the chosen variant. */
     resolution: VariantResolutionSchema.optional(),
-    /** Declared variant bandwidth, bits per second. */
+    /** Recorder's variant bandwidth in bits per second: average, if declared. */
     bandwidth: z.number().int().min(1).max(1_000_000_000).optional(),
     /**
      * Also pin the bandwidth. Required to distinguish two variants that share a
@@ -326,7 +326,7 @@ export const StreamVariantSchema = z
     resolution: VariantResolutionSchema.nullable(),
     width: z.number().int().positive().max(20000).nullable(),
     height: z.number().int().positive().max(20000).nullable(),
-    /** Bits per second, exactly as declared in the manifest. */
+    /** Bits per second used for recorder matching: average if declared, otherwise peak. */
     bandwidth: z.number().int().nonnegative().max(10_000_000_000).nullable(),
     frameRate: z.number().positive().max(1000).nullable(),
     codecs: z.string().max(200).nullable(),

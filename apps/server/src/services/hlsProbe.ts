@@ -5,8 +5,7 @@ import type {
   StreamVariant,
 } from '@m3u8-studio/shared';
 
-import { SsrfError } from '../security/ssrf.js';
-import { safeFetch } from '../security/ssrf.js';
+import { safeFetch, SsrfError } from '../security/ssrf.js';
 
 /**
  * HLS master-playlist variant probing.
@@ -94,11 +93,11 @@ export function parseResolution(value: string | null | undefined): {
   resolution: string;
 } | null {
   if (value === null || value === undefined) return null;
-  const match = /^\s*(\d{2,5})\s*[x*]\s*(\d{2,5})\s*$/i.exec(value);
+  const match = /^\s*([1-9]\d{1,4})\s*[x*]\s*([1-9]\d{1,4})\s*$/i.exec(value);
   if (match === null) return null;
   const width = Number(match[1]);
   const height = Number(match[2]);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (width > 20_000 || height > 20_000) {
     return null;
   }
   return { width, height, resolution: `${width}x${height}` };
@@ -108,6 +107,11 @@ function positiveNumber(value: string | null | undefined): number | null {
   if (value === null || value === undefined) return null;
   const parsed = Number(value.trim());
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parseBandwidth(value: string | undefined): number | null {
+  const rate = positiveNumber(value);
+  return rate !== null && Number.isInteger(rate) && rate <= 1_000_000_000 ? rate : null;
 }
 
 /** `6.8 Mbps`, `720 kbps`, `1.2 Mbps` — compact, tabular-friendly. */
@@ -203,11 +207,12 @@ export function parseHlsMasterVariants(playlistText: string): ParsedMasterPlayli
     bandwidth: number | null;
     frameRate: number | null;
     codecs: string | null;
+    video: boolean;
   }> = [];
   let sawStreamInf = false;
   let hasSeparateAudio = false;
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
 
     if (/^#EXT-X-MEDIA:/i.test(trimmed)) {
@@ -218,16 +223,30 @@ export function parseHlsMasterVariants(playlistText: string): ParsedMasterPlayli
 
     if (!/^#EXT-X-STREAM-INF:/i.test(trimmed)) continue;
     sawStreamInf = true;
+    const uri = lines[index + 1]?.trim();
+    if (!uri || uri.startsWith('#')) continue;
     const attributes = parseAttributeList(trimmed.slice('#EXT-X-STREAM-INF:'.length));
     const parsedResolution = parseResolution(attributes.RESOLUTION);
-    // `BANDWIDTH` is mandatory in the spec; `AVERAGE-BANDWIDTH` is the fallback.
-    const bandwidth = positiveNumber(attributes.BANDWIDTH) ?? positiveNumber(attributes['AVERAGE-BANDWIDTH']);
+    // Match the recorder's HLSExtractor, which prefers the average to the peak.
+    const bandwidth = parseBandwidth(attributes['AVERAGE-BANDWIDTH']) ?? parseBandwidth(attributes.BANDWIDTH);
+    if (parsedResolution === null && bandwidth === null) continue;
+    const parsedFrameRate = positiveNumber(attributes['FRAME-RATE']);
+    const frameRate = parsedFrameRate !== null && parsedFrameRate <= 1000 ? parsedFrameRate : null;
+    const codecs = attributes.CODECS?.slice(0, 200) ?? null;
+    const codecList = codecs?.split(',').map((codec) => codec.trim()) ?? [];
+    const video = parsedResolution !== null || frameRate !== null || codecList.some((codec) =>
+      /^(?:avc[13]|hvc1|hev1|av01|vp0[89]|vp9|dvhe|dvh1)(?:\.|$)/i.test(codec),
+    );
+    if (!video && codecList.length > 0 && codecList.every((codec) =>
+      /^(?:mp4a|ac-3|ec-3|ac-4|opus|flac|alac)(?:\.|$)/i.test(codec),
+    )) continue;
     raw.push({
       width: parsedResolution?.width ?? null,
       height: parsedResolution?.height ?? null,
       bandwidth,
-      frameRate: positiveNumber(attributes['FRAME-RATE']),
-      codecs: attributes.CODECS ?? null,
+      frameRate,
+      codecs,
+      video,
     });
   }
 
@@ -236,10 +255,10 @@ export function parseHlsMasterVariants(playlistText: string): ParsedMasterPlayli
     return { isMaster: false, hasSeparateAudio, variants: [] };
   }
 
-  // Audio-only / resolution-less entries are not video choices. Drop them the
-  // moment a real video variant exists, otherwise a stub can be picked as "worst".
-  const videoRaw = raw.some((entry) => entry.height !== null)
-    ? raw.filter((entry) => entry.height !== null)
+  // When video metadata exists, unclassified entries may be audio stubs. A
+  // bitrate-only master still needs to offer its distinguishable levels.
+  const videoRaw = raw.some((entry) => entry.video)
+    ? raw.filter((entry) => entry.video)
     : raw;
 
   const deduped = new Map<string, StreamVariant>();
@@ -375,7 +394,7 @@ export async function probeHlsVariants(
       ...(input.proxyUrl === undefined || input.proxyUrl === null || input.proxyUrl === ''
         ? {}
         : { proxyUrl: input.proxyUrl }),
-      ...(input.headers === undefined ? {} : { headers: input.headers }),
+      ...(input.headers === undefined ? {} : { headers: input.headers, originBoundHeaders: true }),
       maxBytes: PROBE_MAX_BYTES,
       timeoutMs: input.timeoutMs ?? PROBE_TIMEOUT_MS,
       maxRedirects: 4,
@@ -420,6 +439,6 @@ export async function probeHlsVariants(
   return {
     kind: parsed.variants.length >= 2 ? 'master' : 'single',
     hasSeparateAudio: parsed.hasSeparateAudio,
-    variants: parsed.variants,
+    variants: parsed.variants.slice(0, 64),
   };
 }

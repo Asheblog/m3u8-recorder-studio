@@ -17,7 +17,7 @@
  * Transport stays out of this file: everything comes from `hooks/queries`.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Plus, ShieldCheck, Signal, Settings2, Square, Tv, CirclePlay } from 'lucide-react';
 import type { IptvChannel, IptvSource, RecordingOptions, StreamVariant } from '@m3u8-studio/shared';
@@ -91,8 +91,6 @@ export function IptvPage(): React.JSX.Element {
   // --- Quality selection -------------------------------------------------
   const qualityMode = useQualityPreferenceStore((state) => state.mode);
   const setQualityMode = useQualityPreferenceStore((state) => state.setMode);
-  /** Qualities the preview player already discovered, keyed by channel id. */
-  const previewVariants = useRef(new Map<string, { variants: StreamVariant[]; hasSeparateAudio: boolean }>());
   const [probing, setProbing] = useState(false);
   const [qualityPrompt, setQualityPrompt] = useState<{
     channelId: string;
@@ -317,27 +315,13 @@ export function IptvPage(): React.JSX.Element {
         channelList.find((row) => row.id === channelId) ??
         (selectedChannel?.id === channelId ? selectedChannel : null);
 
-      // Fastest path: the preview player already parsed the manifest.
-      const cached = previewVariants.current.get(channelId);
-      if (cached !== undefined && cached.variants.length >= 2) {
-        setQualityPrompt({
-          channelId,
-          title: channel?.name ?? '',
-          variants: cached.variants,
-          hasSeparateAudio: cached.hasSeparateAudio,
-        });
-        return;
-      }
-
-      // Otherwise probe once. A failure is not an error: recording proceeds with
-      // the default (highest) quality.
+      // Probe the current recording source, not the preview's playable levels.
       setProbing(true);
       let detected: { variants: StreamVariant[]; hasSeparateAudio: boolean } | null = null;
       try {
         const probe = await tasksApi.probeStream({ channelId });
         if (probe.kind === 'master' && probe.variants.length >= 2) {
           detected = { variants: probe.variants, hasSeparateAudio: probe.hasSeparateAudio };
-          previewVariants.current.set(channelId, detected);
         }
       } catch {
         detected = null;
@@ -401,25 +385,6 @@ export function IptvPage(): React.JSX.Element {
     setGroupTitle('');
     setChecked(new Set());
   }, []);
-
-  /**
-   * Remember what the preview player discovered for this channel.
-   *
-   * Keyed by channel id rather than stored on `selectedChannel`, so switching
-   * previews does not discard a list that is still valid for the recording flow.
-   */
-  const handleVariantsDetected = useCallback(
-    (info: { variants: StreamVariant[]; hasSeparateAudio: boolean }) => {
-      const channelId = selectedChannel?.id;
-      if (channelId === undefined) return;
-      if (info.variants.length < 2) {
-        previewVariants.current.delete(channelId);
-        return;
-      }
-      previewVariants.current.set(channelId, info);
-    },
-    [selectedChannel?.id],
-  );
 
   const clearSearch = useCallback(() => {
     debouncedSetSearch.cancel();
@@ -623,7 +588,6 @@ export function IptvPage(): React.JSX.Element {
                     onRecord={recordOne}
                     recordingPending={recordChannels.isPending || probing}
                     onSchedule={openSchedule}
-                    onVariantsDetected={handleVariantsDetected}
                   />
                 ) : null}
               </div>

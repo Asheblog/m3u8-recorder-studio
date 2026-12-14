@@ -6,9 +6,8 @@
  *
  * Design decisions worth keeping:
  *
- * - **Highest is pre-selected** and carries a `默认 · 最高` badge. Confirming with
- *   Enter therefore always means "record the best", which is the documented
- *   default and the least surprising outcome.
+ * - **Highest is pre-selected** and carries a `默认 · 最高` badge. Confirmation
+ *   records that exact variant, not the engine's highest-bitrate variant.
  * - **Bitrate is shown next to resolution** because the inspected sources contain
  *   variants that share a resolution and differ only in bitrate
  *   (`CCTV-4 Europe`: two `960x540`, 3.19 vs 1.19 Mbps). Without the bitrate the
@@ -20,7 +19,7 @@
  *   hidden per-task flag.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { CheckCircle2, Layers, Volume2 } from 'lucide-react';
 import type { QualityPolicy, SelectedStreamVariant, StreamVariant } from '@m3u8-studio/shared';
 
@@ -32,7 +31,7 @@ import { Modal } from '@/components/ui/Overlay';
 
 /** What the caller should record after the dialog closes. */
 export interface QualitySelection {
-  /** Present when the user accepted the highest variant (engine default). */
+  /** Fallback when there is no selectable variant. */
   qualityPolicy?: QualityPolicy;
   /** Present when the user picked a specific variant. */
   selectedVariant?: SelectedStreamVariant;
@@ -78,6 +77,7 @@ export function QualityPickerDialog({
 }: QualityPickerDialogProps): React.JSX.Element {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [rememberBest, setRememberBest] = useState(false);
+  const radioName = useId();
 
   // Re-open (or a different stream) must always start from "highest".
   useEffect(() => {
@@ -92,11 +92,6 @@ export function QualityPickerDialog({
   const confirm = (): void => {
     const chosen = variants[safeIndex];
     if (chosen === undefined) {
-      onConfirm({ qualityPolicy: 'best', rememberBest });
-      return;
-    }
-    if (safeIndex === 0) {
-      // Let the engine choose: it also handles audio/subtitle renditions best.
       onConfirm({ qualityPolicy: 'best', rememberBest });
       return;
     }
@@ -148,32 +143,28 @@ export function QualityPickerDialog({
         </>
       }
     >
-      <div
-        className="flex flex-col gap-3"
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !pending) {
-            event.preventDefault();
-            confirm();
-          }
-        }}
-      >
+      <div className="flex flex-col gap-3">
         <ul role="radiogroup" aria-label="清晰度列表" className="flex flex-col gap-1.5">
           {bitrateRows.map(({ variant, index, bitrate }) => {
             const active = index === safeIndex;
             return (
               <li key={variant.id}>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => setSelectedIndex(index)}
+                <label
                   className={cn(
-                    'flex w-full items-center gap-2.5 rounded-[var(--radius-md)] border px-2.5 py-2 text-left transition-colors',
+                    'flex w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-md)] border px-2.5 py-2 text-left transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-[var(--accent-primary)]',
                     active
                       ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
                       : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]',
                   )}
                 >
+                  <input
+                    type="radio"
+                    name={radioName}
+                    className="sr-only"
+                    checked={active}
+                    disabled={pending}
+                    onChange={() => setSelectedIndex(index)}
+                  />
                   <span
                     aria-hidden
                     className={cn(
@@ -214,7 +205,7 @@ export function QualityPickerDialog({
                       ) : null}
                     </span>
                   </span>
-                </button>
+                </label>
               </li>
             );
           })}
@@ -223,7 +214,7 @@ export function QualityPickerDialog({
         {hasSeparateAudio ? (
           <p className="flex items-start gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-neutral-soft)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
             <Volume2 size={12} className="mt-[2px] shrink-0" aria-hidden />
-            <span>该源使用独立音轨，录制时会自动合并最高音质，不会丢声音。</span>
+            <span>该源提供独立音轨，录制时会自动选择并合并音轨。</span>
           </p>
         ) : null}
 

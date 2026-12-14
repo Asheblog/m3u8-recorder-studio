@@ -157,10 +157,8 @@ function normaliseSelectedVariant(variant: SelectedStreamVariant): {
  * Build the `--select-video` filter for one chosen variant.
  *
  * `bwMin`/`bwMax` are **kilobits per second**: `CommandInvoker.ParseStreamFilter`
- * multiplies each value by 1000 before comparing it with the manifest's
- * `BANDWIDTH`, so passing raw bits would filter everything out with zero matches.
- * A ±2 % window absorbs the rounding between `BANDWIDTH` and `AVERAGE-BANDWIDTH`
- * without overlapping the neighbouring variant.
+ * multiplies each integer by 1000 and applies inclusive bounds. Use the
+ * narrowest range that contains the rate to separate nearby variants.
  */
 export function buildVariantFilter(variant: SelectedStreamVariant): string {
   const normalised = normaliseSelectedVariant(variant);
@@ -174,10 +172,8 @@ export function buildVariantFilter(variant: SelectedStreamVariant): string {
   // (`CCTV-4 Europe`: two `960x540` entries), which the picker flags with
   // `matchBandwidth`. Without a resolution the bitrate is the only identity.
   if (bandwidth !== undefined && (normalised.matchBandwidth || normalised.resolution === undefined)) {
-    const kbps = Math.round(bandwidth / 1000);
-    const tolerance = Math.max(2, Math.round(kbps * 0.02));
-    parts.push(`bwMin=${Math.max(0, kbps - tolerance)}`);
-    parts.push(`bwMax=${kbps + tolerance}`);
+    parts.push(`bwMin=${Math.floor(bandwidth / 1000)}`);
+    parts.push(`bwMax=${Math.ceil(bandwidth / 1000)}`);
   }
   parts.push('for=best');
   return parts.join(':');

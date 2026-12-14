@@ -437,16 +437,13 @@ export class RecorderManager {
    * leaves the options untouched so the engine's own `--auto-select` runs. The
    * recorder stays the authoritative fetch; probing only ever narrows a choice.
    *
-   * @returns the options to build the argv from, or `null` when the task changed
-   *          while the probe was in flight (the caller must abort this start).
+   * The caller rechecks the queued row after this network request.
    */
   private async resolveQualityPolicy(
     taskId: string,
-    userId: string,
     url: string,
     options: RecordingOptions,
-    rawOptionsJson: string,
-  ): Promise<RecordingOptions | null> {
+  ): Promise<RecordingOptions> {
     const policy = options.qualityPolicy;
     if (options.selectedVariant !== undefined) return options;
     if (policy !== 'max_1080p' && policy !== 'max_720p' && policy !== 'max_480p') return options;
@@ -456,26 +453,18 @@ export class RecorderManager {
       probe = await probeHlsVariants({
         url,
         allowPrivate: this.deps.settings.get().iptvAllowPrivateProxy === true,
-        proxyUrl: options.customProxy ?? null,
+        // When the recorder uses the forced egress filter, it does not use the
+        // custom proxy. safeFetch enforces and pins egress itself in this case.
+        proxyUrl: this.deps.egressProxyUrl ? null : options.customProxy ?? null,
         headers: options.headers,
         // A queued task should not wait long for a nicety; the engine still
         // re-fetches the manifest itself when it starts.
         timeoutMs: 2500,
       });
     } catch (error) {
-      this.log(`[recorder] task ${taskId} quality probe failed: ${(error as Error).message}`);
+      if (!(error instanceof SsrfError)) throw error;
+      this.log(`[recorder] task ${taskId} quality probe blocked: ${error.reason}`);
       return options;
-    }
-
-    if (this.shuttingDown) return null;
-    const current = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
-    if (
-      current?.status !== 'queued' ||
-      current.userId !== userId ||
-      current.url !== url ||
-      current.optionsJson !== rawOptionsJson
-    ) {
-      return null;
     }
 
     if (probe.kind !== 'master') return options;
@@ -510,13 +499,15 @@ export class RecorderManager {
       blockedReason = error.reason;
     }
     const hasQuota = blockedReason === undefined && await this.hasQuotaFor(row.userId);
+    const resolvedOptions = hasQuota ? await this.resolveQualityPolicy(taskId, row.url, options) : options;
 
     // Apply the preflight result only to the queued task we inspected. It may
-    // have been stopped, deleted or edited while quota and DNS I/O were pending.
+    // have been stopped, deleted or edited during quota, DNS or probe I/O.
     if (this.shuttingDown) return false;
     const current = this.dbh.db.select().from(tasks).where(eq(tasks.id, taskId)).get();
     if (
       current?.status !== 'queued' ||
+      current.userId !== row.userId ||
       current.url !== row.url ||
       current.optionsJson !== row.optionsJson ||
       current.title !== row.title
@@ -541,17 +532,6 @@ export class RecorderManager {
     let expectedFileName: string;
     let saveDir: string;
     let tmpDir: string;
-    // A capped policy (`max_720p` …) can only become an argv filter once the
-    // manifest has been read, so the probe happens here — right before spawn,
-    // inside the same "is this task still the one we inspected?" window.
-    const resolvedOptions = await this.resolveQualityPolicy(
-      taskId,
-      row.userId,
-      row.url,
-      options,
-      row.optionsJson,
-    );
-    if (resolvedOptions === null) return false;
     try {
       saveDir = this.deps.storage.userTaskDownloadDir(row.userId, taskId);
       tmpDir = this.deps.storage.userTaskTempDir(row.userId, taskId);

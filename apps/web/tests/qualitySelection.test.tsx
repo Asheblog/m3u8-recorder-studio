@@ -12,8 +12,7 @@ import {
 /**
  * The quality dialog is the one place the user is interrupted before recording,
  * so its promises are pinned here: the **highest variant is preselected**, and
- * confirming it produces the engine default (`qualityPolicy: 'best'`) rather than
- * a hard-coded filter that could go stale.
+ * confirming it pins the exact variant shown to the user.
  */
 
 const create = vi.hoisted(() => vi.fn());
@@ -61,13 +60,13 @@ beforeEach(() => {
 });
 
 describe('QualityPickerDialog', () => {
-  it('preselects the highest variant and reports the engine default', () => {
+  it('pins the preselected resolution even when a lower resolution has a higher bitrate', () => {
     const onConfirm = vi.fn();
     render(
       <QualityPickerDialog
         open
         title="BabyFirst"
-        variants={VARIANTS}
+        variants={[{ ...VARIANTS[0]!, bandwidth: 3_000_000 }, ...VARIANTS.slice(1)]}
         onCancel={() => undefined}
         onConfirm={onConfirm}
       />,
@@ -75,14 +74,16 @@ describe('QualityPickerDialog', () => {
 
     const radios = screen.getAllByRole('radio');
     expect(radios).toHaveLength(3);
-    expect(radios[0]).toHaveAttribute('aria-checked', 'true');
+    expect(radios[0]).toBeChecked();
     // The first row must say it is the default, not merely be first.
     expect(screen.getByText('默认 · 最高')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '按此清晰度录制' }));
 
-    // `best` lets the engine handle audio/subtitle renditions properly.
-    expect(onConfirm).toHaveBeenCalledWith({ qualityPolicy: 'best', rememberBest: false });
+    expect(onConfirm).toHaveBeenCalledWith({
+      selectedVariant: expect.objectContaining({ resolution: '1920x1080' }),
+      rememberBest: false,
+    });
   });
 
   it('records an explicit variant when a lower one is chosen', () => {
@@ -138,7 +139,20 @@ describe('QualityPickerDialog', () => {
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: '按此清晰度录制' }));
 
-    expect(onConfirm).toHaveBeenCalledWith({ qualityPolicy: 'best', rememberBest: true });
+    expect(onConfirm).toHaveBeenCalledWith({
+      selectedVariant: expect.objectContaining({ resolution: '1920x1080' }),
+      rememberBest: true,
+    });
+  });
+
+  it('does not submit the previous selection when Enter is pressed on another radio', () => {
+    const onConfirm = vi.fn();
+    render(
+      <QualityPickerDialog open variants={VARIANTS} onCancel={() => undefined} onConfirm={onConfirm} />,
+    );
+
+    fireEvent.keyDown(screen.getByRole('radio', { name: /720p/ }), { key: 'Enter' });
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 
   it('warns that a separate audio track is kept, and shows bitrates', () => {
@@ -162,7 +176,7 @@ describe('QualityPickerDialog', () => {
       <QualityPickerDialog open variants={VARIANTS} onCancel={() => undefined} onConfirm={() => undefined} />,
     );
     fireEvent.click(screen.getAllByRole('radio')[2] as HTMLElement);
-    expect(screen.getAllByRole('radio')[2]).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getAllByRole('radio')[2]).toBeChecked();
 
     rerender(
       <QualityPickerDialog open={false} variants={VARIANTS} onCancel={() => undefined} onConfirm={() => undefined} />,
@@ -171,7 +185,7 @@ describe('QualityPickerDialog', () => {
       <QualityPickerDialog open variants={VARIANTS} onCancel={() => undefined} onConfirm={() => undefined} />,
     );
 
-    await waitFor(() => expect(screen.getAllByRole('radio')[0]).toHaveAttribute('aria-checked', 'true'));
+    await waitFor(() => expect(screen.getAllByRole('radio')[0]).toBeChecked());
   });
 });
 
@@ -198,7 +212,7 @@ describe('NewTaskBar — when to interrupt', () => {
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     expect(create.mock.calls[0]?.[0]).toMatchObject({
       url: 'https://example.com/live/master.m3u8',
-      options: { autoSelect: true, qualityPolicy: 'best' },
+      options: { selectedVariant: { resolution: '1920x1080' } },
     });
   });
 
@@ -261,7 +275,8 @@ describe('collectQualityVariants', () => {
     expect(choices.every((choice) => choice.variant.duplicateResolution)).toBe(true);
   });
 
-  it('drops levels without a height and deduplicates identical ones', () => {    const { choices } = collectQualityVariants([
+  it('drops unclassified levels when video levels exist and deduplicates identical ones', () => {
+    const { choices } = collectQualityVariants([
       { height: 720, width: 1280, bitrate: 3_220_000, attrs: {} },
       { height: 720, width: 1280, bitrate: 3_220_000, attrs: {} },
       { bitrate: 211_000, attrs: {} },
@@ -269,5 +284,15 @@ describe('collectQualityVariants', () => {
 
     expect(choices).toHaveLength(1);
     expect(choices[0]?.variant.height).toBe(720);
+  });
+
+  it('keeps bitrate-only levels when the manifest does not declare any resolution', () => {
+    const { choices } = collectQualityVariants([
+      { height: 0, bitrate: 2_000_000 },
+      { height: 0, bitrate: 4_000_000 },
+    ]);
+
+    expect(choices.map((choice) => choice.levelIndex)).toEqual([1, 0]);
+    expect(choices[0]?.variant.label).toBe('4.00 Mbps');
   });
 });
