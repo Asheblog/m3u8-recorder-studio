@@ -72,21 +72,21 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
 
   const qualityMode = useQualityPreferenceStore((state) => state.mode);
   // A batch never prompts: one dialog per URL would be unusable, so it records a
-  // policy. Seeded from the remembered preference, then freely editable.
-  const [qualityPolicy, setQualityPolicy] = useState<QualityPolicy>(() =>
-    defaultQualityPolicyFor(useQualityPreferenceStore.getState().mode),
-  );
+  // policy. An explicit override only applies to the current import.
+  const [qualityOverride, setQualityOverride] = useState<QualityPolicy>();
 
-  // Re-seed the policy from the remembered preference each time the dialog opens,
-  // so a change made elsewhere is reflected without a reload.
   useEffect(() => {
-    if (open) setQualityPolicy(defaultQualityPolicyFor(qualityMode));
-  }, [open, qualityMode]);
+    if (!open) setQualityOverride(undefined);
+  }, [open]);
 
   const presets = usePresets();
   const groups = useTaskGroups();
   const createBatch = useCreateTaskBatch();
   const createGroup = useCreateTaskGroup();
+  const presetPolicy = presets.data?.find((preset) => preset.id === presetId)?.options.qualityPolicy;
+  const qualityPolicy = qualityOverride ?? (presetPolicy === undefined || presetPolicy === 'best'
+    ? defaultQualityPolicyFor(qualityMode)
+    : presetPolicy);
 
   const parsed = useMemo(() => parseLines(text), [text]);
   const valid = parsed.filter((line) => line.url !== null);
@@ -156,18 +156,8 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
         return task;
       });
 
-      // Batch entries only carry a preset id, so the preset's options have to be
-      // expanded here (the server merges preset < sharedOptions < per-item, which
-      // means these values win over the preset — that is the intent: the quality
-      // selector is an explicit choice for this import).
-      const presetOptions = (presets.data ?? []).find((preset) => preset.id === presetId)?.options ?? {};
-      const sharedOptions = {
-        autoSelect: true,
-        ...presetOptions,
-        qualityPolicy,
-      };
-
-      const created = await createBatch.mutateAsync({ tasks, sharedOptions });
+      // The server applies each preset by id; only send this import's shared overrides.
+      const created = await createBatch.mutateAsync({ tasks, sharedOptions: { autoSelect: true, qualityPolicy } });
       toast.success('批量导入完成', `已创建 ${created.length} 个任务`);
       onCreated?.(created.map((task) => task.id));
       setText('');
@@ -249,7 +239,7 @@ export function BatchImportDialog({ open, onClose, onCreated }: BatchImportDialo
           <Field label="清晰度策略" hint="批量导入不逐个询问，统一按此策略录制">
             <Select
               value={qualityPolicy}
-              onChange={(event) => setQualityPolicy(event.target.value as QualityPolicy)}
+              onChange={(event) => setQualityOverride(event.target.value as QualityPolicy)}
               options={QUALITY_POLICY_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
               aria-label="清晰度策略"
             />

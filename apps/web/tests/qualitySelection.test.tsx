@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StreamVariant } from '@m3u8-studio/shared';
 
 import { QualityPickerDialog } from '@/components/tasks/QualityPickerDialog';
-import { collectQualityVariants } from '@/components/iptv/HlsPlayer';
+import { HlsPlayer, collectQualityVariants } from '@/components/iptv/HlsPlayer';
 import {
   __resetQualityPreferenceForTests,
   useQualityPreferenceStore,
@@ -17,11 +17,18 @@ import {
 
 const create = vi.hoisted(() => vi.fn());
 const probe = vi.hoisted(() => vi.fn());
+const createBatch = vi.hoisted(() => vi.fn());
+const switchLevel = vi.hoisted(() => vi.fn());
+const presets = vi.hoisted(() => [
+  { id: 'low', name: '低带宽', options: { qualityPolicy: 'max_720p', threadCount: 4 } },
+]);
 
 vi.mock('@/hooks/queries', () => ({
   useCreateTask: () => ({ isPending: false, mutateAsync: create }),
-  usePresets: () => ({ data: [] }),
+  usePresets: () => ({ data: presets }),
   useTaskGroups: () => ({ data: [] }),
+  useCreateTaskBatch: () => ({ mutateAsync: createBatch }),
+  useCreateTaskGroup: () => ({ mutateAsync: vi.fn() }),
   // `NewTaskBar` mounts `PresetsManagerDialog`, which owns its own CRUD hooks.
   useCreatePreset: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useUpdatePreset: () => ({ isPending: false, mutateAsync: vi.fn() }),
@@ -30,6 +37,21 @@ vi.mock('@/hooks/queries', () => ({
 
 vi.mock('@/lib/api', () => ({
   tasksApi: { probeStream: probe },
+}));
+
+vi.mock('hls.js', () => ({
+  default: class {
+    static isSupported = () => true;
+    static Events = { MANIFEST_PARSED: 'manifest', LEVEL_SWITCHED: 'level', ERROR: 'error' };
+    levels = [{ width: 1280, height: 720, bitrate: 2_000_000 }, { width: 1920, height: 1080, bitrate: 4_000_000 }];
+    callbacks = new Map<string, () => void>();
+    get currentLevel() { return -1; }
+    set currentLevel(level: number) { switchLevel(level); }
+    on(event: string, callback: () => void) { this.callbacks.set(event, callback); }
+    attachMedia() { this.callbacks.get('manifest')?.(); }
+    loadSource() {}
+    destroy() {}
+  },
 }));
 
 function variant(overrides: Partial<StreamVariant> & { id: string }): StreamVariant {
@@ -56,6 +78,7 @@ beforeEach(() => {
   __resetQualityPreferenceForTests();
   create.mockReset();
   probe.mockReset();
+  createBatch.mockReset().mockResolvedValue([{ id: 'batch-1' }]);
   create.mockResolvedValue({ id: 'task-1', url: 'https://example.com/a.m3u8', title: null });
 });
 
@@ -239,12 +262,76 @@ describe('NewTaskBar — when to interrupt', () => {
     });
   });
 
+  it('ignores Enter while a probe is already running', async () => {
+    let finish!: (value: { kind: 'single'; hasSeparateAudio: false; variants: [] }) => void;
+    probe.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await submit();
+
+    fireEvent.keyDown(screen.getByLabelText('播放地址'), { key: 'Enter' });
+    expect(probe).toHaveBeenCalledTimes(1);
+    finish({ kind: 'single', hasSeparateAudio: false, variants: [] });
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  });
+
+  it('probes with the effective recording headers from the selected preset', async () => {
+    const { NewTaskBar } = await import('@/components/tasks/NewTaskBar');
+    probe.mockResolvedValue({ kind: 'single', hasSeparateAudio: false, variants: [] });
+    render(<NewTaskBar presets={[{
+      id: 'auth', name: '自定义来源', options: { headers: { Referer: 'https://example.com/' } },
+      userId: null, isSystem: true, description: null, createdAt: '', updatedAt: '',
+    }]} groups={[]} />);
+    fireEvent.change(screen.getByRole('combobox', { name: '录制预设' }), { target: { value: 'auth' } });
+    fireEvent.change(screen.getByLabelText('播放地址'), { target: { value: 'https://example.com/a.m3u8' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始录制' }));
+
+    expect(probe).toHaveBeenCalledWith({
+      url: 'https://example.com/a.m3u8', headers: { Referer: 'https://example.com/' },
+    });
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  });
+
   it('still records when the probe itself fails', async () => {
     probe.mockRejectedValue(new Error('probe exploded'));
     await submit();
 
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
     expect(screen.queryByText('选择录制清晰度')).not.toBeInTheDocument();
+  });
+});
+
+describe('BatchImportDialog', () => {
+  it.each([undefined, 'max_480p'])('defaults to the preset policy and permits an explicit override (%s)', async (override) => {
+    const { BatchImportDialog } = await import('@/components/tasks/BatchImportDialog');
+    render(<BatchImportDialog open onClose={() => undefined} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'https://example.com/a.m3u8' } });
+    fireEvent.change(screen.getByRole('option', { name: '低带宽' }).closest('select')!, { target: { value: 'low' } });
+
+    const quality = screen.getByRole('combobox', { name: '清晰度策略' });
+    expect(quality).toHaveValue('max_720p');
+    if (override !== undefined) fireEvent.change(quality, { target: { value: override } });
+    fireEvent.click(screen.getByRole('button', { name: '导入 1 个任务' }));
+    await waitFor(() => expect(createBatch).toHaveBeenCalledWith({
+      tasks: [{ url: 'https://example.com/a.m3u8', presetId: 'low', autoStart: true }],
+      sharedOptions: { autoSelect: true, qualityPolicy: override ?? 'max_720p' },
+    }));
+  });
+});
+
+describe('HlsPlayer', () => {
+  it('selects the original HLS level from the preview control and can restore Auto', async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    try {
+      render(<HlsPlayer src="https://example.com/live/master.m3u8" />);
+      const quality = await screen.findByRole('combobox', { name: '切换预览画质' });
+      expect(quality).toHaveValue('-1');
+      fireEvent.change(quality, { target: { value: '1' } });
+      expect(quality).toHaveDisplayValue('1080p · 4.00 Mbps');
+      expect(switchLevel).toHaveBeenLastCalledWith(1);
+      fireEvent.change(quality, { target: { value: '-1' } });
+      expect(switchLevel).toHaveBeenLastCalledWith(-1);
+    } finally {
+      play.mockRestore();
+    }
   });
 });
 

@@ -189,6 +189,16 @@ describe('parseHlsMasterVariants', () => {
       variants: [],
     });
   });
+
+  it('offers one choice when only frame rate differs but the recorder filter is identical', () => {
+    const playlist = master([
+      { attrs: 'BANDWIDTH=3000000,RESOLUTION=1280x720,FRAME-RATE=25', uri: '25.m3u8' },
+      { attrs: 'BANDWIDTH=3000000,RESOLUTION=1280x720,FRAME-RATE=50', uri: '50.m3u8' },
+    ]);
+    const { variants } = parseHlsMasterVariants(playlist);
+    expect(variants).toHaveLength(1);
+    expect(variants[0]?.frameRate).toBeNull();
+  });
 });
 
 describe('selectVariantForPolicy', () => {
@@ -333,6 +343,31 @@ describe('probeHlsVariants', () => {
 
     expect(result.kind).toBe('unreachable');
     expect(result.reason).toBeTruthy();
+  });
+
+  it('does not offer variants from an incomplete response', async () => {
+    const manifest = master([
+      { attrs: 'BANDWIDTH=3000000,RESOLUTION=1280x720', uri: '720.m3u8' },
+      { attrs: 'BANDWIDTH=1000000,RESOLUTION=640x360', uri: '360.m3u8' },
+    ]);
+    const fetchFn = vi.fn().mockResolvedValue({ ...response(manifest), truncated: true });
+    const result = await probeHlsVariants({ url: 'https://example.com/live/master.m3u8', allowPrivate: false }, fetchFn);
+    expect(result).toMatchObject({ kind: 'unreachable', variants: [] });
+  });
+
+  it('treats DNS failure as unavailable rather than a policy refusal', async () => {
+    const url = 'https://example.com/live/master.m3u8';
+    const fetchFn = vi.fn().mockRejectedValue(new SsrfError(url, 'DNS lookup failed', 'dns'));
+    expect(await probeHlsVariants({ url, allowPrivate: false }, fetchFn)).toMatchObject({ kind: 'unreachable' });
+  });
+
+  it('keeps upstream request headers but leaves connection handling to the transport', async () => {
+    const url = 'https://example.com/live/master.m3u8';
+    const fetchFn = vi.fn().mockResolvedValue(response('#EXTM3U'));
+    await probeHlsVariants({ url, allowPrivate: false, headers: { 'User-Agent': 'test-recorder', Connection: 'close' } }, fetchFn);
+    expect(fetchFn).toHaveBeenCalledWith(url, expect.objectContaining({
+      headers: { 'User-Agent': 'test-recorder' }, originBoundHeaders: true,
+    }));
   });
 
   it('rethrows an SSRF refusal so it cannot hide behind "unreachable"', async () => {

@@ -140,7 +140,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
   );
 
   /** Merge preset options + explicit overrides into one `RecordingOptions`. */
-  const buildOptions = (overrides: Partial<RecordingOptions> = {}): RecordingOptions | undefined => {
+  const buildOptions = (overrides: Partial<RecordingOptions> = {}): RecordingOptions => {
     const merged: RecordingOptions = {
       ...(selectedPreset?.options ?? {}),
       // Always set: the recorder runs detached, so the engine must never fall back
@@ -185,27 +185,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
     }
     if (Object.keys(headerMap).length > 0) merged.headers = headerMap;
 
-    return Object.keys(merged).length > 0 ? merged : undefined;
-  };
-
-  /**
-   * Headers that will actually be accepted, in the same shape the probe needs.
-   *
-   * A header the schema rejects is silently dropped by `buildOptions`, so the
-   * probe must filter identically — otherwise it would fetch with a Referer the
-   * recording then does not send, and report qualities for a different request.
-   */
-  const validHeaders = (): Record<string, string> | undefined => {
-    const map: Record<string, string> = {};
-    for (const row of headers) {
-      const name = row.name.trim();
-      const value = row.value.trim();
-      if (name === '' || value === '') continue;
-      if (HeaderNameSchema.safeParse(name).success && HeaderValueSchema.safeParse(value).success) {
-        map[name] = value;
-      }
-    }
-    return Object.keys(map).length > 0 ? map : undefined;
+    return merged;
   };
 
   /** Create the task with the given options and reset the composer on success. */
@@ -232,6 +212,7 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
   };
 
   const submit = async (): Promise<void> => {
+    if (probing || createTask.isPending || pendingProbe !== null) return;
     const parsedUrl = HttpUrlSchema.safeParse(url.trim());
     if (!parsedUrl.success) {
       setUrlError(parsedUrl.error.issues[0]?.message ?? '请输入合法的 http(s) 播放地址');
@@ -265,12 +246,12 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
     // probe failure (or a single-variant / non-HLS answer) records immediately.
     setProbing(true);
     let probe: ProbeStreamResponse | null = null;
-    const probeHeaders = validHeaders();
+    const options = buildOptions({ qualityPolicy: 'best' });
     try {
       probe = await tasksApi.probeStream({
         url: parsedUrl.data,
-        ...(customProxy.trim() === '' ? {} : { customProxy: customProxy.trim() }),
-        ...(probeHeaders === undefined ? {} : { headers: probeHeaders }),
+        ...(options.customProxy === undefined ? {} : { customProxy: options.customProxy }),
+        ...(options.headers === undefined ? {} : { headers: options.headers }),
       });
     } catch {
       // Probing is an optimisation for the prompt, never a gate.
@@ -284,12 +265,12 @@ export function NewTaskBar({ presets, groups, onCreated, urlInputRef, className 
         url: parsedUrl.data,
         variants: probe.variants,
         hasSeparateAudio: probe.hasSeparateAudio,
-        base: buildOptions({ qualityPolicy: 'best' }) ?? { autoSelect: true },
+        base: options,
       });
       return;
     }
 
-    await createWith(parsedUrl.data, buildOptions({ qualityPolicy: 'best' }));
+    await createWith(parsedUrl.data, options);
   };
 
   const confirmQuality = async (selection: QualitySelection): Promise<void> => {

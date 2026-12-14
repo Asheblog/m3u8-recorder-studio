@@ -244,4 +244,19 @@ describe('IptvPage desktop workspace', () => {
 
     await waitFor(() => expect(record).toHaveBeenCalledWith([CHANNELS[0]!.id]));
   });
+
+  it('blocks another record action while a selected channel is being probed', async () => {
+    const probe = vi.mocked(tasksApi.probeStream);
+    probe.mockReturnValue(new Promise(() => undefined));
+    renderPage();
+
+    const browser = await screen.findByRole('region', { name: '频道列表' });
+    fireEvent.click(within(browser).getByRole('button', { name: '列表视图' }));
+    fireEvent.click(await within(browser).findByRole('checkbox', { name: '选择 ' + CHANNELS[0]!.name }));
+    const record = within(browser).getByRole('button', { name: '加入录制队列' });
+    fireEvent.click(record);
+
+    expect(probe).toHaveBeenCalledWith({ channelId: CHANNELS[0]!.id });
+    expect(record).toBeDisabled();
+  });
 });

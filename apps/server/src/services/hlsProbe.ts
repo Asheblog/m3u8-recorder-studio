@@ -41,6 +41,10 @@ import { safeFetch, SsrfError } from '../security/ssrf.js';
 const PROBE_MAX_BYTES = 256 * 1024;
 /** Default probe budget: long enough for a real manifest, short enough to not stall a click. */
 const PROBE_TIMEOUT_MS = 2500;
+const TRANSPORT_HEADERS = new Set([
+  'host', 'connection', 'content-length', 'transfer-encoding', 'upgrade', 'keep-alive',
+  'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'expect',
+]);
 
 interface ParsedAttributeList {
   readonly [key: string]: string;
@@ -149,9 +153,9 @@ function codecLabel(codecs: string | null): string | null {
   return [...new Set(labels)].length > 0 ? [...new Set(labels)].join(' · ') : null;
 }
 
-function variantId(width: number | null, height: number | null, bandwidth: number | null, frameRate: number | null): string {
+function variantId(width: number | null, height: number | null, bandwidth: number | null): string {
   const resolution = width !== null && height !== null ? `${width}x${height}` : 'unknown';
-  return `${resolution}@${bandwidth ?? 0}@${frameRate ?? 0}`;
+  return `${resolution}@${bandwidth ?? 0}`;
 }
 
 /** Compose the label shown in the quality dialog. */
@@ -263,17 +267,21 @@ export function parseHlsMasterVariants(playlistText: string): ParsedMasterPlayli
 
   const deduped = new Map<string, StreamVariant>();
   for (const entry of videoRaw) {
-    const id = variantId(entry.width, entry.height, entry.bandwidth, entry.frameRate);
-    if (deduped.has(id)) continue;
+    const id = variantId(entry.width, entry.height, entry.bandwidth);
+    const previous = deduped.get(id);
+    // Recording pins the resolution and bandwidth, not the frame rate or codec.
+    // Don't advertise a property the selected filter cannot guarantee.
+    const frameRate = previous === undefined || previous.frameRate === entry.frameRate ? entry.frameRate : null;
+    const codecs = previous === undefined || previous.codecs === entry.codecs ? entry.codecs : null;
     deduped.set(id, {
       id,
       resolution: entry.width !== null && entry.height !== null ? `${entry.width}x${entry.height}` : null,
       width: entry.width,
       height: entry.height,
       bandwidth: entry.bandwidth,
-      frameRate: entry.frameRate,
-      codecs: entry.codecs,
-      label: buildLabel(entry),
+      frameRate,
+      codecs,
+      label: buildLabel({ ...entry, frameRate, codecs }),
       duplicateResolution: false,
     });
   }
@@ -387,6 +395,9 @@ export async function probeHlsVariants(
   input: ProbeHlsVariantsInput,
   fetchFn: ProbeFetch = safeFetch,
 ): Promise<ProbeStreamResponse> {
+  const headers = input.headers === undefined ? undefined : Object.fromEntries(
+    Object.entries(input.headers).filter(([key]) => !TRANSPORT_HEADERS.has(key.toLowerCase())),
+  );
   let response: Awaited<ReturnType<ProbeFetch>>;
   try {
     response = await fetchFn(input.url, {
@@ -394,13 +405,13 @@ export async function probeHlsVariants(
       ...(input.proxyUrl === undefined || input.proxyUrl === null || input.proxyUrl === ''
         ? {}
         : { proxyUrl: input.proxyUrl }),
-      ...(input.headers === undefined ? {} : { headers: input.headers, originBoundHeaders: true }),
+      ...(headers === undefined ? {} : { headers, originBoundHeaders: true }),
       maxBytes: PROBE_MAX_BYTES,
       timeoutMs: input.timeoutMs ?? PROBE_TIMEOUT_MS,
       maxRedirects: 4,
     });
   } catch (error) {
-    if (error instanceof SsrfError) throw error;
+    if (error instanceof SsrfError && error.category !== 'dns') throw error;
     const reason =
       error instanceof Error && error.name === 'TimeoutError'
         ? '探测超时，将按默认清晰度录制'
@@ -429,6 +440,10 @@ export async function probeHlsVariants(
 
   if (!looksLikeHlsPlaylist(response.body, typeHeader, finalUrl)) {
     return { kind: 'non_hls', hasSeparateAudio: false, variants: [] };
+  }
+
+  if (response.truncated) {
+    return { kind: 'unreachable', hasSeparateAudio: false, variants: [], reason: '源清单过大，将按默认清晰度录制' };
   }
 
   const parsed = parseHlsMasterVariants(response.body.toString('utf8'));

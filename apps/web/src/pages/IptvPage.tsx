@@ -295,10 +295,12 @@ export function IptvPage(): React.JSX.Element {
     [baseOptions],
   );
 
+  const recordingPending = recordChannels.isPending || probing || qualityPrompt !== null;
+
   /** Record one or many channels, asking for a quality only when it is meaningful. */
   const recordSelected = useCallback(
     async (channelIds: string[]): Promise<void> => {
-      if (channelIds.length === 0) return;
+      if (channelIds.length === 0 || recordingPending) return;
 
       // A batch never interrupts: one dialog per channel would be unusable, and
       // these lists are mostly single-bitrate anyway.
@@ -341,7 +343,7 @@ export function IptvPage(): React.JSX.Element {
 
       await submitRecord([channelId], optionsForPolicy('best'));
     },
-    [baseOptions, channelList, optionsForPolicy, qualityMode, selectedChannel, submitRecord],
+    [channelList, optionsForPolicy, qualityMode, recordingPending, selectedChannel, submitRecord],
   );
 
   /** Apply the dialog's answer, then record that one channel. */
@@ -567,7 +569,7 @@ export function IptvPage(): React.JSX.Element {
                   onToggleAllVisible={toggleAllVisible}
                   onClearChecked={() => setChecked(new Set())}
                   onRecordChannels={(ids) => void recordSelected(ids)}
-                  recordingPending={recordChannels.isPending}
+                  recordingPending={recordingPending}
                   onVerifySource={verifySource}
                   onRefreshSource={syncSource}
                   onRestoreSource={restoreExcluded}
@@ -586,7 +588,7 @@ export function IptvPage(): React.JSX.Element {
                     onRetryStream={() => void streamTicket.refetch()}
                     onClose={() => setSelectedChannel(null)}
                     onRecord={recordOne}
-                    recordingPending={recordChannels.isPending || probing}
+                    recordingPending={recordingPending}
                     onSchedule={openSchedule}
                   />
                 ) : null}
@@ -604,7 +606,7 @@ export function IptvPage(): React.JSX.Element {
                 variant="primary"
                 className="ml-auto"
                 icon={<CirclePlay size={12} />}
-                loading={recordChannels.isPending}
+                loading={recordingPending}
                 onClick={() => void recordSelected(Array.from(checked))}
               >
                 加入录制队列

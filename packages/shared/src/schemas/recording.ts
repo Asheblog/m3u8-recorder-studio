@@ -284,7 +284,7 @@ export const RecordingOptionsSchema = z
     customProxy: CustomProxySchema.optional(),
     /** Ad filter keyword (N_m3u8DL-RE `--ad-keyword`), max 200 chars. */
     adKeyword: z.string().trim().max(200).optional(),
-    /** Auto select the best variant/stream. */
+    /** @deprecated Headless selection is always automatic; use qualityPolicy or selectedVariant. */
     autoSelect: z.boolean().optional(),
     /**
      * Quality preference for a multi-variant playlist. `best` (or omitted) maps
@@ -321,7 +321,7 @@ export type PartialRecordingOptions = z.infer<typeof PartialRecordingOptionsSche
  */
 export const StreamVariantSchema = z
   .object({
-    /** Stable identity: `${resolution ?? 'unknown'}@${bandwidth ?? 0}@${frameRate ?? 0}`. */
+    /** Stable identity based on the recorder's resolution and bandwidth filters. */
     id: z.string().min(1).max(200),
     resolution: VariantResolutionSchema.nullable(),
     width: z.number().int().positive().max(20000).nullable(),

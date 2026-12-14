@@ -298,7 +298,9 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         return await probeHlsVariants({
           url,
           allowPrivate,
-          proxyUrl,
+          // The recorder ignores user proxies when forced through the egress
+          // filter. The probe validates and pins its own direct connection.
+          proxyUrl: ctx.ssrfProxy === null ? proxyUrl : null,
           headers,
         });
       } catch (error) {
@@ -351,7 +353,8 @@ const taskRoutes: FastifyPluginAsync<{ ctx: AppContext }> = async (fastify, opts
         if (!granted) throw new AppError('NOT_FOUND', 'Channel not found');
       }
 
-      return runProbe(channel.url, source.customProxy ?? null, undefined);
+      // Source proxies apply to IPTV preview and sync, not to channel recording.
+      return runProbe(channel.url, null, undefined);
     }
 
     assertCustomProxyPermission(payload.customProxy, user.canUseProxy, allowPrivate);

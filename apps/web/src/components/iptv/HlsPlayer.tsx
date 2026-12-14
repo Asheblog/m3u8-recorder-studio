@@ -21,7 +21,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { CircleAlert, Loader2, Pause, Play, Settings2, Volume2, VolumeX } from 'lucide-react';
+import { ChevronDown, CircleAlert, Loader2, Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import type { StreamVariant } from '@m3u8-studio/shared';
 
 import { cn } from '@/lib/utils';
@@ -195,7 +195,6 @@ export function HlsPlayer({
   const [manualLevel, setManualLevel] = useState(-1);
   /** Level currently being played, for the "自动 (720p)" readout. */
   const [playingLevel, setPlayingLevel] = useState(-1);
-  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -206,7 +205,6 @@ export function HlsPlayer({
     setQualities([]);
     setManualLevel(-1);
     setPlayingLevel(-1);
-    setQualityMenuOpen(false);
     playerRef.current = null;
 
     if (src === null) {
@@ -222,6 +220,7 @@ export function HlsPlayer({
     const stop = (): void => {
       if (stopped) return;
       stopped = true;
+      playerRef.current = null;
       clearTimeout(startTimer);
       video.removeEventListener('canplay', onCanPlay);
       video.removeEventListener('playing', onPlaying);
@@ -322,17 +321,14 @@ export function HlsPlayer({
   /** Switch the preview to one quality, or back to adaptive bitrate. */
   const selectQuality = (levelIndex: number): void => {
     const player = playerRef.current;
-    setQualityMenuOpen(false);
     setManualLevel(levelIndex);
     if (player === null) return;
     // `-1` restores ABR; anything else pins that level immediately.
     player.currentLevel = levelIndex;
   };
 
-  const shownQuality = qualities.find((choice) => choice.levelIndex === (manualLevel === -1 ? playingLevel : manualLevel));
-  const shownHeight = shownQuality?.variant.height;
-  const shownLabel = shownHeight == null ? shownQuality?.variant.label : `${shownHeight}p`;
-  const qualityLabel = manualLevel === -1 ? (shownLabel ? `自动 ${shownLabel}` : '自动') : shownLabel ?? '手动';
+  const playingQuality = qualities.find((choice) => choice.levelIndex === playingLevel)?.variant;
+  const playingLabel = playingQuality?.height == null ? playingQuality?.label : `${playingQuality.height}p`;
 
   const togglePlay = (): void => {
     const video = videoRef.current;
@@ -418,66 +414,20 @@ export function HlsPlayer({
 
             <div className="pointer-events-auto flex shrink-0 items-center gap-0.5">
               {/* Quality switcher — only when the manifest really offers choices. */}
-              {qualities.length >= 2 ? (
+              {qualities.length >= 2 && status !== 'error' ? (
                 <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setQualityMenuOpen((open) => !open)}
+                  <select
+                    value={manualLevel}
+                    onChange={(event) => selectQuality(Number(event.target.value))}
                     aria-label="切换预览画质"
-                    aria-expanded={qualityMenuOpen}
-                    className="flex h-7 items-center gap-1 rounded-[var(--radius-xs)] px-1.5 text-[10.5px] font-medium text-white/85 transition-colors hover:bg-white/15 hover:text-white"
+                    className="h-7 max-w-[min(35vw,10rem)] cursor-pointer appearance-none truncate rounded-[var(--radius-xs)] bg-transparent pl-1.5 pr-5 text-[11px] font-medium text-white/85 [color-scheme:dark] hover:bg-white/15 focus-visible:outline-1 focus-visible:outline-white"
                   >
-                    <Settings2 size={12} />
-                    {qualityLabel}
-                  </button>
-                  {qualityMenuOpen ? (
-                    <ul
-                      role="menu"
-                      aria-label="预览画质"
-                      className="absolute bottom-8 right-0 z-20 w-[180px] overflow-hidden rounded-[var(--radius-sm)] border border-white/15 bg-black/85 py-1 backdrop-blur"
-                    >
-                      <li>
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={manualLevel === -1}
-                          onClick={() => selectQuality(-1)}
-                          className={cn(
-                            'flex w-full items-center justify-between px-2.5 py-1 text-left text-[11px] transition-colors hover:bg-white/15',
-                            manualLevel === -1 ? 'text-[var(--accent-primary)]' : 'text-white/85',
-                          )}
-                        >
-                          自动
-                          <span className="text-[10px] text-white/45">ABR</span>
-                        </button>
-                      </li>
-                      {qualities.map((choice) => (
-                        <li key={choice.variant.id}>
-                          <button
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={manualLevel === choice.levelIndex}
-                            onClick={() => selectQuality(choice.levelIndex)}
-                            className={cn(
-                              'flex w-full items-center justify-between gap-2 px-2.5 py-1 text-left text-[11px] transition-colors hover:bg-white/15',
-                              manualLevel === choice.levelIndex
-                                ? 'text-[var(--accent-primary)]'
-                                : 'text-white/85',
-                            )}
-                          >
-                            <span className="truncate">
-                              {choice.variant.height !== null ? `${choice.variant.height}p` : choice.variant.label}
-                            </span>
-                            <span className="shrink-0 tabular-nums text-[10px] text-white/45">
-                              {formatLevelBitrate(choice.variant.bandwidth ?? undefined) ??
-                                choice.variant.resolution ??
-                                ''}
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
+                    <option value={-1}>{playingLabel ? `自动 · ${playingLabel}` : '自动'}</option>
+                    {qualities.map(({ levelIndex, variant }) => (
+                      <option key={variant.id} value={levelIndex}>{variant.label}</option>
+                    ))}
+                  </select>
+                  <ChevronDown aria-hidden size={12} className="pointer-events-none absolute right-1 top-2 text-white/80" />
                 </div>
               ) : null}
               <button

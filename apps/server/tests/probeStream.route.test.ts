@@ -112,6 +112,25 @@ describe('POST /api/tasks/probe-stream', () => {
     }
   });
 
+  it('uses direct validated egress for probing when recording is forced through the egress filter', async () => {
+    expect(harness.owned.ctx.ssrfProxy).not.toBeNull();
+    const fetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue(hlsResponse(MASTER));
+    try {
+      const response = await harness.app.inject({
+        method: 'POST',
+        url: '/api/tasks/probe-stream',
+        headers: auth(adminToken),
+        payload: { url: 'https://example.com/live/master.m3u8', customProxy: 'http://proxy.example.com:8080' },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0]?.[1]).not.toHaveProperty('proxyUrl');
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('reports a non-HLS body as non_hls instead of failing the request', async () => {
     const fetch = vi.spyOn(ssrf, 'safeFetch').mockResolvedValue({
       status: 200,
